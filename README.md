@@ -70,7 +70,8 @@ Owner proof: <workshop>\\mods\\13thPandemic\\Launcher\\optimizations.owner
 ```
 
 The owner sidecar contains the SHA-256 digest of the exact manifest bytes and an
-independent copy of the complete ownership manifest written by Apply. Restore and
+independent copy of the complete ownership manifest written by Apply. Delete
+Everything's automatic restore and
 Delete Everything also require the backup tree to exactly match every overwritten
 entry, and fail closed before mutating Game or Data when ownership state is missing,
 extra, unsafe, or mismatched. This detects corruption or independent edits; it is
@@ -83,15 +84,6 @@ commit, and cleanup boundaries are recovered on the next maintenance operation:
 verified state is rolled back with backups retained until success, while a boundary
 that cannot yet have copied Game files is cleaned up safely.
 
-Restore Original Files performs a full optimization undo: it restores every
-manifested overwritten file from its backup and removes every manifested file that
-Optimization added. It never removes unrelated files from the Game Folder. A
-successful restore durably marks rollback complete before removing the backup set,
-manifest, and owner sidecar, so interrupted cleanup can be retried. The next Apply
-creates a fresh snapshot; if the source changed while a manifest exists, restore it
-before applying again. Restore does not require the live optimization source after
-a valid Apply.
-
 The cleaning actions are deliberately different:
 
 - **Delete Data** removes contents of the Data Folder
@@ -99,16 +91,17 @@ The cleaning actions are deliberately different:
   complete `Mods` folder, and `options.ini`, matched case-insensitively. The Data
   Folder itself remains.
 - **Delete Everything** removes all contents of the Data Folder with no exceptions,
-  then performs the same full optimization undo in the Game Folder. It only removes
-  files owned by the optimization manifest there; unrelated game files and the
-  Workshop source are never deleted.
+  then automatically performs the full optimization undo in the Game Folder. It
+  restores every manifested overwritten file from its backup and removes every
+  manifested file that Optimization added. Unrelated game files and the Workshop
+  source are never deleted.
 
 Delete Everything durably records `clearing_data` / `data_cleared` progress before
 and after the ordered Data clear. If Game rollback fails afterward, the marker,
 manifest, owner proof, and backups remain; retrying Delete Everything resumes the
 rollback without pretending that Data was preserved or clearing it a second time.
 
-Restore, Delete Data, and Delete Everything require a native confirmation dialog;
+Delete Data and Delete Everything require a native confirmation dialog;
 cancelling leaves the filesystem and native command state unchanged. Confirmation
 is enforced inside each native command, so direct IPC callers cannot bypass it and
 the React UI does not display a duplicate dialog. Unit tests exercise the extracted
@@ -135,14 +128,17 @@ directory in the final interval between the last invariant check and a delete ca
 still create an OS-level TOCTOU race. The launcher fails closed on every observable
 reparse/invariant change and never weakens validation to accommodate that residual.
 
-The new native commands are:
+The new user-facing maintenance commands are:
 
 ```text
 get_optimization_status({ workshopPath })
-restore_optimizations({ workshopPath })
 delete_data({ workshopPath })
 delete_everything({ workshopPath })
 ```
+
+The restore_optimizations command remains registered as a backward-compatible
+rollback boundary, but Settings does not expose it as a separate action.
+Delete Everything is the user-facing restore flow.
 
 The existing commands, payloads, and `pz-session-launched` /
 `pz-session-ended` events remain compatible.

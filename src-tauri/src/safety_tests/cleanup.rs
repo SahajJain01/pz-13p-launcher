@@ -4,7 +4,8 @@ use tempfile::TempDir;
 
 use crate::{
     cleanup::{clear_data_root, CleanupMode},
-    optimization::{apply_to_root, restore_to_root},
+    delete_everything_at_roots,
+    optimization::apply_to_root,
 };
 
 use super::helpers::{fixture_roots, write};
@@ -108,8 +109,7 @@ fn delete_everything_flow_preserves_workshop_sources_and_unrelated_game_files() 
     apply_to_root(&workshop, &game).expect("optimization apply should succeed");
 
     // When
-    let result = clear_data_root(&data, CleanupMode::Everything)
-        .and_then(|_| restore_to_root(&workshop, &game).map(|_| ()));
+    let result = delete_everything_at_roots(&workshop, Some(&game));
 
     // Then
     assert!(result.is_ok());

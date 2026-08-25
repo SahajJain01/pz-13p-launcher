@@ -171,7 +171,6 @@ describe("App", () => {
 
     for (const name of [
       "Apply Optimization",
-      "Restore Original Files",
       "Delete Data",
       "Delete Everything",
       "Open Data Folder",
@@ -203,7 +202,6 @@ describe("App", () => {
           onDeleteData={() => {}}
           onDeleteEverything={() => {}}
           onOpenPath={() => {}}
-          onRestore={() => {}}
           operation={null}
           optimizationStatus={optimizationStatus}
           workshopDetected
@@ -212,7 +210,6 @@ describe("App", () => {
 
       for (const name of [
         "Apply Optimization",
-        "Restore Original Files",
         "Delete Data",
         "Delete Everything",
         "Open Data Folder",
@@ -296,13 +293,13 @@ describe("App", () => {
     await openSettings();
     expect(screen.getByRole("heading", { name: "Optimization" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Restore Original Files" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Restore Original Files" })).not.toBeInTheDocument();
     expect(screen.getByText("Applied · 7 files")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Cleaning" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeEnabled();
     expect(screen.getByText("Primitive showcase")).toBeInTheDocument();
-    console.info("MANUAL_QA visible=[Data Folder,Game Folder,Optimization,Apply Optimization,Restore Original Files,Cleaning,Delete Data,Delete Everything] absent=[Steam Root,Workshop Parent]");
+    console.info("MANUAL_QA visible=[Data Folder,Game Folder,Optimization,Apply Optimization,Cleaning,Delete Data,Delete Everything] absent=[Restore Original Files,Steam Root,Workshop Parent]");
   });
 
   it("showcases primary main and accessible busy action states in development", async () => {
@@ -348,7 +345,7 @@ describe("App", () => {
     }
   });
 
-  it("shows destination drift with a file count while keeping apply and restore available", async () => {
+  it("shows destination drift with a file count while keeping Apply Optimization available", async () => {
     const destinationChangedStatus = {
       state: "destination_changed",
       files: 3,
@@ -364,8 +361,8 @@ describe("App", () => {
     await openSettings();
     expect(screen.getByText("Destination changed · 3 files")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Restore Original Files" })).toBeEnabled();
-    console.info("MANUAL_QA destination_changed=Destination changed · 3 files apply_restore=enabled");
+    expect(screen.queryByRole("button", { name: "Restore Original Files" })).not.toBeInTheDocument();
+    console.info("MANUAL_QA destination_changed=Destination changed · 3 files apply=enabled restore=automatic-with-delete-everything");
   });
 
   it("applies optimization with exact IPC and refreshes status after success", async () => {
@@ -388,43 +385,6 @@ describe("App", () => {
     console.info("MANUAL_QA ipc=apply_optimizations payload={workshopPath:C:\\Steam\\workshop\\3487726294} refresh=get_optimization_status");
   });
 
-  it("delegates restore confirmation to native IPC and refreshes status", async () => {
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "restore_optimizations") return Promise.resolve({ restored: true, files: 4 });
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    invokeMock.mockClear();
-    const restore = screen.getByRole("button", { name: "Restore Original Files" });
-    fireEvent.click(restore);
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("restore_optimizations", { workshopPath: detectedPaths.workshop_path }));
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path }));
-    expect(await screen.findByText(/Restored 4 files/i)).toBeInTheDocument();
-    console.info("MANUAL_QA native_confirm=confirm ipc=restore_optimizations payload={workshopPath:C:\\Steam\\workshop\\3487726294} refresh=get_optimization_status");
-  });
-
-  it("logs native confirmation cancellation and releases the operation lock", async () => {
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "restore_optimizations") return Promise.reject(new Error("Operation cancelled; no files were changed"));
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    invokeMock.mockClear();
-    fireEvent.click(screen.getByRole("button", { name: "Restore Original Files" }));
-    expect(await screen.findByText(/Restore Original Files failed: Operation cancelled; no files were changed/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Restore Original Files" })).toBeEnabled();
-    expect(invokeMock).toHaveBeenCalledWith("restore_optimizations", { workshopPath: detectedPaths.workshop_path });
-  });
-
   it.each([
     ["Delete Data", "delete_data", { removed: 5 }],
     ["Delete Everything", "delete_everything", { removed: 9 }],
@@ -442,7 +402,9 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: label }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith(command, { workshopPath: detectedPaths.workshop_path }));
     await waitFor(() => expect(screen.getByRole("log")).toHaveTextContent(
-      `${label} completed. Removed ${result.removed} items.`,
+      command === "delete_everything"
+        ? `${label} completed. Removed ${result.removed} items. Optimization-owned Game files were restored automatically.`
+        : `${label} completed. Removed ${result.removed} items.`,
     ));
     console.info(`MANUAL_QA native_confirm=confirm ipc=${command} payload={workshopPath:C:\\Steam\\workshop\\3487726294}`);
   });
@@ -516,10 +478,9 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
     expect(await screen.findByRole("button", { name: "Applying…" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Restore Original Files" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Delete Data" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
-    console.info("MANUAL_QA disabled=[Play,Applying…,Restore Original Files,Delete Data,Delete Everything]");
+    console.info("MANUAL_QA disabled=[Play,Applying…,Delete Data,Delete Everything]");
     finishApply?.({ copied: 1, replaced: 0, source: "source", dest: "dest" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
   });

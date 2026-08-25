@@ -7,7 +7,6 @@ export type NativeOperation =
   | "refresh"
   | "play"
   | "apply"
-  | "restore"
   | "deleteData"
   | "deleteEverything"
   | null;
@@ -27,7 +26,6 @@ type SettingsPanelProps = {
   readonly onDeleteData: () => void;
   readonly onDeleteEverything: () => void;
   readonly onOpenPath: (path: string) => void;
-  readonly onRestore: () => void;
   readonly operation: NativeOperation;
   readonly optimizationStatus: OptimizationStatus | null;
   readonly isPlaying: boolean;
@@ -68,20 +66,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
       <SettingsSection
         title="Optimization"
-        description="Apply performance files or restore backed-up originals."
+        description="Apply performance files. Delete Everything automatically restores the vanilla files Optimization replaced."
         status={optimizationSummary(props.optimizationStatus)}
       >
         <div className="settings-actions">
           <ActionButton busy={props.operation === "apply"} disabled={disabled} onClick={props.onApply}>
             {props.operation === "apply" ? "Applying…" : "Apply Optimization"}
           </ActionButton>
-          <ActionButton busy={props.operation === "restore"} disabled={disabled} onClick={props.onRestore}>
-            {props.operation === "restore" ? "Restoring…" : "Restore Original Files"}
-          </ActionButton>
         </div>
       </SettingsSection>
 
-      <SettingsSection title="Cleaning" description="Remove generated data or the complete local modpack data set.">
+      <SettingsSection title="Cleaning" description="Delete generated data. Delete Everything also restores vanilla Game Folder files changed by Optimization.">
         <div className="settings-actions">
           <ActionButton variant="danger" busy={props.operation === "deleteData"} disabled={disabled} onClick={props.onDeleteData}>
             {props.operation === "deleteData" ? "Deleting Data…" : "Delete Data"}

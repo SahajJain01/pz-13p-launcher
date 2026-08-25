@@ -91,9 +91,9 @@ Settings is the single scroll owner. Its header stays sticky with `--layer-panel
 
 Settings displays exactly two path rows in this order: Data Folder and Game Folder. Steam Root and Workshop Parent remain internal detection details and are not rendered. The internal Workshop path continues to drive Play and all maintenance IPC payloads.
 
-Optimization shows Apply Optimization, Restore Original Files, and the latest status/counts. Cleaning shows Delete Data and Delete Everything. Restore and both Cleaning actions are confirmed inside their native command boundary. Status refreshes after optimization apply/restore resolve successfully; destination drift is shown explicitly without changing the native safety contract; all operation summaries append to Console.
+Optimization shows Apply Optimization and the latest status/counts. Cleaning shows Delete Data and Delete Everything; Delete Everything automatically restores Optimization-owned vanilla files after clearing the Data Folder. Both Cleaning actions are confirmed inside their native command boundary. Status refreshes after optimization apply and cleaning resolve successfully; destination drift is shown explicitly without changing the native safety contract; all operation summaries append to Console.
 
-The IPC contract uses `get_optimization_status` returning `{ state: "not_applied" | "applied" | "source_changed" | "destination_changed", files, destination_root }`, `restore_optimizations` returning `{ restored, files }`, and `delete_data` / `delete_everything` returning `{ removed }`. Every maintenance command receives `{ workshopPath }` from the internal detected Workshop path.
+The IPC contract uses `get_optimization_status` returning `{ state: "not_applied" | "applied" | "source_changed" | "destination_changed", files, destination_root }` and `delete_data` / `delete_everything` returning `{ removed }`. The internal `restore_optimizations` rollback boundary remains registered for compatibility, but Delete Everything is the only user-facing restore flow. Every maintenance command receives `{ workshopPath }` from the internal detected Workshop path.
 
 ## 7. Development tooling
 

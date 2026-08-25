@@ -55,7 +55,7 @@ Symbol | Type | Location | Refs | Role
 `apply_optimizations` | Tauri command | `src-tauri/src/main.rs` | `App` | Copies optional performance files into the PZ install. |
 `resolve_game_root` | Tauri command | `src-tauri/src/main.rs` | `App` | Resolves the installed Project Zomboid directory. |
 `get_optimization_status` | Tauri command | `src-tauri/src/main.rs`, `src-tauri/src/optimization/` | `App` | Reports manifest/source/destination optimization state. |
-`restore_optimizations` | Tauri command | `src-tauri/src/main.rs`, `src-tauri/src/optimization/` | `App` | Restores overwritten originals and removes optimization-created files. |
+`restore_optimizations` | Tauri command | `src-tauri/src/main.rs`, `src-tauri/src/optimization/` | Internal compatibility path | Provides the rollback boundary used by Delete Everything; Settings does not expose a separate restore action. |
 `delete_data` | Tauri command | `src-tauri/src/main.rs`, `src-tauri/src/optimization/` | `App` | Clears Data-folder contents while preserving the named exceptions. |
 `delete_everything` | Tauri command | `src-tauri/src/main.rs`, `src-tauri/src/optimization/` | `App` | Clears Data-folder contents, then undoes only manifest-owned Game-folder changes. |
 
@@ -68,11 +68,11 @@ LSP servers and codegraph tools were unavailable during generation; refs above a
 - Backups are outside the Data Folder at `<workshop>\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid`.
 - The manifest is `<workshop>\\mods\\13thPandemic\\Launcher\\optimizations.json`; it records normalized relative paths, source hashes, destination identity, and whether each file was created or overwritten.
 - The integrity sidecar is `<workshop>\\mods\\13thPandemic\\Launcher\\optimizations.owner`; it contains the SHA-256 digest of the exact serialized manifest bytes written by Apply. Missing, unsafe, or mismatched sidecars fail closed. This is corruption/tamper detection, not protection against a privileged attacker able to rewrite both files.
-- Apply is idempotent for an unchanged source. If the source changes while a manifest exists, require `restore_optimizations` before applying again.
-- Full restore restores every manifest-owned overwritten file from its verified backup and removes every manifest-owned file that Apply created. It never removes unrelated Game-folder files; after success, remove the manifest and backup set so the next Apply creates a fresh snapshot.
+- Apply is idempotent for an unchanged source. If the source changes while a manifest exists, require Delete Everything's automatic restore before applying again.
+- Delete Everything's full restore restores every manifest-owned overwritten file from its verified backup and removes every manifest-owned file that Apply created. It never removes unrelated Game-folder files; after success, remove the manifest and backup set so the next Apply creates a fresh snapshot.
 - `delete_data` clears the Data Folder contents except the complete `Lua` folder, complete `Mods` folder, and `options.ini`, matched case-insensitively. The Data Folder root remains.
 - `delete_everything` clears all Data Folder contents, then performs the same full optimization undo in the Game Folder. It never deletes unrelated Game-folder files or Workshop sources.
-- `Restore Original Files`, `Delete Data`, and `Delete Everything` are confirmed inside their native Tauri command boundary with `tauri-plugin-dialog` before mutation. Native cancellation or dialog errors must perform no mutation. This is a native-only UI contract: headless/test helper paths intentionally bypass the dialog and exercise mutation logic with temporary fixtures. The capability retains `dialog:allow-open` and adds `dialog:allow-confirm`.
+- `Delete Data` and `Delete Everything` are confirmed inside their native Tauri command boundary with `tauri-plugin-dialog` before mutation. Delete Everything performs its automatic Game-folder restore only after the same confirmation. Native cancellation or dialog errors must perform no mutation. This is a native-only UI contract: headless/test helper paths intentionally bypass the dialog and exercise mutation logic with temporary fixtures. The capability retains `dialog:allow-open` and adds `dialog:allow-confirm`.
 - New command payloads are exactly `{ workshopPath }`: `get_optimization_status`, `restore_optimizations`, `delete_data`, and `delete_everything`.
 - Validate trusted roots and normalized relative paths; reject traversal, absolute manifest paths, and reparse points/junctions. Do not use shell-based filesystem mutation.
 
@@ -82,7 +82,7 @@ LSP servers and codegraph tools were unavailable during generation; refs above a
 - Frontend logic intentionally remains concentrated in `src/app.tsx`; do not invent a component/service hierarchy for small changes.
 - Use the existing typed status union and `Record<Status, ...>` maps for UI state labels/messages.
 - Frontend/native contracts use Tauri `invoke`/`listen`; Rust command parameters are serialized across this boundary, so preserve current payload shapes.
-- The frontend does not call `confirm` for destructive actions. It invokes `restore_optimizations`, `delete_data`, and `delete_everything` once each, handles native cancellation/errors, keeps the destructive-operation lock through IPC settlement, and refreshes optimization status after successful completion.
+- The frontend does not call `confirm` for destructive actions. It invokes `delete_data` and `delete_everything` once each, handles native cancellation/errors, keeps the destructive-operation lock through IPC settlement, and refreshes optimization status after successful completion. Delete Everything's native command owns the automatic restore.
 - Tests use colocated `*.test.tsx`, Vitest, jsdom, React Testing Library, and mocked `@tauri-apps` APIs. Assertions target rendered behavior and exact IPC payloads.
 - Native safety tests use `tempfile` fixtures and must never mutate a real Steam, Workshop, Data, or Game folder.
 - TypeScript is strict, no-emit, bundler-mode, and rejects unused locals/parameters and switch fallthrough. ESLint uses the flat TypeScript/React configuration.
@@ -96,7 +96,7 @@ LSP servers and codegraph tools were unavailable during generation; refs above a
 - Do not change the canonical cachedir from `<workshop>\\mods\\13thPandemic\\Zomboid`.
 - Do not change the optimization source layout from `<workshop>\\mods\\13thPandemic\\ProjectZomboid` without coordinated frontend/backend changes.
 - Do not treat the backup or manifest as user data: keep them at `<workshop>\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid` and `<workshop>\\mods\\13thPandemic\\Launcher\\optimizations.json`.
-- Do not make Restore partial: it must restore all overwritten manifest entries and remove all created manifest entries, while leaving unrelated Game-folder files untouched.
+- Do not make Delete Everything's automatic restore partial: it must restore all overwritten manifest entries and remove all created manifest entries, while leaving unrelated Game-folder files untouched.
 - Do not broaden `delete_data`: preserve `Lua`, `Mods`, and `options.ini` case-insensitively.
 - Do not broaden `delete_everything`: clear only Data-folder contents plus manifest-owned optimization changes; never delete unrelated Game-folder files or Workshop sources.
 - Do not treat a missing Workshop item as installed. If PZ is not installed, `auto_detect` must not launch Steam or open the Workshop page.

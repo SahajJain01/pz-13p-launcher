@@ -19,7 +19,6 @@ type ApplyResult = {
   readonly source: string;
   readonly dest: string;
 };
-type RestoreResult = { readonly restored: boolean; readonly files: number };
 type DeleteResult = { readonly removed: number };
 
 const USER_MESSAGES: Record<Status, string> = {
@@ -177,24 +176,6 @@ function App() {
     }
   };
 
-  const handleRestore = async () => {
-    if (destructiveOperationInFlight.current) return;
-    destructiveOperationInFlight.current = true;
-    setOperation("restore");
-    try {
-      const result = await invoke<RestoreResult>("restore_optimizations", { workshopPath });
-      addLog(result.restored
-        ? "Original files restored. Restored " + result.files + " files."
-        : "No optimization backup was present; no files changed.");
-      await refreshOptimizationStatus(workshopPath);
-    } catch (error) {
-      addLog("Restore Original Files failed: " + errorMessage(error));
-    } finally {
-      destructiveOperationInFlight.current = false;
-      setOperation(null);
-    }
-  };
-
   const handleDelete = async (kind: "data" | "everything") => {
     const label = kind === "data" ? "Delete Data" : "Delete Everything";
     if (destructiveOperationInFlight.current) return;
@@ -203,7 +184,9 @@ function App() {
     try {
       const command = kind === "data" ? "delete_data" : "delete_everything";
       const result = await invoke<DeleteResult>(command, { workshopPath });
-      addLog(label + " completed. Removed " + result.removed + " items.");
+      addLog(kind === "everything"
+        ? label + " completed. Removed " + result.removed + " items. Optimization-owned Game files were restored automatically."
+        : label + " completed. Removed " + result.removed + " items.");
       await refreshOptimizationStatus(workshopPath);
     } catch (error) {
       addLog(label + " failed: " + errorMessage(error));
@@ -238,7 +221,6 @@ function App() {
             onDeleteData={() => { void handleDelete("data"); }}
             onDeleteEverything={() => { void handleDelete("everything"); }}
             onOpenPath={path => { if (path) void invoke("open_path", { path }).catch(error => addLog("Open folder failed: " + errorMessage(error))); }}
-            onRestore={handleRestore}
             operation={operation}
             optimizationStatus={optimizationStatus}
             isPlaying={status === "playing"}
