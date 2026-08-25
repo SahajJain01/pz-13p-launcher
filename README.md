@@ -41,16 +41,14 @@
 ## How It Works
 
 - Detects Steam via registry, finds your Workshop libraries, and locates the mod folder.
-- Launches Project Zomboid through Steam with `-agentlib:zbNative --` followed by `-cachedir` pointing to the pseudo mod's Zomboid folder.
+- Launches Project Zomboid through Steam with `-cachedir` pointing to the pseudo mod's Zomboid folder.
 - Provides an optional optimization step that syncs the workshop's performance files into the game install if needed.
 
-The launch arguments are kept in this order so the native agent receives its separator:
+The no-agent release launch arguments are kept in this order:
 
 ```text
 -applaunch
 108600
--agentlib:zbNative
---
 -cachedir=<workshop>\\mods\\13thPandemic\\Zomboid
 -connect=pz.13thpandemic.net
 -port=16261

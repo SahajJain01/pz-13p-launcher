@@ -147,8 +147,6 @@ pub(crate) fn build_launch_args(appid: &str, workshop: &Path) -> Vec<String> {
     vec![
         "-applaunch".to_owned(),
         appid.to_owned(),
-        "-agentlib:zbNative".to_owned(),
-        "--".to_owned(),
         format!("-cachedir={cachedir}"),
         format!("-connect={SERVER_IP}"),
         format!("-port={SERVER_PORT}"),

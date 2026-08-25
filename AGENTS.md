@@ -36,7 +36,7 @@ Windows-focused Tauri 2 desktop launcher for the Project Zomboid “13th Pandemi
 | Change UI states or controls | `src/app.tsx` | Single stateful `App`; status is `not_found`, `ready`, or `playing`. |
 | Change frontend/native IPC | `src/app.tsx`, `src-tauri/src/main.rs`, native modules | Keep command names, payload fields, and event names synchronized. |
 | Detect Steam/Workshop or PZ | `src-tauri/src/main.rs` | Registry lookup, Steam library parsing, and exact Workshop layouts live here. |
-| Change launch behavior | `src-tauri/src/launch.rs`, `src-tauri/src/main.rs` | `play` starts Steam/PZ with the required agent separator and emits session lifecycle events. |
+| Change launch behavior | `src-tauri/src/launch.rs`, `src-tauri/src/main.rs` | `play` starts Steam/PZ with the release-specific argument sequence and emits session lifecycle events. |
 | Change optimization/cleanup | `src-tauri/src/optimization/`, `src-tauri/src/main.rs` | Apply, status, full restore, and Data-folder cleanup use the manifest-owned safety contract. |
 | Change Tauri permissions | `src-tauri/capabilities/default.json` | Update permissions deliberately with native API changes. |
 | Change dev/build integration | `vite.config.ts`, `src-tauri/tauri.conf.json` | Vite port is fixed at `1420`; Tauri expects `../dist`. |
@@ -63,7 +63,7 @@ LSP servers and codegraph tools were unavailable during generation; refs above a
 
 ## SAFETY CONTRACT
 
-- `play` must preserve this ordered argument sequence: `-applaunch`, `108600`, `-agentlib:zbNative`, `--`, `-cachedir=<workshop>\\mods\\13thPandemic\\Zomboid`, `-connect=pz.13thpandemic.net`, `-port=16261`.
+- This no-agent release's `play` argument sequence is: `-applaunch`, `108600`, `-cachedir=<workshop>\\mods\\13thPandemic\\Zomboid`, `-connect=pz.13thpandemic.net`, `-port=16261`. The sibling `v0.3.0-agent` release inserts `-agentlib:zbNative`, `--` after `108600`.
 - Optimization source is `<workshop>\\mods\\13thPandemic\\ProjectZomboid`.
 - Backups are outside the Data Folder at `<workshop>\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid`.
 - The manifest is `<workshop>\\mods\\13thPandemic\\Launcher\\optimizations.json`; it records normalized relative paths, source hashes, destination identity, and whether each file was created or overwritten.

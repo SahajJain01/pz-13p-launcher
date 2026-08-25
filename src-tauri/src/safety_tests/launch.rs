@@ -10,7 +10,7 @@ use crate::trusted_open_path_from_roots;
 use crate::trusted_workshop_from_detected;
 
 #[test]
-fn launch_arguments_preserve_required_order() {
+fn launch_arguments_preserve_required_order_without_agent() {
     // Given
     let workshop = Path::new(r"D:\Steam\workshop\3487726294");
 
@@ -23,8 +23,6 @@ fn launch_arguments_preserve_required_order() {
         [
             "-applaunch",
             "108600",
-            "-agentlib:zbNative",
-            "--",
             r"-cachedir=D:\Steam\workshop\3487726294\mods\13thPandemic\Zomboid",
             "-connect=pz.13thpandemic.net",
             "-port=16261",
