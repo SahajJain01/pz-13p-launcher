@@ -1,384 +1,267 @@
-import { type SVGProps, useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { message } from "@tauri-apps/plugin-dialog";
+import { ActionButton } from "./components/ActionButton";
+import { SettingsIcon } from "./components/SettingsIcon";
+import {
+  SettingsPanel,
+  type NativeOperation,
+  type OptimizationStatus,
+} from "./components/SettingsPanel";
 import "./app.css";
 
 type Status = "not_found" | "ready" | "playing";
+type DetectionResult = { readonly steam_root: string; readonly workshop_path: string };
+type ApplyResult = {
+  readonly already?: boolean;
+  readonly copied?: number;
+  readonly replaced?: number;
+  readonly source: string;
+  readonly dest: string;
+};
+type RestoreResult = { readonly restored: boolean; readonly files: number };
+type DeleteResult = { readonly removed: number };
 
 const USER_MESSAGES: Record<Status, string> = {
-  not_found:
-    "Mod not found. Click Download to open the Steam Workshop page and subscribe. Once the mod finishes downloading in Steam, click Refresh.",
-  ready:
-    "Ready to play! Click Play to start Project Zomboid with the modpack and join the server.",
+  not_found: "Mod not found. Click Download to open the Steam Workshop page and subscribe. Once the mod finishes downloading in Steam, click Refresh.",
+  ready: "Ready to play! Click Play to start Project Zomboid with the modpack and join the server.",
   playing: "Game is running. Please wait until the session ends.",
 };
-
-const APPID = "108600";
-const WORKSHOP_ID = "3487726294";
-
 const MAIN_LABELS: Record<Status, string> = {
   not_found: "Download",
   ready: "Play",
   playing: "Playing...",
 };
+const APPID = "108600";
+const WORKSHOP_ID = "3487726294";
+const SETTINGS_PANEL_ID = "settings-panel";
 
-function SettingsIcon(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg
-      {...props}
-      viewBox="0 0 24 24"
-      width="18"
-      height="18"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 0 0 2.564 1.066c1.543-.89 3.31.877 2.42 2.42a1.724 1.724 0 0 0 1.066 2.564c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 0 0-1.066 2.564c.89 1.543-.877 3.31-2.42 2.42a1.724 1.724 0 0 0-2.564 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 0 0-2.564-1.066c-1.543.89-3.31-.877-2.42-2.42a1.724 1.724 0 0 0-1.066-2.564c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 0 0 1.066-2.564c-.89-1.543.877-3.31 2.42-2.42.996.575 2.273.12 2.564-1.066Z" />
-      <path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
-    </svg>
-  );
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function App() {
   const [showSettings, setShowSettings] = useState(false);
-  const [steamRoot, setSteamRoot] = useState("");
   const [workshopPath, setWorkshopPath] = useState("");
-  const [cachedirPath, setCachedirPath] = useState("");
-  const [gameRootPath, setGameRootPath] = useState("");
+  const [dataPath, setDataPath] = useState("");
+  const [gamePath, setGamePath] = useState("");
   const [log, setLog] = useState("");
   const [status, setStatus] = useState<Status>("not_found");
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<NativeOperation>(null);
+  const [optimizationStatus, setOptimizationStatus] = useState<OptimizationStatus | null>(null);
+  const destructiveOperationInFlight = useRef(false);
+  const settingsToggleRef = useRef<HTMLButtonElement>(null);
 
   const addLog = useCallback((entry: string) => {
-    setLog(prev => `${prev}[${new Date().toLocaleTimeString()}] ${entry}\n`);
+    setLog(previous => previous + "[" + new Date().toLocaleTimeString() + "] " + entry + "\n");
   }, []);
 
-  const openFolder = async (path?: string) => {
-    if (!path) return;
+  const refreshOptimizationStatus = useCallback(async (path: string) => {
     try {
-      await invoke("open_path", { path });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      addLog(`Open folder failed: ${msg}`);
+      const result = await invoke<OptimizationStatus>("get_optimization_status", { workshopPath: path });
+      setOptimizationStatus(result);
+    } catch (error) {
+      setOptimizationStatus(null);
+      addLog("Optimization status failed: " + errorMessage(error));
     }
-  };
+  }, [addLog]);
 
-  const runAutoDetect = async () => {
+  const runAutoDetect = useCallback(async () => {
+    setOperation("refresh");
     try {
-      const res = await invoke<{ steam_root: string; workshop_path: string }>("auto_detect", {
-        workshopId: WORKSHOP_ID,
-      });
-      setSteamRoot(res.steam_root);
-      setWorkshopPath(res.workshop_path);
-      addLog(`Steam: ${res.steam_root}`);
-      addLog(`Workshop: ${res.workshop_path || "(not found)"}`);
-      const resolvedStatus = res.workshop_path ? "ready" : "not_found";
-      setStatus(resolvedStatus);
-      const cz = res.workshop_path
-        ? `${res.workshop_path}\\mods\\13thPandemic\\Zomboid`
+      const result = await invoke<DetectionResult>("auto_detect", { workshopId: WORKSHOP_ID });
+      const nextDataPath = result.workshop_path
+        ? result.workshop_path + "\\mods\\13thPandemic\\Zomboid"
         : "";
-      setCachedirPath(cz);
-      if (cz) {
-        addLog(`Cachedir: ${cz}`);
-      }
+      setWorkshopPath(result.workshop_path);
+      setDataPath(nextDataPath);
+      setStatus(result.workshop_path ? "ready" : "not_found");
+      addLog("Steam: " + result.steam_root);
+      addLog("Workshop: " + (result.workshop_path || "(not found)"));
+      if (nextDataPath) addLog("Cachedir: " + nextDataPath);
       try {
-        const gameRoot = await invoke<string>("resolve_game_root");
-        setGameRootPath(gameRoot);
-      } catch {
-        setGameRootPath("");
+        setGamePath(await invoke<string>("resolve_game_root"));
+      } catch (error) {
+        setGamePath("");
+        addLog("Game root resolution failed: " + errorMessage(error));
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      addLog(`Auto-detect error: ${msg}`);
+      if (result.workshop_path) await refreshOptimizationStatus(result.workshop_path);
+      else setOptimizationStatus(null);
+    } catch (error) {
+      addLog("Auto-detect error: " + errorMessage(error));
+    } finally {
+      setOperation(null);
     }
-  };
+  }, [addLog, refreshOptimizationStatus]);
 
-  useEffect(() => {
-    runAutoDetect();
-  }, []);
+  useEffect(() => { void runAutoDetect(); }, [runAutoDetect]);
 
   useEffect(() => {
     let disposed = false;
+    let registrationFailed = false;
     const unlistenFns: UnlistenFn[] = [];
-
+    const cleanup = () => {
+      for (const unlisten of unlistenFns.splice(0)) unlisten();
+    };
+    const register = (registration: Promise<UnlistenFn>) => registration.then(unlisten => {
+      if (disposed || registrationFailed) unlisten();
+      else unlistenFns.push(unlisten);
+    });
     const attach = async () => {
+      const launchedRegistration = register(Promise.resolve().then(() => listen<{ cachedir?: string }>("pz-session-launched", event => {
+        addLog("Game launch initiated (cachedir: " + (event.payload?.cachedir ?? "(unknown)") + ")");
+      })));
+      const endedRegistration = register(Promise.resolve().then(() => listen<{ cachedir?: string; found?: boolean }>("pz-session-ended", event => {
+        const info = event.payload?.cachedir ?? "(unknown)";
+        addLog(event.payload?.found === false
+          ? "Game session ended (process not detected). Cachedir: " + info
+          : "Game session ended. Cachedir: " + info);
+        setStatus(previous => previous === "playing" ? "ready" : previous);
+        setOperation(null);
+      })));
       try {
-        const unlistenLaunch = await listen<{ cachedir?: string }>(
-          "pz-session-launched",
-          event => {
-            const info = event.payload?.cachedir ?? "(unknown)";
-            addLog(`Game launch initiated (cachedir: ${info})`);
-          }
-        );
-        if (disposed) {
-          unlistenLaunch();
-        } else {
-          unlistenFns.push(unlistenLaunch);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        addLog(`Failed to bind launch listener: ${msg}`);
-      }
-
-      try {
-        const unlistenEnded = await listen<{ cachedir?: string; found?: boolean }>(
-          "pz-session-ended",
-          event => {
-            const info = event.payload?.cachedir ?? "(unknown)";
-            if (event.payload?.found === false) {
-              addLog(`Game session ended (process not detected). Cachedir: ${info}`);
-            } else {
-              addLog(`Game session ended. Cachedir: ${info}`);
-            }
-            setStatus(prev => (prev === "playing" ? "ready" : prev));
-            setBusy(false);
-          }
-        );
-        if (disposed) {
-          unlistenEnded();
-        } else {
-          unlistenFns.push(unlistenEnded);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        addLog(`Failed to bind session listener: ${msg}`);
-        setStatus(prev => (prev === "playing" ? "ready" : prev));
-        setBusy(false);
+        await Promise.all([launchedRegistration, endedRegistration]);
+      } catch (error) {
+        registrationFailed = true;
+        cleanup();
+        addLog("Failed to bind session listeners: " + errorMessage(error));
+        setStatus(previous => previous === "playing" ? "ready" : previous);
+        setOperation(null);
       }
     };
-
-    attach();
-
+    void attach();
     return () => {
       disposed = true;
-      for (const unlisten of unlistenFns) {
-        try {
-          unlisten();
-        } catch {
-          // ignore
-        }
-      }
+      cleanup();
     };
   }, [addLog]);
 
   const handleMainButton = async () => {
     if (status === "not_found") {
-      setBusy(true);
+      setOperation("refresh");
       try {
         await invoke("open_workshop", { workshopId: WORKSHOP_ID });
-        addLog(
-          "Opened Workshop page in Steam. Subscribe to the mod, then click Refresh after download completes."
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        addLog(`Failed to open Workshop: ${msg}`);
+        addLog("Opened Workshop page in Steam. Subscribe to the mod, then click Refresh after download completes.");
+      } catch (error) {
+        addLog("Failed to open Workshop: " + errorMessage(error));
       } finally {
-        setBusy(false);
+        setOperation(null);
       }
       return;
     }
-
-    if (status === "ready") {
-      setBusy(true);
-      setStatus("playing");
-      try {
-        addLog(`Launching with cachedir: ${cachedirPath || "(auto)"}`);
-        await invoke("play", {
-          appid: APPID,
-          workshopId: WORKSHOP_ID,
-          workshopPath,
-        });
-        addLog("Launch command sent. Waiting for Project Zomboid to exit...");
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        addLog(`Play error: ${msg}`);
-        setStatus("ready");
-        setBusy(false);
-      }
-    }
-  };
-
-  const handleApplyOptimizations = async () => {
-    if (!workshopPath) {
-      await message("Workshop path not detected yet. Click Refresh.");
-      return;
-    }
+    if (status !== "ready") return;
+    setOperation("play");
+    setStatus("playing");
     try {
-      setBusy(true);
-      const res = await invoke<{
-        already?: boolean;
-        applied?: boolean;
-        copied?: number;
-        replaced?: number;
-        source: string;
-        dest: string;
-      }>("apply_optimizations", { workshopPath });
-      if (res.already) {
-        await message("Optimizations already applied.");
-      } else {
-        const copied = res.copied ?? 0;
-        const replaced = res.replaced ?? 0;
-        await message(
-          `Optimizations applied. Copied: ${copied}, Replaced: ${replaced}.`
-        );
-        addLog(
-          `Optimizations applied to ${res.dest} from ${res.source}. Copied ${copied}, replaced ${replaced}.`
-        );
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      await message(`Optimization apply failed: ${msg}`);
-    } finally {
-      setBusy(false);
+      addLog("Launching with cachedir: " + (dataPath || "(auto)"));
+      await invoke("play", { appid: APPID, workshopId: WORKSHOP_ID, workshopPath });
+      addLog("Launch command sent. Waiting for Project Zomboid to exit...");
+    } catch (error) {
+      addLog("Play error: " + errorMessage(error));
+      setStatus("ready");
+      setOperation(null);
     }
   };
 
-  const mainLabel = MAIN_LABELS[status];
+  const handleApply = async () => {
+    setOperation("apply");
+    try {
+      const result = await invoke<ApplyResult>("apply_optimizations", { workshopPath });
+      if (result.already) addLog("Optimization already applied; no files changed.");
+      else addLog("Optimization applied. Copied " + (result.copied ?? 0) + ", replaced " + (result.replaced ?? 0) + ".");
+      await refreshOptimizationStatus(workshopPath);
+    } catch (error) {
+      addLog("Apply Optimization failed: " + errorMessage(error));
+    } finally {
+      setOperation(null);
+    }
+  };
 
+  const handleRestore = async () => {
+    if (destructiveOperationInFlight.current) return;
+    destructiveOperationInFlight.current = true;
+    setOperation("restore");
+    try {
+      const result = await invoke<RestoreResult>("restore_optimizations", { workshopPath });
+      addLog(result.restored
+        ? "Original files restored. Restored " + result.files + " files."
+        : "No optimization backup was present; no files changed.");
+      await refreshOptimizationStatus(workshopPath);
+    } catch (error) {
+      addLog("Restore Original Files failed: " + errorMessage(error));
+    } finally {
+      destructiveOperationInFlight.current = false;
+      setOperation(null);
+    }
+  };
+
+  const handleDelete = async (kind: "data" | "everything") => {
+    const label = kind === "data" ? "Delete Data" : "Delete Everything";
+    if (destructiveOperationInFlight.current) return;
+    destructiveOperationInFlight.current = true;
+    setOperation(kind === "data" ? "deleteData" : "deleteEverything");
+    try {
+      const command = kind === "data" ? "delete_data" : "delete_everything";
+      const result = await invoke<DeleteResult>(command, { workshopPath });
+      addLog(label + " completed. Removed " + result.removed + " items.");
+      await refreshOptimizationStatus(workshopPath);
+    } catch (error) {
+      addLog(label + " failed: " + errorMessage(error));
+    } finally {
+      destructiveOperationInFlight.current = false;
+      setOperation(null);
+    }
+  };
+
+  const disabled = operation !== null || status === "playing";
   return (
-    <div className="app-container">
-      <div className="main-panel">
-        <div className="title">PZ 13th Pandemic</div>
-        <div className="message">{USER_MESSAGES[status]}</div>
-        <div style={{ display: "flex", gap: 10 }}>
-          <button
-            className="main-button"
-            disabled={busy || status === "playing"}
-            onClick={handleMainButton}
-            style={{
-              background:
-                busy || status === "playing"
-                  ? "#2a3142"
-                  : "linear-gradient(90deg,#7faaff 0%,#4e7fff 100%)",
-              color: busy || status === "playing" ? "#888" : "#fff",
-              boxShadow:
-                busy || status === "playing" ? "none" : "0 2px 12px #7faaff44",
-              cursor: busy || status === "playing" ? "not-allowed" : "pointer",
-            }}
-          >
-            {mainLabel}
-          </button>
+    <main className={"app-container" + (showSettings ? " app-container--settings-open" : "")}>
+      <section className="main-panel" aria-labelledby="launcher-title">
+        <h1 className="title" id="launcher-title">PZ 13th Pandemic</h1>
+        <p className="message">{USER_MESSAGES[status]}</p>
+        <ActionButton variant="primary" size="main" busy={operation === "play" || operation === "refresh"} disabled={disabled} onClick={handleMainButton}>
+          {MAIN_LABELS[status]}
+        </ActionButton>
+        {status === "not_found" ? (
+          <ActionButton busy={operation === "refresh"} disabled={operation !== null} onClick={runAutoDetect}>Refresh</ActionButton>
+        ) : null}
+      </section>
+
+      {showSettings ? (
+        <div id={SETTINGS_PANEL_ID} className="settings-panel-region">
+          <SettingsPanel
+            dataPath={dataPath}
+            gamePath={gamePath}
+            log={log}
+            onApply={handleApply}
+            onClose={() => { setShowSettings(false); settingsToggleRef.current?.focus(); }}
+            onDeleteData={() => { void handleDelete("data"); }}
+            onDeleteEverything={() => { void handleDelete("everything"); }}
+            onOpenPath={path => { if (path) void invoke("open_path", { path }).catch(error => addLog("Open folder failed: " + errorMessage(error))); }}
+            onRestore={handleRestore}
+            operation={operation}
+            optimizationStatus={optimizationStatus}
+            isPlaying={status === "playing"}
+            workshopDetected={workshopPath.length > 0}
+          />
         </div>
-        {status === "not_found" && (
-          <button
-            className="refresh-button"
-            style={{ cursor: busy ? "not-allowed" : "pointer", opacity: busy ? 0.5 : 1 }}
-            onClick={runAutoDetect}
-            disabled={busy}
-          >
-            Refresh
-          </button>
-        )}
-        <button
-          className="refresh-button"
-          onClick={handleApplyOptimizations}
-          disabled={busy || status !== "ready"}
-        >
-          Apply Optimizations
-        </button>
-      </div>
+      ) : null}
 
-      {showSettings && (
-        <div className="debug-panel">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: 8,
-            }}
-          >
-            <div style={{ fontWeight: 600, color: "#7faaff" }}>Settings & Console</div>
-            <button
-              className="icon-button"
-              onClick={() => setShowSettings(false)}
-              title="Close"
-            >
-              X
-            </button>
-          </div>
-          <div className="debug-panel-grid">
-            <div>Steam root</div>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input value={steamRoot} onChange={event => setSteamRoot(event.target.value)} />
-              <button
-                className="icon-button"
-                onClick={() => openFolder(steamRoot)}
-                title="Open folder"
-              >
-                Open
-              </button>
-            </div>
-
-            <div>Workshop parent</div>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input
-                value={
-                  workshopPath
-                    ? workshopPath.split(/[\\/]/).slice(0, -1).join("\\")
-                    : ""
-                }
-                onChange={() => {}}
-                readOnly
-              />
-              <button
-                className="icon-button"
-                onClick={() =>
-                  openFolder(
-                    workshopPath
-                      ? workshopPath.split(/[\\/]/).slice(0, -1).join("\\")
-                      : ""
-                  )
-                }
-                title="Open folder"
-              >
-                Open
-              </button>
-            </div>
-
-            <div>Cachedir location</div>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input value={cachedirPath} onChange={event => setCachedirPath(event.target.value)} />
-              <button
-                className="icon-button"
-                onClick={() => openFolder(cachedirPath)}
-                title="Open folder"
-              >
-                Open
-              </button>
-            </div>
-
-            <div>Game root</div>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input value={gameRootPath} onChange={() => {}} readOnly />
-              <button
-                className="icon-button"
-                onClick={() => openFolder(gameRootPath)}
-                title="Open folder"
-              >
-                Open
-              </button>
-            </div>
-          </div>
-          <pre className="debug-log">{log}</pre>
-        </div>
-      )}
-
-      <div className="debug-toggle-wrapper">
-        <button
+      <div className="settings-toggle-wrapper">
+        <button ref={settingsToggleRef}
+          type="button"
           onClick={() => setShowSettings(value => !value)}
-          className={`debug-toggle${showSettings ? " active" : ""}`}
+          className={"settings-toggle" + (showSettings ? " active" : "")}
           title={showSettings ? "Hide Settings & Console" : "Show Settings & Console"}
           aria-label={showSettings ? "Hide Settings & Console" : "Show Settings & Console"}
           aria-pressed={showSettings}
+          aria-expanded={showSettings}
+          aria-controls={SETTINGS_PANEL_ID}
         >
           <SettingsIcon aria-hidden="true" />
         </button>
       </div>
-    </div>
+    </main>
   );
 }
 
