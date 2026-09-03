@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod archive;
+mod archive_limits;
 mod cleanup;
 mod discovery;
 mod error;
@@ -124,8 +125,7 @@ async fn get_launcher_settings(
         let _maintenance =
             optimization::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
-        let available = archive::available(&workshop).map_err(|error| error.to_string())?;
-        settings::reconcile_at(&config, &workshop, &available).map_err(|error| error.to_string())
+        settings::read_for_workshop(&config, &workshop).map_err(|error| error.to_string())
     })
     .await
 }
@@ -144,15 +144,13 @@ async fn set_launcher_settings(
         optimization::ensure_no_interrupted_delete_locked(&maintenance)
             .map_err(|error| error.to_string())?;
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
-        let available = archive::available(&workshop).map_err(|error| error.to_string())?;
-        settings::save_at(
+        settings::save_for_workshop(
             &config,
             &workshop,
             settings::LauncherSettings {
                 use_agent,
                 allocation_gb,
             },
-            &available,
         )
         .map_err(|error| error.to_string())
     })

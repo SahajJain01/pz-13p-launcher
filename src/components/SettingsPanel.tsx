@@ -35,6 +35,7 @@ type SettingsPanelProps = {
   readonly isPlaying: boolean;
   readonly workshopDetected: boolean;
   readonly launcherSettings: LauncherSettings | null;
+  readonly saveOutcome: "idle" | "saved" | "failed";
   readonly onSettingsChange: (settings: LauncherSettings) => void;
   readonly onRefresh: () => void;
 };
@@ -79,7 +80,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
             onChange={event => { if (props.launcherSettings) props.onSettingsChange({ ...props.launcherSettings, useAgent: event.target.checked }); }} />
           Enable zbNative agent
         </label>
-        <p className="setting-hint" role="status">{props.operation === "saveSettings" ? "Saving settings…" : props.launcherSettings ? "Settings saved" : "Settings unavailable. Refresh to retry."}</p>
+        <p className="setting-hint" role="status">{props.operation === "saveSettings" ? "Saving settings…" : !props.launcherSettings ? "Settings unavailable. Refresh to retry." : props.saveOutcome === "failed" ? "Save failed. Previous settings kept." : props.saveOutcome === "saved" ? "Settings saved" : "Preferences loaded"}</p>
       </SettingsSection>
 
       <SettingsSection

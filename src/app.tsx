@@ -51,6 +51,7 @@ function App() {
   const [optimizationStatus, setOptimizationStatus] = useState<OptimizationStatus | null>(null);
   const operationInFlight = useRef<NativeOperation>(null);
   const [launcherSettings, setLauncherSettings] = useState<LauncherSettings | null>(null);
+  const [saveOutcome, setSaveOutcome] = useState<"idle" | "saved" | "failed">("idle");
   const settingsToggleRef = useRef<HTMLButtonElement>(null);
 
   const beginOperation = useCallback((next: Exclude<NativeOperation, null>) => {
@@ -83,6 +84,7 @@ function App() {
 
   const runAutoDetect = useCallback(async () => {
     if (!beginOperation("refresh")) return;
+    setSaveOutcome("idle");
     try {
       const result = await invoke<DetectionResult>("auto_detect", { workshopId: WORKSHOP_ID });
       const nextDataPath = result.workshop_path
@@ -214,10 +216,12 @@ function App() {
     try {
       const saved = await invoke<LauncherSettings>("set_launcher_settings", { workshopPath, ...next });
       setLauncherSettings(saved);
+      setSaveOutcome("saved");
       addLog("Launcher settings saved.");
       await refreshOptimizationStatus(workshopPath);
     } catch (error) {
       addLog("Save settings failed: " + errorMessage(error));
+      setSaveOutcome("failed");
     } finally { endOperation(); }
   };
 
@@ -249,6 +253,7 @@ function App() {
             operation={operation}
             optimizationStatus={optimizationStatus}
             launcherSettings={launcherSettings}
+            saveOutcome={saveOutcome}
             onSettingsChange={next => { void handleSettingsChange(next); }}
             onRefresh={() => { void runAutoDetect(); }}
             isPlaying={status === "playing"}

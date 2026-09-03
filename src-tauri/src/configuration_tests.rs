@@ -152,6 +152,53 @@ fn corrupt_preferences_are_not_silently_reset_or_overwritten() {
     assert_eq!(fs::read(file).unwrap(), b"broken");
 }
 
+#[test]
+fn invalid_optional_archive_does_not_hide_preferences_or_block_agent_updates() {
+    for empty_zip in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join("config");
+        let workshop = temp.path().join("workshop");
+        zip_fixture(&workshop, &[]);
+        settings::save_at(
+            &config,
+            &workshop,
+            settings::LauncherSettings {
+                use_agent: true,
+                allocation_gb: Some(8),
+            },
+            &[8],
+        )
+        .unwrap();
+        if empty_zip {
+            write_archive(&workshop, &[("Launcher/ProjectZomboid/file", b"file")]);
+        } else {
+            fs::write(archive::source_path(&workshop), b"truncated zip").unwrap();
+        }
+        let loaded = settings::read_for_workshop(&config, &workshop).unwrap();
+        assert!(loaded.use_agent);
+        assert_eq!(loaded.allocation_gb, None);
+        let saved = settings::save_for_workshop(
+            &config,
+            &workshop,
+            settings::LauncherSettings {
+                use_agent: false,
+                allocation_gb: None,
+            },
+        )
+        .unwrap();
+        assert!(!saved.use_agent);
+        assert!(settings::save_for_workshop(
+            &config,
+            &workshop,
+            settings::LauncherSettings {
+                use_agent: false,
+                allocation_gb: Some(8)
+            }
+        )
+        .is_err());
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn archive_and_preferences_reject_filesystem_links() {

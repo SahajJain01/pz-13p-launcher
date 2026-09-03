@@ -76,6 +76,7 @@ impl Bundle {
         }
         snapshot.as_file().sync_all().map_err(invalid)?;
         snapshot.seek(SeekFrom::Start(0)).map_err(invalid)?;
+        crate::archive_limits::check(&mut snapshot.reopen().map_err(invalid)?, MAX_ENTRIES as u64)?;
         let mut zip = ZipArchive::new(snapshot.reopen().map_err(invalid)?).map_err(invalid)?;
         validate_central_directory(&snapshot, zip.central_directory_start(), zip.len())?;
         if zip.has_overlapping_files().map_err(invalid)? {

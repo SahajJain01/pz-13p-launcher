@@ -119,6 +119,32 @@ pub(crate) fn read_at(config: &Path, workshop: &Path) -> BackendResult<LauncherS
     })
 }
 
+/// Optimization is optional. Archive errors are reported by status/Apply, not by
+/// launch preference loading; an unavailable inventory invalidates only RAM selection.
+pub(crate) fn read_for_workshop(config: &Path, workshop: &Path) -> BackendResult<LauncherSettings> {
+    let available = crate::archive::available(workshop).unwrap_or_default();
+    reconcile_at(config, workshop, &available)
+}
+
+pub(crate) fn save_for_workshop(
+    config: &Path,
+    workshop: &Path,
+    mut value: LauncherSettings,
+) -> BackendResult<LauncherSettings> {
+    let current = read_at(config, workshop)?;
+    let available = crate::archive::available(workshop).unwrap_or_default();
+    // An agent-only update may carry a now-stale unchanged RAM value. Clear it;
+    // never silently accept an explicitly requested, unavailable allocation.
+    if value.allocation_gb == current.allocation_gb
+        && value
+            .allocation_gb
+            .is_some_and(|gb| !available.contains(&gb))
+    {
+        value.allocation_gb = None;
+    }
+    save_at(config, workshop, value, &available)
+}
+
 pub(crate) fn save_at(
     config: &Path,
     workshop: &Path,

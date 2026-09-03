@@ -86,7 +86,7 @@ play({ appid, workshopId, workshopPath })
 apply_optimizations({ workshopPath })
 ```
 
-Play and Apply read preferences natively; their payloads are unchanged. All native actions and preference controls are disabled while an operation is active or a game session is playing. Failed saves retain the last confirmed UI value and log the error.
+Play and Apply read preferences natively; their payloads are unchanged. A missing or invalid optional archive clears the RAM selection and blocks Apply, but does not block Play or saving the agent preference. Corrupt preference storage still fails closed. All native actions and preference controls are disabled while an operation is active or a game session is playing. Failed saves retain the last confirmed UI value and report failure rather than success.
 
 ## Safety and Maintenance
 
@@ -104,8 +104,7 @@ Owner proof: <workshop>\\mods\\13thPandemic\\Launcher\\optimizations.owner
 
 The owner sidecar contains the SHA-256 digest of the exact manifest bytes and an
 independent copy of the complete ownership manifest written by Apply. Delete
-Everything's automatic restore and
-Delete Everything also require the backup tree to exactly match every overwritten
+Everything's automatic restore also requires the backup tree to exactly match every overwritten
 entry, and fail closed before mutating Game or Data when ownership state is missing,
 extra, unsafe, or mismatched. This detects corruption or independent edits; it is
 not cryptographic protection against a privileged attacker who can rewrite all
@@ -222,6 +221,7 @@ bun run lint         # or npm run lint
 bun x vitest run     # one-shot frontend tests
 bun run test         # Vitest watch mode; do not use Bun’s native test runner
 bun run build        # TypeScript and production frontend build
+bun install --frozen-lockfile # reproducible dependency verification
 cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
 cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps
 cargo test --manifest-path src-tauri/Cargo.toml
@@ -248,6 +248,10 @@ if (import.meta.env.DEV) {
 
 Validation uses temporary fixtures and parsed configuration only. Do not run the
 cleanup commands against a real Workshop, Data Folder, or Game Folder during QA.
+
+For browser layout and keyboard QA, run the dev server and open `/qa/preview.html`.
+This development-only fixture simulates IPC; it cannot launch the game or mutate
+native files. It is not included in the production entry point.
 
 ## Release verification
 

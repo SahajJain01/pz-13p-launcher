@@ -101,6 +101,8 @@ describe("App", () => {
     expect(screen.getByLabelText("Enable zbNative agent")).not.toBeChecked();
     await act(async () => failSave?.(new Error("disk full")));
     expect(screen.getByRole("log")).toHaveTextContent("disk full");
+    expect(screen.getByRole("status")).toHaveTextContent("Save failed. Previous settings kept.");
+    expect(screen.queryByText("Settings saved")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Enable zbNative agent")).not.toBeChecked();
     expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
   });
@@ -149,6 +151,23 @@ describe("App", () => {
     expect(screen.getByLabelText("RAM allocation")).toHaveValue("");
     expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
     expect(invokeMock).not.toHaveBeenCalledWith("restore_optimizations", expect.anything());
+  });
+
+  it("keeps ordinary Play and agent settings available when the optimization archive is invalid", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: true, allocationGb: null });
+      if (command === "get_optimization_status") return Promise.reject(new Error("Launcher.xml is malformed"));
+      return Promise.resolve(undefined);
+    });
+    render(<App />);
+    await openSettings();
+    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
+    expect(screen.getByLabelText("Enable zbNative agent")).toBeEnabled();
+    expect(screen.getByLabelText("Enable zbNative agent")).toBeChecked();
+    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
+    expect(screen.getByRole("log")).toHaveTextContent("Launcher.xml is malformed");
   });
 
   it("does not let a late session event unlock pending settings IPC", async () => {
@@ -305,6 +324,7 @@ describe("App", () => {
           operation={null}
           optimizationStatus={optimizationStatus}
           launcherSettings={{ useAgent: false, allocationGb: 8 }}
+          saveOutcome="idle"
           onSettingsChange={() => {}}
           onRefresh={() => {}}
           workshopDetected

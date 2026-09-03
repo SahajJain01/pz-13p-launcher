@@ -106,6 +106,7 @@ The IPC contract uses `get_optimization_status` returning `{ state: "not_applied
 - The panel is not a modal and does not trap focus; it is a persistent utility popover. Close remains first-class and keyboard accessible.
 - Native result schemas and Tauri command registration are part of the integrated safety change; this frontend consumes the exact `{ workshopPath }` contracts, while native safety remains covered by the backend tests.
 - React Grab and React Scan remain optional to avoid unnecessary production dependencies. The guarded adapter is safe with or without those packages; React Doctor remains a static/CLI concern and is not dynamically loaded into the launcher runtime.
+- React Doctor's SettingsPanel control-flow-complexity warning is accepted maintenance debt; it does not waive behavior, accessibility, or release checks. Missing optional archives disable Apply only; saving agent settings and ordinary Play remain available. Failed preference saves must announce failure, not "Settings saved".
 
 ## 9. Validation and review
 

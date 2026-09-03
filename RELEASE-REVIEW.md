@@ -24,6 +24,25 @@ Each review must be read-only against the same completed diff and report severit
 
 ## Verification record
 
-Pending final reconciliation. Required gates: lint, Vitest, production build, Rust fmt/tests/check, Tauri packaging, real-browser layouts and keyboard at 375/768/1280px, Windows native-dialog and launcher smoke checks. Only temporary fixtures may be mutated during tests. Artifact hashes and final commit/tag will be recorded with release evidence.
+Implementation snapshot reviewed independently: `193611e..afb5f407c7353841983de207b2b22bf4ce1a361e`. All four reviewers were read-only and received identical requirements and source boundaries.
+
+| Reviewer | Findings | Reconciliation |
+| --- | --- | --- |
+| Averroes — native safety | P2 ZIP parser could allocate an unbounded declared ZIP64 index before checking the entry limit. | Added bounded EOCD/ZIP64 and actual-directory-count preflight before parser construction; four regression tests. |
+| Linnaeus — frontend | P2 malformed optional archive prevented ordinary Play and agent updates; P3 failed save still announced success. | Archive errors now clear RAM/block Apply only; preference corruption still fails closed. Save outcome explicitly distinguishes loaded/saved/failed and retains confirmed values. |
+| Aristotle — requirements/tests | Independently confirmed the archive/Play coupling and requested regression evidence. | Deduplicated with frontend finding; native and rendered-IPC tests cover invalid archive, agent updates, stale RAM and error status. |
+| Poincare — release | P1 frozen JS/native Tauri dependency versions differed despite a working local installation. | Pinned compatible API/CLI/dialog/opener versions, regenerated and committed the JS lockfile, tested frozen install; native lockfile retained. |
+
+No actionable finding was dismissed as unsupported. Focused follow-up reviews and final packaging results are recorded below when complete.
+
+Executed after reconciliation: frozen Bun install, ESLint, 26 Vitest tests, TypeScript/Vite production build, Rust formatting, 90 native tests (one process-name integration test excluded from the parallel run), and Cargo check all passed. The excluded process test also passed separately with `--ignored --test-threads=1`. Filesystem tests used temporary fixtures only.
+
+Browser skill QA used the explicitly simulated `/qa/preview.html` fixture: 375x812, 768x1024 and 1280x900 layouts inspected without horizontal overflow; narrow stacked paths, scrollable Settings, keyboard focus ring/navigation and close-focus restoration checked. This is browser evidence, not native filesystem integration evidence.
+
+Computer Use smoke: the preliminary Windows release launched with real Steam/Workshop discovery. The Delete Everything native dialog displayed the archive-deletion/automatic-restore scope. Cancellation was verified in Console as `Operation cancelled; no files were changed`, with actions unlocked. No real Game/Data files were mutated and no game session was started. A disposable Cargo-example dialog harness failed Windows loader startup because it lacked Common Controls v6 resource linkage; the release binary had the resource and displayed the real dialog. The unused harness was removed rather than shipped.
+
+React Doctor: 92/100, one non-blocking SettingsPanel control-flow-complexity warning (accepted maintenance debt). Bun audit fixes removed 48 advisories from the dev/build dependency tree. One low-severity esbuild dev-server advisory remains: [GHSA-g7r4-m6w7-qqqr](https://github.com/evanw/esbuild/security/advisories/GHSA-g7r4-m6w7-qqqr). It concerns esbuild's Windows `servedir` HTTP API; this project uses Vite's server and esbuild transforms/contexts, not that API, and esbuild is not shipped in the launcher. Retain Vite's supported esbuild range rather than force an incompatible 0.x override; do not start an esbuild file server from this checkout.
+
+Limitations: the real nested modpack archive was unavailable on this PC, so mapping/install/restore were verified with synthetic ZIP/tempfile fixtures, not the distributor's payload. Actual Steam game startup/server connection and installation/uninstallation of MSI/NSIS were not exercised. Artifacts are unsigned. Browser mocks, preliminary packaging and jsdom tests do not substitute for final-commit packaging or native-dialog evidence. Final commit/tag and artifact SHA-256 hashes belong in the published release and checksum asset.
 
 The merge baseline (193611e) passed lint, 21 frontend tests, 73 native tests (one process test intentionally excluded from the parallel suite), production build, Rust fmt and check. This is baseline evidence, not a claim that v0.4.0 is released.
