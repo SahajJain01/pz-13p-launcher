@@ -28,12 +28,12 @@ Implementation snapshot reviewed independently: `193611e..afb5f407c7353841983de2
 
 | Reviewer | Findings | Reconciliation |
 | --- | --- | --- |
-| Averroes — native safety | P2 ZIP parser could allocate an unbounded declared ZIP64 index before checking the entry limit. | Added bounded EOCD/ZIP64 and actual-directory-count preflight before parser construction; four regression tests. |
+| Averroes — native safety | P2 ZIP parser could allocate an unbounded declared ZIP64 index before checking the entry limit; focused review found fallback to an older directory bypassed the initial fix. | Reproduced fallback red-first with a two-entry fixture. Added bounded preflight plus a poisoning candidate-seek guard, fixed archive offset, parsed identity/count checks and verified metadata reuse. Bounded central/ZIP64 extension metadata. Nine targeted parser tests cover fallback, comments, valid ZIP32/ZIP64, poison behavior and limits. |
 | Linnaeus — frontend | P2 malformed optional archive prevented ordinary Play and agent updates; P3 failed save still announced success. | Archive errors now clear RAM/block Apply only; preference corruption still fails closed. Save outcome explicitly distinguishes loaded/saved/failed and retains confirmed values. |
 | Aristotle — requirements/tests | Independently confirmed the archive/Play coupling and requested regression evidence. | Deduplicated with frontend finding; native and rendered-IPC tests cover invalid archive, agent updates, stale RAM and error status. |
 | Poincare — release | P1 frozen JS/native Tauri dependency versions differed despite a working local installation. | Pinned compatible API/CLI/dialog/opener versions, regenerated and committed the JS lockfile, tested frozen install; native lockfile retained. |
 
-No actionable finding was dismissed as unsupported. Focused follow-up reviews and final packaging results are recorded below when complete.
+No actionable finding was dismissed as unsupported. At `7216d5f`, frontend, requirements and release reviewers reported no remaining actionable findings; native review correctly held publication for the fallback bypass. Final native re-review and post-fix packaging remain publication gates.
 
 Executed after reconciliation: frozen Bun install, ESLint, 26 Vitest tests, TypeScript/Vite production build, Rust formatting, 90 native tests (one process-name integration test excluded from the parallel run), and Cargo check all passed. The excluded process test also passed separately with `--ignored --test-threads=1`. Filesystem tests used temporary fixtures only.
 

@@ -11,7 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::{NamedTempFile, TempDir};
-use zip::ZipArchive;
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
@@ -34,6 +33,7 @@ struct Entry {
 
 pub(crate) struct Bundle {
     snapshot: NamedTempFile,
+    metadata: std::sync::Arc<zip::read::ZipArchiveMetadata>,
     entries: Vec<Entry>,
     allocations: Vec<u32>,
     pub(crate) sha256: String,
@@ -76,8 +76,8 @@ impl Bundle {
         }
         snapshot.as_file().sync_all().map_err(invalid)?;
         snapshot.seek(SeekFrom::Start(0)).map_err(invalid)?;
-        crate::archive_limits::check(&mut snapshot.reopen().map_err(invalid)?, MAX_ENTRIES as u64)?;
-        let mut zip = ZipArchive::new(snapshot.reopen().map_err(invalid)?).map_err(invalid)?;
+        let mut zip =
+            crate::archive_limits::open(snapshot.reopen().map_err(invalid)?, MAX_ENTRIES as u64)?;
         validate_central_directory(&snapshot, zip.central_directory_start(), zip.len())?;
         if zip.has_overlapping_files().map_err(invalid)? {
             return Err(invalid("overlapping entries"));
@@ -184,6 +184,7 @@ impl Bundle {
         validate_tree(&archive_paths)?;
         validate_tree(&destinations)?;
         Ok(Self {
+            metadata: zip.metadata(),
             snapshot,
             entries,
             allocations: presets.into_iter().collect(),
@@ -201,7 +202,14 @@ impl Bundle {
         }
         let staging = TempDir::new().map_err(invalid)?;
         let root = paths::canonical_directory(staging.path())?;
-        let mut zip = ZipArchive::new(self.snapshot.reopen().map_err(invalid)?).map_err(invalid)?;
+        // SAFETY: metadata was validated from this same private, immutable snapshot.
+        // Reusing it prevents a second parser pass from selecting any other directory.
+        let mut zip = unsafe {
+            zip::ZipArchive::unsafe_new_with_metadata(
+                self.snapshot.reopen().map_err(invalid)?,
+                self.metadata.clone(),
+            )
+        };
         for entry in &self.entries {
             // Read every regular entry to verify CRC/decompression, including unselected presets.
             let mut input = zip.by_index(entry.index).map_err(invalid)?;
