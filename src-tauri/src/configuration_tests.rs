@@ -1,5 +1,47 @@
 use crate::{archive, launch, optimization, paths, settings};
 
+#[test]
+fn archive_source_is_beside_data_not_inside_it() {
+    let temp = TempDir::new().unwrap();
+    let expected = temp.path().join("mods/13thPandemic/Launcher.xml");
+    assert_eq!(archive::source_path(temp.path()), expected);
+    zip_fixture(temp.path(), &[]);
+    assert!(expected.is_file());
+    assert_eq!(
+        archive::Bundle::open(temp.path()).unwrap().allocations(),
+        [8, 12]
+    );
+    assert!(!paths::launcher_root(temp.path()).exists());
+}
+
+#[test]
+fn nested_archive_is_not_an_apply_fallback() {
+    let temp = TempDir::new().unwrap();
+    zip_fixture(temp.path(), &[]);
+    let nested = paths::workshop_zomboid_root(temp.path())
+        .join("Workshop/13thPandemic/Contents/mods/13thPandemic/Launcher.xml");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fs::rename(archive::source_path(temp.path()), &nested).unwrap();
+    assert!(matches!(
+        archive::Bundle::open(temp.path()),
+        Err(crate::error::BackendError::NotFound(_))
+    ));
+}
+
+#[test]
+fn delete_data_preserves_top_level_archive_but_clears_nested_copy() {
+    let temp = TempDir::new().unwrap();
+    zip_fixture(temp.path(), &[]);
+    let source = archive::source_path(temp.path());
+    let original = fs::read(&source).unwrap();
+    let data = paths::workshop_zomboid_root(temp.path());
+    fs::create_dir_all(data.join("Workshop")).unwrap();
+    fs::write(data.join("Workshop/Launcher.xml"), b"obsolete").unwrap();
+    crate::delete_data_at_root(temp.path()).unwrap();
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert!(!data.join("Workshop").exists());
+}
+
 fn write_archive(workshop: &Path, entries: &[(&str, &[u8])]) {
     let path = archive::source_path(workshop);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -365,7 +407,7 @@ fn preferences_persist_per_workshop_and_stale_presets_clear() {
 }
 
 #[test]
-fn archive_apply_preserves_originals_and_delete_everything_removes_the_archive() {
+fn archive_apply_and_delete_everything_preserve_top_level_archive_for_reapply() {
     let temp = TempDir::new().unwrap();
     let workshop = temp.path().join("workshop");
     let game = temp.path().join("game");
@@ -373,6 +415,10 @@ fn archive_apply_preserves_originals_and_delete_everything_removes_the_archive()
     fs::write(game.join("zombie/original.txt"), b"vanilla").unwrap();
     fs::write(game.join("unrelated"), b"keep").unwrap();
     zip_fixture(&workshop, &[]);
+    let source_bytes = fs::read(archive::source_path(&workshop)).unwrap();
+    let data = paths::workshop_zomboid_root(&workshop);
+    fs::create_dir_all(data.join("Workshop")).unwrap();
+    fs::write(data.join("Workshop/Launcher.xml"), b"old nested archive").unwrap();
     let apply = |gb| {
         let lock = optimization::acquire_maintenance_lock(&workshop).unwrap();
         optimization::apply_archive_locked(&lock, &game, Some(gb))
@@ -394,5 +440,10 @@ fn archive_apply_preserves_originals_and_delete_everything_removes_the_archive()
     );
     assert!(!game.join("media/new.txt").exists());
     assert_eq!(fs::read(game.join("unrelated")).unwrap(), b"keep");
-    assert!(!archive::source_path(&workshop).exists());
+    assert_eq!(
+        fs::read(archive::source_path(&workshop)).unwrap(),
+        source_bytes
+    );
+    assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+    assert!(apply(12).unwrap().applied);
 }

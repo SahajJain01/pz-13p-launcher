@@ -44,7 +44,7 @@
 - Launches Project Zomboid through Steam with `-cachedir` pointing to the pseudo mod's Zomboid folder.
 - Provides an optional optimization step that syncs the workshop's performance files into the game install if needed.
 
-v0.4.0 is one configurable release. **Enable zbNative agent** is off by default and saved per Workshop installation. With it disabled, launch arguments are:
+v0.4.1 is one configurable release. **Enable zbNative agent** is off by default and saved per Workshop installation. With it disabled, launch arguments are:
 
 ```text
 -applaunch
@@ -58,10 +58,10 @@ Enabling the agent inserts `-agentlib:zbNative` and `--` immediately after `1086
 
 ## Required optimization archive
 
-The source is a ZIP payload named `Launcher.xml`, at this exact location (there is no fallback to the old direct source folder):
+The launcher executable is a separate download. The source is a ZIP payload named `Launcher.xml`, at this exact location (there is no fallback to the old direct source folder):
 
 ```text
-<workshopPath>\mods\13thPandemic\Zomboid\Workshop\13thPandemic\Contents\mods\13thPandemic\Launcher.xml
+<workshopPath>\mods\13thPandemic\Launcher.xml
 ```
 
 | Archive contents | Game Folder destination |
@@ -127,7 +127,7 @@ The cleaning actions are deliberately different:
   restores every manifested overwritten file from its backup and removes every
   manifested file that Optimization added. Unrelated Game files and Workshop contents outside the Data Folder remain untouched.
 
-**Both cleaning actions delete the nested Launcher.xml archive**, because it resides under Data/Workshop. This is intentional: download/repopulate the archive again before applying Optimization. Delete Everything has no Data exceptions. The Data root itself remains. Preferences and backup state remain outside it. Changing archive bytes or selected allocation after Apply requires Delete Everything before reapplying; reverting the choice/source to the applied identity remains idempotent. Successful restore removes the manifest, owner proof, and backup set. Legacy v0.3.0 manifests remain restorable without an archive.
+**Both cleaning actions preserve the required top-level Launcher.xml**, because it is outside Data. Old nested copies under Data/Workshop are still deleted. Cleanup scope is not broadened. Delete Everything has no Data exceptions. The Data root itself remains. Preferences and backup state remain outside it. Changing archive bytes or selected allocation after Apply requires Delete Everything before reapplying; reverting the choice/source to the applied identity remains idempotent. Successful restore removes the manifest, owner proof, and backup set. Legacy v0.3.0 manifests remain restorable without an archive.
 
 Delete Everything durably records `clearing_data` / `data_cleared` progress before
 and after the ordered Data clear. If Game rollback fails afterward, the marker,
@@ -258,6 +258,11 @@ native files. It is not included in the production entry point.
 Commit both `bun.lock` and `src-tauri/Cargo.lock`. Before publishing, run the commands above plus `bun run tauri build`, browser layout/keyboard QA at 375/768/1280px, and Windows launcher/native-dialog smoke checks using temporary fixtures only. Run four independent read-only reviews (native safety, frontend integration, requirements/tests, release readiness) against the same source; reconcile findings and rebuild artifacts after fixes. Record commit, tag, artifact SHA-256 hashes, executed checks, and limitations. Do not claim browser or native-dialog QA from jsdom tests alone.
 
 ## Troubleshooting
+
+- No RAM presets: check the exact archive path shown in Settings, update the Workshop item in Steam, then Refresh. The old loose ProjectZomboid folder and nested archive path are not Apply fallbacks. Native validation errors appear inline.
+- No extension rename or pre-extracted Launcher folder is required. Extraction uses private temporary staging. Launcher/maintenance.lock is concurrency bookkeeping, not proof of extraction.
+- Nested archives such as jre64.xml are not recursively unpacked; put expanded runtime files under Launcher/ProjectZomboid/jre64/. Do not include a common ProjectZomboid64.json alongside allocation presets: they collide at the Game destination.
+- v0.4.1 follows the distributor's folder screenshots. The actual new archive was unavailable during validation; tests use representative fixtures, not that payload.
 
 - "Mod not found" ? Click "Download" to open Steam; subscribe and wait for the download, then press "Refresh".
 - "Optimizations already applied" ? The optimization files in your game folder match the workshop versions. No action needed.

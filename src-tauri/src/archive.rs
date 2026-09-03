@@ -16,8 +16,10 @@ const MAX_ENTRIES: usize = 100_000;
 const MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 pub(crate) fn source_path(workshop: &Path) -> PathBuf {
-    paths::workshop_zomboid_root(workshop)
-        .join("Workshop/13thPandemic/Contents/mods/13thPandemic/Launcher.xml")
+    workshop
+        .join("mods")
+        .join(paths::MODPACK_DIR)
+        .join("Launcher.xml")
 }
 
 fn invalid(message: impl std::fmt::Display) -> BackendError {

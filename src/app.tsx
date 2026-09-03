@@ -49,6 +49,7 @@ function App() {
   const [status, setStatus] = useState<Status>("not_found");
   const [operation, setOperation] = useState<NativeOperation>(null);
   const [optimizationStatus, setOptimizationStatus] = useState<OptimizationStatus | null>(null);
+  const [optimizationError, setOptimizationError] = useState<string | null>(null);
   const operationInFlight = useRef<NativeOperation>(null);
   const [launcherSettings, setLauncherSettings] = useState<LauncherSettings | null>(null);
   const [saveOutcome, setSaveOutcome] = useState<"idle" | "saved" | "failed">("idle");
@@ -76,8 +77,10 @@ function App() {
     try {
       const result = await invoke<OptimizationStatus>("get_optimization_status", { workshopPath: path });
       setOptimizationStatus(result);
+      setOptimizationError(null);
     } catch (error) {
       setOptimizationStatus(null);
+      setOptimizationError(errorMessage(error));
       addLog("Optimization status failed: " + errorMessage(error));
     }
   }, [addLog]);
@@ -103,7 +106,7 @@ function App() {
         addLog("Game root resolution failed: " + errorMessage(error));
       }
       if (result.workshop_path) await refreshOptimizationStatus(result.workshop_path);
-      else { setOptimizationStatus(null); setLauncherSettings(null); }
+      else { setOptimizationStatus(null); setOptimizationError(null); setLauncherSettings(null); }
     } catch (error) {
       addLog("Auto-detect error: " + errorMessage(error));
     } finally {
@@ -242,6 +245,8 @@ function App() {
       {showSettings ? (
         <div id={SETTINGS_PANEL_ID} className="settings-panel-region">
           <SettingsPanel
+            archivePath={workshopPath ? workshopPath + "\\mods\\13thPandemic\\Launcher.xml" : ""}
+            optimizationError={optimizationError}
             dataPath={dataPath}
             gamePath={gamePath}
             log={log}

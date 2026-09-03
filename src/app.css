@@ -302,7 +302,7 @@ summary:focus-visible {
   font: inherit;
 }
 .setting-select:disabled, .setting-checkbox input:disabled { opacity: var(--opacity-disabled); }
-.setting-hint { color: var(--color-text-muted); font-size: var(--text-sm); }
+.setting-hint { color: var(--color-text-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .setting-select:focus-visible, .setting-checkbox input:focus-visible {
   outline: var(--border-panel) solid var(--color-focus);
   outline-offset: var(--space-1);

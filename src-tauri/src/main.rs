@@ -219,7 +219,7 @@ async fn delete_data(
     require_confirmation(
         &app_handle,
         "Delete Data",
-        "Delete Data contents except Lua, Mods, and options.ini? This includes the nested Launcher.xml archive. You will need to download it again for Optimization. This cannot be undone.",
+        "Delete Data contents except Lua, Mods, and options.ini? The top-level Launcher.xml outside Data will be preserved. Anything inside Data/Workshop will be deleted. Data deletion cannot be undone.",
     )
     .await?;
     delete_data_at_path(&workshop_path)
@@ -265,7 +265,7 @@ async fn delete_everything(
     require_confirmation(
         &app_handle,
         "Delete Everything",
-        "Delete all Data contents, including Launcher.xml, and automatically restore all Optimization-owned Game files? Unrelated Game files and saved launcher settings stay untouched. Download Launcher.xml again before applying Optimization. Data deletion cannot be undone.",
+        "Delete all Data contents and automatically restore all Optimization-owned Game files? The top-level Launcher.xml outside Data, unrelated Game files, and saved launcher settings stay untouched. Data deletion cannot be undone.",
     )
     .await?;
     delete_everything_at_path(&workshop_path)

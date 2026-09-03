@@ -22,6 +22,8 @@ export type OptimizationStatus = {
 export type LauncherSettings = { readonly useAgent: boolean; readonly allocationGb: number | null };
 
 type SettingsPanelProps = {
+  readonly archivePath: string;
+  readonly optimizationError: string | null;
   readonly dataPath: string;
   readonly gamePath: string;
   readonly log: string;
@@ -96,7 +98,12 @@ export function SettingsPanel(props: SettingsPanelProps) {
           <option value="" disabled>Select RAM allocation</option>
           {allocations.map(gb => <option key={gb} value={gb}>{gb} GB</option>)}
         </select>
-        {!allocations.length ? <p className="setting-hint">No presets available. Download the required Launcher.xml archive and Refresh.</p> : null}
+        {props.archivePath ? <p className="setting-hint">Expected archive: <code>{props.archivePath}</code></p> : null}
+        {props.optimizationError
+          ? <p className="setting-hint" role="alert">Optimization unavailable: {props.optimizationError}</p>
+          : !allocations.length && props.workshopDetected
+            ? <p className="setting-hint">No RAM presets found at the expected archive path. Update the modpack in Steam, then Refresh. Launcher.xml must be beside the Zomboid folder.</p>
+            : null}
         <div className="settings-actions">
           <ActionButton busy={props.operation === "apply"} disabled={disabled || !props.launcherSettings?.allocationGb || !allocations.includes(props.launcherSettings.allocationGb)} onClick={props.onApply}>
             {props.operation === "apply" ? "Applying…" : "Apply Optimization"}
@@ -105,7 +112,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         </div>
       </SettingsSection>
 
-      <SettingsSection title="Cleaning" description="Both actions delete the nested Launcher.xml archive; download it again before applying Optimization. Delete Data preserves Lua, Mods, and options.ini. Delete Everything clears all Data and automatically restores vanilla Game files changed by Optimization.">
+      <SettingsSection title="Cleaning" description="The top-level Launcher.xml is preserved outside Data. Delete Data preserves Lua, Mods, and options.ini. Delete Everything clears all Data and automatically restores vanilla Game files changed by Optimization.">
         <div className="settings-actions">
           <ActionButton variant="danger" busy={props.operation === "deleteData"} disabled={disabled} onClick={props.onDeleteData}>
             {props.operation === "deleteData" ? "Deleting Data…" : "Delete Data"}

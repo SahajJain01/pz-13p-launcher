@@ -7,7 +7,7 @@ import App from "../src/app";
 if (!import.meta.env.DEV) throw new Error("QA fixture is development-only");
 let settings = { useAgent: false, allocationGb: null as number | null };
 let applied = false;
-let available = [8, 12, 16, 20, 24, 28, 32, 36, 40];
+const available = new URLSearchParams(location.search).has("missing") ? [] : [8, 12, 16, 20, 24, 28, 32, 36, 40];
 mockIPC(async (command, args) => {
   await new Promise(resolve => setTimeout(resolve, 180));
   switch (command) {
@@ -18,7 +18,7 @@ mockIPC(async (command, args) => {
     case "get_optimization_status": return { state: applied ? "applied" : "not_applied", files: applied ? 125 : 0, destination_root: "D:\\SteamLibrary\\steamapps\\common\\ProjectZomboid", available_allocations: available };
     case "apply_optimizations": applied = true; return { copied: 100, replaced: 25, source: "QA archive", dest: "QA game" };
     case "delete_data": throw new Error("QA native cancellation — no files changed");
-    case "delete_everything": applied = false; available = []; settings = { ...settings, allocationGb: null }; return { removed: 4 };
+    case "delete_everything": applied = false; return { removed: 4 };
     case "play": throw new Error("QA fixture: game launch disabled");
     default: return undefined;
   }
