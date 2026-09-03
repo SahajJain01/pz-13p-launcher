@@ -1,8 +1,7 @@
 # PROJECT KNOWLEDGE BASE
 
-**Generated:** 2026-08-25T12:00:00+07:00
-**Commit:** 0b8f18d
-**Branch:** release/v0.3.0
+**Maintained for:** configurable v0.4.0
+**Branch:** release/v0.4.0
 
 ## OVERVIEW
 
@@ -22,7 +21,8 @@ Windows-focused Tauri 2 desktop launcher for the Project Zomboid “13th Pandemi
 │   ├── src/main.rs            # Tauri wiring and compatibility command wrappers
 │   ├── src/discovery.rs, paths.rs, launch.rs # native discovery/path/launch policy
 │   ├── src/optimization/      # manifest, backup, restore, and cleanup policy
-│   ├── src/safety_tests.rs    # tempfile-backed native safety tests
+│   ├── src/archive.rs, settings.rs # ZIP mapping and persisted preferences
+│   ├── src/safety_tests/, configuration_tests.rs # temporary native fixtures
 │   ├── tauri.conf.json        # dev/build/window/bundle integration
 │   └── capabilities/default.json # window permissions
 ├── public/                    # static web assets
@@ -40,7 +40,7 @@ Windows-focused Tauri 2 desktop launcher for the Project Zomboid “13th Pandemi
 | Change optimization/cleanup | `src-tauri/src/optimization/`, `src-tauri/src/main.rs` | Apply, status, full restore, and Data-folder cleanup use the manifest-owned safety contract. |
 | Change Tauri permissions | `src-tauri/capabilities/default.json` | Update permissions deliberately with native API changes. |
 | Change dev/build integration | `vite.config.ts`, `src-tauri/tauri.conf.json` | Vite port is fixed at `1420`; Tauri expects `../dist`. |
-| Add or update tests | `src/app.test.tsx`, `src-tauri/src/safety_tests.rs` | Frontend tests mock Tauri APIs/events; native tests use temporary fixtures only. |
+| Add or update tests | `src/app.test.tsx`, `src-tauri/src/safety_tests/`, `src-tauri/src/configuration_tests.rs` | Frontend tests mock Tauri APIs/events; native tests use temporary fixtures only. |
 
 ## CODE MAP
 
@@ -63,17 +63,19 @@ LSP servers and codegraph tools were unavailable during generation; refs above a
 
 ## SAFETY CONTRACT
 
-- This no-agent release's `play` argument sequence is: `-applaunch`, `108600`, `-cachedir=<workshop>\\mods\\13thPandemic\\Zomboid`, `-connect=pz.13thpandemic.net`, `-port=16261`. The sibling `v0.3.0-agent` release inserts `-agentlib:zbNative`, `--` after `108600`.
-- Optimization source is `<workshop>\\mods\\13thPandemic\\ProjectZomboid`.
+- One configurable release: `play` argv is `-applaunch`, `108600`, optional `-agentlib:zbNative`, `--`, then `-cachedir=<workshop>\\mods\\13thPandemic\\Zomboid`, `-connect=pz.13thpandemic.net`, `-port=16261`. Omit both agent tokens when disabled (default).
+- Required ZIP source: `<workshop>\\mods\\13thPandemic\\Zomboid\\Workshop\\13thPandemic\\Contents\\mods\\13thPandemic\\Launcher.xml`. No legacy source fallback for Apply. `archive.rs` snapshots and validates all entries, maps `Launcher/ProjectZomboid/**` to Game root, the selected `Launcher/Allocation/<N>GB/ProjectZomboid64.json` to Game root JSON, and other regular non-preset files relative to `Launcher/`. Exclude unselected presets. Reject unsafe paths, links, reparse attributes, duplicate destinations, malformed presets and file/directory conflicts. Stored/Deflate only; 100,000-entry and 32-GiB compressed/expanded limits.
 - Backups are outside the Data Folder at `<workshop>\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid`.
 - The manifest is `<workshop>\\mods\\13thPandemic\\Launcher\\optimizations.json`; it records normalized relative paths, source hashes, destination identity, and whether each file was created or overwritten.
 - The integrity sidecar is `<workshop>\\mods\\13thPandemic\\Launcher\\optimizations.owner`; it contains the SHA-256 digest of the exact serialized manifest bytes written by Apply. Missing, unsafe, or mismatched sidecars fail closed. This is corruption/tamper detection, not protection against a privileged attacker able to rewrite both files.
-- Apply is idempotent for an unchanged source. If the source changes while a manifest exists, require Delete Everything's automatic restore before applying again.
+- Apply is idempotent for an unchanged source. If archive bytes or the selected allocation change while a manifest exists, require Delete Everything's automatic restore before applying again.
 - Delete Everything's full restore restores every manifest-owned overwritten file from its verified backup and removes every manifest-owned file that Apply created. It never removes unrelated Game-folder files; after success, remove the manifest and backup set so the next Apply creates a fresh snapshot.
 - `delete_data` clears the Data Folder contents except the complete `Lua` folder, complete `Mods` folder, and `options.ini`, matched case-insensitively. The Data Folder root remains.
-- `delete_everything` clears all Data Folder contents, then performs the same full optimization undo in the Game Folder. It never deletes unrelated Game-folder files or Workshop sources.
+- `delete_everything` clears all Data Folder contents, then performs the same full optimization undo in the Game Folder. It never deletes unrelated Game-folder files or Workshop contents outside Data. Both cleaners intentionally delete the nested Launcher.xml archive; download it again before Apply. This explicit user decision supersedes the previous blanket source-preservation rule.
 - `Delete Data` and `Delete Everything` are confirmed inside their native Tauri command boundary with `tauri-plugin-dialog` before mutation. Delete Everything performs its automatic Game-folder restore only after the same confirmation. Native cancellation or dialog errors must perform no mutation. This is a native-only UI contract: headless/test helper paths intentionally bypass the dialog and exercise mutation logic with temporary fixtures. The capability retains `dialog:allow-open` and adds `dialog:allow-confirm`.
-- New command payloads are exactly `{ workshopPath }`: `get_optimization_status`, `restore_optimizations`, `delete_data`, and `delete_everything`.
+- Settings: `get_launcher_settings({ workshopPath })` and `set_launcher_settings({ workshopPath, useAgent, allocationGb })` return `{ useAgent, allocationGb }`. Persist in Tauri app config `launcher-settings.json` (normally `%APPDATA%\\com.administrator.tauri-app`), keyed per canonical Workshop identity, outside cleanup. Agent defaults off; RAM defaults null. RAM dropdown has no Automatic option, uses valid archive presets, clears stale choices, and blocks Apply until selected. Existing Play and Apply payloads stay unchanged; native code reads saved settings.
+- Optimization status adds `available_allocations: number[]`. New manifests add optional archive hash/allocation identity without invalidating v0.3.0 manifests or owner proofs; restore never depends on source existence.
+- Safety command payloads are exactly `{ workshopPath }`: `get_optimization_status`, `restore_optimizations`, `delete_data`, and `delete_everything`.
 - Validate trusted roots and normalized relative paths; reject traversal, absolute manifest paths, and reparse points/junctions. Do not use shell-based filesystem mutation.
 
 ## CONVENTIONS
@@ -94,13 +96,13 @@ LSP servers and codegraph tools were unavailable during generation; refs above a
 
 - Do not reintroduce the removed mod-folder move, restore, junction, or linkage flow. The current model reads Workshop files and launches with a cachedir.
 - Do not change the canonical cachedir from `<workshop>\\mods\\13thPandemic\\Zomboid`.
-- Do not change the optimization source layout from `<workshop>\\mods\\13thPandemic\\ProjectZomboid` without coordinated frontend/backend changes.
+- Do not change the required nested Launcher.xml archive layout or flattening rules without coordinated changes and tests.
 - Do not treat the backup or manifest as user data: keep them at `<workshop>\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid` and `<workshop>\\mods\\13thPandemic\\Launcher\\optimizations.json`.
 - Do not make Delete Everything's automatic restore partial: it must restore all overwritten manifest entries and remove all created manifest entries, while leaving unrelated Game-folder files untouched.
 - Do not broaden `delete_data`: preserve `Lua`, `Mods`, and `options.ini` case-insensitively.
-- Do not broaden `delete_everything`: clear only Data-folder contents plus manifest-owned optimization changes; never delete unrelated Game-folder files or Workshop sources.
+- Do not broaden `delete_everything`: clear only Data-folder contents plus manifest-owned optimization changes; never delete unrelated Game-folder files or Workshop contents outside Data. The nested archive is deliberately within the deletion scope.
 - Do not treat a missing Workshop item as installed. If PZ is not installed, `auto_detect` must not launch Steam or open the Workshop page.
-- Do not rename or silently reshape the existing six registered commands, the four new safety commands, or the `pz-session-launched` / `pz-session-ended` events.
+- Do not rename or silently reshape the existing six registered commands, the four safety commands, the two preference commands, or the `pz-session-launched` / `pz-session-ended` events.
 - Do not assume the runtime is cross-platform; Steam registry lookup and `steam.exe` are supported production assumptions.
 - Do not rely on CI, release automation, signing, or artifact publishing: none exists in this repository.
 
@@ -114,7 +116,7 @@ bun run build
 bun run tauri build
 bun run lint
 bun x vitest run
-bun test
+bun run test
 cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
 cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps
 cargo test --manifest-path src-tauri/Cargo.toml
@@ -126,6 +128,10 @@ Run frontend lint, one-shot tests, and build for UI changes. Run `cargo fmt --al
 ## NOTES
 
 - Tauri runs `bun run dev` before development and `bun run build` before packaging; Vite uses strict port `1420`, optional HMR port `1421`, and ignores `src-tauri` while watching.
-- The current release branch is `release/v0.3.0`; the package, Cargo, and Tauri metadata report `0.3.0`. Keep those three values synchronized for future release work.
+- The current release branch is `release/v0.4.0`; the package, Cargo, and Tauri metadata report `0.4.0`. Keep those three values synchronized for future release work.
 - Native safety tests cover launch argv, manifest-backed apply/restore, rollback, path validation, and Data-folder cleanup with `tempfile` fixtures. There are no coverage thresholds, CI workflows, or deployment scripts.
 - Keep this root file as the sole scoped guidance; preserve the native module boundaries under `src-tauri/src/` and the colocated frontend test structure unless a domain gains independent module ownership.
+
+## RELEASE GATE
+
+Preserve `.codex/`, internal recovery refs, and all prior version tags. `main` includes the v0.3.0 safety merge; develop v0.4.0 on `release/v0.4.0`. Commit both lockfiles. Run four independent read-only post-implementation reviews against the same completed diff: native safety; frontend/IPC/accessibility; requirements/tests/docs; dependencies/versioning/packaging/provenance. Reconcile findings, fix confirmed defects, rerun targeted and complete gates, request focused re-review for critical fixes, and rebuild after source changes. Do not publish while material safety or required behavior is unresolved. Record browser checks at 375/768/1280px and Windows native-dialog/launcher smoke evidence separately from automated tests. Never mutate real Game/Data folders for QA.

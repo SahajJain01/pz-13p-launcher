@@ -77,10 +77,18 @@ impl ManifestEntry {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct ArchiveIdentity {
+    pub(super) sha256: String,
+    pub(super) allocation_gb: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Manifest {
     pub(super) version: u32,
     pub(super) destination_root: String,
     pub(super) entries: Vec<ManifestEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) archive: Option<ArchiveIdentity>,
 }
 
 impl Manifest {
@@ -94,6 +102,15 @@ impl Manifest {
         if self.destination_root.is_empty() || self.entries.is_empty() {
             return Err(BackendError::InvalidManifest(
                 "destination root and entries are required".to_owned(),
+            ));
+        }
+        if self.archive.as_ref().is_some_and(|archive| {
+            archive.allocation_gb == 0
+                || archive.sha256.len() != 64
+                || !archive.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return Err(BackendError::InvalidManifest(
+                "invalid archive identity".into(),
             ));
         }
         let mut relative_paths = HashSet::with_capacity(self.entries.len());
@@ -148,6 +165,7 @@ pub(crate) struct OptimizationStatus {
     pub(crate) state: StatusKind,
     pub(crate) files: u64,
     pub(crate) destination_root: Option<String>,
+    pub(crate) available_allocations: Vec<u32>,
 }
 
 #[derive(Debug, Serialize)]

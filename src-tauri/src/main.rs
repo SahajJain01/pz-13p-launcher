@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive;
 mod cleanup;
 mod discovery;
 mod error;
 mod launch;
 mod optimization;
 mod paths;
+mod settings;
 
+#[cfg(test)]
+mod configuration_tests;
 #[cfg(test)]
 mod safety_tests;
 
@@ -80,28 +84,101 @@ fn discovered_game_root() -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| "Could not locate ProjectZomboid install directory".to_owned())
 }
 
-#[tauri::command]
-fn apply_optimizations(workshop_path: String) -> Result<ApplyResult, String> {
-    with_roots(&workshop_path, optimization::apply_to_root)
+async fn native_task<T: Send + 'static>(
+    action: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(action)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn get_optimization_status(workshop_path: String) -> Result<OptimizationStatus, String> {
-    let workshop = trusted_workshop(&workshop_path)?;
-    let maintenance =
-        optimization::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
-    optimization::ensure_no_interrupted_delete_locked(&maintenance)
-        .map_err(|error| error.to_string())?;
-    if !optimization::has_applied_state_locked(&maintenance).map_err(|error| error.to_string())? {
-        return Ok(OptimizationStatus {
-            state: optimization::StatusKind::NotApplied,
-            files: 0,
-            destination_root: None,
-        });
-    }
-    let game_root = discovered_game_root()?;
-    optimization::optimization_status_at_root_locked(&maintenance, &game_root)
+async fn apply_optimizations(
+    app_handle: tauri::AppHandle,
+    workshop_path: String,
+) -> Result<ApplyResult, String> {
+    native_task(move || {
+        let workshop = trusted_workshop(&workshop_path)?;
+        let maintenance =
+            optimization::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let preferences =
+            settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
+        optimization::apply_archive_locked(
+            &maintenance,
+            &discovered_game_root()?,
+            preferences.allocation_gb,
+        )
         .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_launcher_settings(
+    app_handle: tauri::AppHandle,
+    workshop_path: String,
+) -> Result<settings::LauncherSettings, String> {
+    native_task(move || {
+        let workshop = trusted_workshop(&workshop_path)?;
+        let _maintenance =
+            optimization::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let available = archive::available(&workshop).map_err(|error| error.to_string())?;
+        settings::reconcile_at(&config, &workshop, &available).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_launcher_settings(
+    app_handle: tauri::AppHandle,
+    workshop_path: String,
+    use_agent: bool,
+    allocation_gb: Option<u32>,
+) -> Result<settings::LauncherSettings, String> {
+    native_task(move || {
+        let workshop = trusted_workshop(&workshop_path)?;
+        let maintenance =
+            optimization::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+        optimization::ensure_no_interrupted_delete_locked(&maintenance)
+            .map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let available = archive::available(&workshop).map_err(|error| error.to_string())?;
+        settings::save_at(
+            &config,
+            &workshop,
+            settings::LauncherSettings {
+                use_agent,
+                allocation_gb,
+            },
+            &available,
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_optimization_status(
+    app_handle: tauri::AppHandle,
+    workshop_path: String,
+) -> Result<OptimizationStatus, String> {
+    native_task(move || {
+        let workshop = trusted_workshop(&workshop_path)?;
+        let maintenance =
+            optimization::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let preferences =
+            settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
+        optimization::archive_status_locked(
+            &maintenance,
+            &discovered_game_root()?,
+            preferences.allocation_gb,
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -144,7 +221,7 @@ async fn delete_data(
     require_confirmation(
         &app_handle,
         "Delete Data",
-        "Delete Data? This cannot be undone.",
+        "Delete Data contents except Lua, Mods, and options.ini? This includes the nested Launcher.xml archive. You will need to download it again for Optimization. This cannot be undone.",
     )
     .await?;
     delete_data_at_path(&workshop_path)
@@ -190,7 +267,7 @@ async fn delete_everything(
     require_confirmation(
         &app_handle,
         "Delete Everything",
-        "Delete Everything? This cannot be undone.",
+        "Delete all Data contents, including Launcher.xml, and automatically restore all Optimization-owned Game files? Unrelated Game files and saved launcher settings stay untouched. Download Launcher.xml again before applying Optimization. Data deletion cannot be undone.",
     )
     .await?;
     delete_everything_at_path(&workshop_path)
@@ -339,22 +416,6 @@ pub(crate) fn delete_everything_at_roots_with_post_clear_failure(
     })
 }
 
-fn with_roots<T>(
-    workshop_path: &str,
-    operation: impl FnOnce(&Path, &Path) -> error::BackendResult<T>,
-) -> Result<T, String> {
-    let workshop = trusted_workshop(workshop_path)?;
-    with_trusted_roots(&workshop, operation)
-}
-
-fn with_trusted_roots<T>(
-    workshop: &Path,
-    operation: impl FnOnce(&Path, &Path) -> error::BackendResult<T>,
-) -> Result<T, String> {
-    let game_root = discovered_game_root()?;
-    operation(workshop, &game_root).map_err(|error| error.to_string())
-}
-
 fn trusted_workshop(workshop_path: &str) -> Result<std::path::PathBuf, String> {
     let supplied = parse_workshop(workshop_path)?;
     let steam_root = discovery::steam_root();
@@ -382,13 +443,13 @@ fn parse_workshop(workshop_path: &str) -> Result<&Path, String> {
 }
 
 #[tauri::command]
-fn play(
+async fn play(
     app_handle: tauri::AppHandle,
     appid: String,
     workshop_id: String,
     workshop_path: String,
 ) -> Result<(), String> {
-    launch::play(app_handle, &appid, &workshop_id, &workshop_path)
+    native_task(move || launch::play(app_handle, &appid, &workshop_id, &workshop_path)).await
 }
 
 fn main() {
@@ -403,6 +464,8 @@ fn main() {
             apply_optimizations,
             resolve_game_root,
             get_optimization_status,
+            get_launcher_settings,
+            set_launcher_settings,
             restore_optimizations,
             delete_data,
             delete_everything

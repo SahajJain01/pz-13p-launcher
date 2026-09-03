@@ -9,13 +9,17 @@ export type NativeOperation =
   | "apply"
   | "deleteData"
   | "deleteEverything"
+  | "saveSettings"
   | null;
 
 export type OptimizationStatus = {
+  readonly available_allocations: readonly number[];
   readonly destination_root: string | null;
   readonly files: number;
   readonly state: "not_applied" | "applied" | "source_changed" | "destination_changed";
 };
+
+export type LauncherSettings = { readonly useAgent: boolean; readonly allocationGb: number | null };
 
 type SettingsPanelProps = {
   readonly dataPath: string;
@@ -30,6 +34,9 @@ type SettingsPanelProps = {
   readonly optimizationStatus: OptimizationStatus | null;
   readonly isPlaying: boolean;
   readonly workshopDetected: boolean;
+  readonly launcherSettings: LauncherSettings | null;
+  readonly onSettingsChange: (settings: LauncherSettings) => void;
+  readonly onRefresh: () => void;
 };
 
 function optimizationSummary(status: OptimizationStatus | null): string {
@@ -46,6 +53,7 @@ function optimizationSummary(status: OptimizationStatus | null): string {
 export function SettingsPanel(props: SettingsPanelProps) {
   const disabled = props.operation !== null || props.isPlaying || !props.workshopDetected;
   const pathControlsDisabled = props.operation !== null || props.isPlaying;
+  const allocations = props.optimizationStatus?.available_allocations ?? [];
 
   return (
     <aside className="settings-panel" aria-labelledby="settings-title">
@@ -64,19 +72,39 @@ export function SettingsPanel(props: SettingsPanelProps) {
         </div>
       </SettingsSection>
 
+      <SettingsSection title="Launch options" description="Preferences are saved per Workshop installation, outside the Data Folder.">
+        <label className="setting-checkbox">
+          <input type="checkbox" checked={props.launcherSettings?.useAgent ?? false}
+            disabled={disabled || !props.launcherSettings}
+            onChange={event => { if (props.launcherSettings) props.onSettingsChange({ ...props.launcherSettings, useAgent: event.target.checked }); }} />
+          Enable zbNative agent
+        </label>
+        <p className="setting-hint" role="status">{props.operation === "saveSettings" ? "Saving settings…" : props.launcherSettings ? "Settings saved" : "Settings unavailable. Refresh to retry."}</p>
+      </SettingsSection>
+
       <SettingsSection
         title="Optimization"
-        description="Apply performance files. Delete Everything automatically restores the vanilla files Optimization replaced."
+        description="Select RAM manually, then apply Launcher.xml. Source or allocation changes require Delete Everything before reapplying."
         status={optimizationSummary(props.optimizationStatus)}
       >
+        <label className="setting-field" htmlFor="ram-allocation">RAM allocation</label>
+        <select id="ram-allocation" className="setting-select" required
+          value={props.launcherSettings?.allocationGb ?? ""}
+          disabled={disabled || !props.launcherSettings || !allocations.length}
+          onChange={event => { if (props.launcherSettings) props.onSettingsChange({ ...props.launcherSettings, allocationGb: event.target.value ? Number(event.target.value) : null }); }}>
+          <option value="" disabled>Select RAM allocation</option>
+          {allocations.map(gb => <option key={gb} value={gb}>{gb} GB</option>)}
+        </select>
+        {!allocations.length ? <p className="setting-hint">No presets available. Download the required Launcher.xml archive and Refresh.</p> : null}
         <div className="settings-actions">
-          <ActionButton busy={props.operation === "apply"} disabled={disabled} onClick={props.onApply}>
+          <ActionButton busy={props.operation === "apply"} disabled={disabled || !props.launcherSettings?.allocationGb || !allocations.includes(props.launcherSettings.allocationGb)} onClick={props.onApply}>
             {props.operation === "apply" ? "Applying…" : "Apply Optimization"}
           </ActionButton>
+          <ActionButton disabled={disabled} busy={props.operation === "refresh"} onClick={props.onRefresh}>Refresh</ActionButton>
         </div>
       </SettingsSection>
 
-      <SettingsSection title="Cleaning" description="Delete generated data. Delete Everything also restores vanilla Game Folder files changed by Optimization.">
+      <SettingsSection title="Cleaning" description="Both actions delete the nested Launcher.xml archive; download it again before applying Optimization. Delete Data preserves Lua, Mods, and options.ini. Delete Everything clears all Data and automatically restores vanilla Game files changed by Optimization.">
         <div className="settings-actions">
           <ActionButton variant="danger" busy={props.operation === "deleteData"} disabled={disabled} onClick={props.onDeleteData}>
             {props.operation === "deleteData" ? "Deleting Data…" : "Delete Data"}

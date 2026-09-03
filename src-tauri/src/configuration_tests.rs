@@ -1,0 +1,351 @@
+use crate::{archive, launch, optimization, paths, settings};
+
+fn write_archive(workshop: &Path, entries: &[(&str, &[u8])]) {
+    let path = archive::source_path(workshop);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    for (name, data) in entries {
+        zip.start_file(
+            *name,
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn archive_rejects_exact_duplicate_records_hidden_by_zip_index() {
+    let temp = TempDir::new().unwrap();
+    zip_fixture(temp.path(), &[("Launcher/other/nestex.txt", b"bad")]);
+    let path = archive::source_path(temp.path());
+    let mut bytes = fs::read(&path).unwrap();
+    let name = b"Launcher/other/nestex.txt";
+    for offset in 0..=bytes.len() - name.len() {
+        if &bytes[offset..offset + name.len()] == name {
+            bytes[offset..offset + name.len()].copy_from_slice(b"Launcher/other/nested.txt");
+        }
+    }
+    fs::write(path, bytes).unwrap();
+    assert!(archive::Bundle::open(temp.path()).is_err());
+}
+
+#[test]
+fn archive_rejects_unix_links_windows_reparse_attributes_and_special_files() {
+    for attributes in [0o120777u32 << 16, 0x400u32, 0o010644u32 << 16] {
+        let temp = TempDir::new().unwrap();
+        zip_fixture(temp.path(), &[]);
+        let path = archive::source_path(temp.path());
+        let mut bytes = fs::read(&path).unwrap();
+        let central = bytes
+            .windows(4)
+            .position(|value| value == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        bytes[central + 38..central + 42].copy_from_slice(&attributes.to_le_bytes());
+        fs::write(path, bytes).unwrap();
+        assert!(archive::Bundle::open(temp.path()).is_err());
+    }
+}
+
+#[test]
+fn corrupt_unselected_preset_blocks_apply_before_any_game_mutation() {
+    let temp = TempDir::new().unwrap();
+    let workshop = temp.path().join("workshop");
+    let game = temp.path().join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("ProjectZomboid64.json"), b"vanilla").unwrap();
+    zip_fixture(&workshop, &[]);
+    let path = archive::source_path(&workshop);
+    let mut bytes = fs::read(&path).unwrap();
+    let payload = bytes
+        .windows(6)
+        .position(|value| value == b"twelve")
+        .unwrap();
+    bytes[payload] = b'T';
+    fs::write(path, bytes).unwrap();
+    let lock = optimization::acquire_maintenance_lock(&workshop).unwrap();
+    assert!(optimization::apply_archive_locked(&lock, &game, Some(8)).is_err());
+    assert_eq!(
+        fs::read(game.join("ProjectZomboid64.json")).unwrap(),
+        b"vanilla"
+    );
+    assert!(!game.join("media/new.txt").exists());
+    assert!(!paths::optimization_backup_root(&workshop).exists());
+}
+
+#[test]
+fn source_hash_changes_require_cleanup_and_status_discovers_all_presets() {
+    let temp = TempDir::new().unwrap();
+    let workshop = temp.path().join("workshop");
+    let game = temp.path().join("game");
+    fs::create_dir_all(&game).unwrap();
+    let entries = [
+        ("Launcher/ProjectZomboid/media/file", b"aaaa".as_slice()),
+        (
+            "Launcher/Allocation/8GB/ProjectZomboid64.json",
+            b"8".as_slice(),
+        ),
+    ];
+    write_archive(&workshop, &entries);
+    let lock = optimization::acquire_maintenance_lock(&workshop).unwrap();
+    assert_eq!(
+        optimization::archive_status_locked(&lock, &game, None)
+            .unwrap()
+            .available_allocations,
+        [8]
+    );
+    assert!(optimization::apply_archive_locked(&lock, &game, None).is_err());
+    optimization::apply_archive_locked(&lock, &game, Some(8)).unwrap();
+    assert_eq!(
+        optimization::archive_status_locked(&lock, &game, Some(8))
+            .unwrap()
+            .state,
+        optimization::StatusKind::Applied
+    );
+    write_archive(&workshop, &[(entries[0].0, b"bbbb"), entries[1]]);
+    assert!(optimization::apply_archive_locked(&lock, &game, Some(8)).is_err());
+    assert_eq!(fs::read(game.join("media/file")).unwrap(), b"aaaa");
+    assert_eq!(
+        optimization::archive_status_locked(&lock, &game, Some(8))
+            .unwrap()
+            .state,
+        optimization::StatusKind::SourceChanged
+    );
+}
+
+#[test]
+fn legacy_manifest_without_archive_metadata_remains_restorable() {
+    let temp = TempDir::new().unwrap();
+    let workshop = temp.path().join("workshop");
+    let game = temp.path().join("game");
+    let source = paths::optimization_source_root(&workshop);
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&game).unwrap();
+    fs::write(source.join("old-file"), b"mod").unwrap();
+    fs::write(game.join("old-file"), b"original").unwrap();
+    optimization::apply_to_root(&workshop, &game).unwrap();
+    let manifest =
+        fs::read_to_string(paths::launcher_root(&workshop).join("optimizations.json")).unwrap();
+    assert!(!manifest.contains("archive"));
+    assert!(!archive::source_path(&workshop).exists());
+    crate::delete_everything_at_roots(&workshop, Some(&game)).unwrap();
+    assert_eq!(fs::read(game.join("old-file")).unwrap(), b"original");
+}
+
+#[test]
+fn corrupt_preferences_are_not_silently_reset_or_overwritten() {
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    let file = config.join("launcher-settings.json");
+    fs::write(&file, b"broken").unwrap();
+    assert!(settings::read_at(&config, temp.path()).is_err());
+    assert!(settings::save_at(
+        &config,
+        temp.path(),
+        settings::LauncherSettings::default(),
+        &[]
+    )
+    .is_err());
+    assert_eq!(fs::read(file).unwrap(), b"broken");
+}
+
+#[cfg(windows)]
+#[test]
+fn archive_and_preferences_reject_filesystem_links() {
+    let temp = TempDir::new().unwrap();
+    let workshop = temp.path().join("workshop");
+    zip_fixture(&workshop, &[]);
+    let archive_path = archive::source_path(&workshop);
+    let outside = temp.path().join("outside");
+    let archive_parent = archive_path.parent().unwrap();
+    fs::rename(archive_parent, &outside).unwrap();
+    junction::create(&outside, archive_parent).unwrap();
+    assert!(archive::Bundle::open(&workshop).is_err());
+    let config = temp.path().join("config");
+    junction::create(&outside, &config).unwrap();
+    assert!(settings::read_at(&config, &workshop).is_err());
+    junction::delete(&config).unwrap();
+    junction::delete(archive_parent).unwrap();
+}
+use std::{fs, io::Write, path::Path};
+use tempfile::TempDir;
+
+fn zip_fixture(workshop: &Path, extra: &[(&str, &[u8])]) {
+    let path = archive::source_path(workshop);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    for (name, contents) in [
+        ("Launcher/ProjectZomboid/media/new.txt", b"new".as_slice()),
+        (
+            "Launcher/ProjectZomboid/zombie/original.txt",
+            b"mod".as_slice(),
+        ),
+        (
+            "Launcher/Allocation/8GB/ProjectZomboid64.json",
+            b"eight".as_slice(),
+        ),
+        (
+            "Launcher/Allocation/12GB/ProjectZomboid64.json",
+            b"twelve".as_slice(),
+        ),
+        ("Launcher/other/nested.txt", b"other".as_slice()),
+    ]
+    .into_iter()
+    .chain(extra.iter().copied())
+    {
+        zip.start_file(
+            name,
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(contents).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn both_launch_modes_have_exact_order_and_windows_cachedir() {
+    let path = Path::new("D:/Steam/workshop/3487726294");
+    let suffix = [
+        r"-cachedir=D:\Steam\workshop\3487726294\mods\13thPandemic\Zomboid",
+        "-connect=pz.13thpandemic.net",
+        "-port=16261",
+    ];
+    for agent in [false, true] {
+        let mut expected = vec!["-applaunch", "108600"];
+        if agent {
+            expected.extend(["-agentlib:zbNative", "--"]);
+        }
+        expected.extend(suffix);
+        assert_eq!(
+            launch::build_launch_args_with_agent("108600", path, agent),
+            expected
+        );
+    }
+}
+
+#[test]
+fn archive_maps_every_nonpreset_file_and_only_the_selected_preset() {
+    let temp = TempDir::new().unwrap();
+    zip_fixture(temp.path(), &[]);
+    let archive = archive::Bundle::open(temp.path()).unwrap();
+    assert_eq!(archive.allocations(), vec![8, 12]);
+    let staged = archive.stage(12).unwrap();
+    assert_eq!(
+        fs::read(staged.path().join("media/new.txt")).unwrap(),
+        b"new"
+    );
+    assert_eq!(
+        fs::read(staged.path().join("other/nested.txt")).unwrap(),
+        b"other"
+    );
+    assert_eq!(
+        fs::read(staged.path().join("ProjectZomboid64.json")).unwrap(),
+        b"twelve"
+    );
+    assert!(!staged.path().join("Allocation").exists());
+    assert!(!staged.path().join("ProjectZomboid").exists());
+}
+
+#[test]
+fn archive_rejects_unsafe_and_conflicting_entries_even_in_unselected_presets() {
+    for name in [
+        "../outside",
+        "/outside",
+        "C:/outside",
+        "Launcher/../outside",
+        "Launcher/file:ads",
+        "Launcher/NUL.txt",
+        "Launcher/file.",
+        "Launcher/ProjectZomboid/MEDIA/new.txt",
+        "Launcher/media",
+        "Launcher/Allocation/08GB/ProjectZomboid64.json",
+        "Launcher/Allocation/16GB/extra.txt",
+        "Launcher/Allocation/12GB/link/child",
+        "Outside/file",
+    ] {
+        let temp = TempDir::new().unwrap();
+        zip_fixture(temp.path(), &[(name, b"bad")]);
+        assert!(
+            archive::Bundle::open(temp.path()).is_err(),
+            "accepted {name}"
+        );
+    }
+}
+
+#[test]
+fn preferences_persist_per_workshop_and_stale_presets_clear() {
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    let workshop = temp.path().join("workshop");
+    let other = temp.path().join("other");
+    fs::create_dir_all(&workshop).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    assert_eq!(
+        settings::read_at(&config, &workshop).unwrap(),
+        settings::LauncherSettings::default()
+    );
+    settings::save_at(
+        &config,
+        &workshop,
+        settings::LauncherSettings {
+            use_agent: true,
+            allocation_gb: Some(12),
+        },
+        &[8, 12],
+    )
+    .unwrap();
+    assert!(settings::read_at(&config, &workshop).unwrap().use_agent);
+    assert!(!settings::read_at(&config, &other).unwrap().use_agent);
+    let cleared = settings::reconcile_at(&config, &workshop, &[8]).unwrap();
+    assert_eq!(cleared.allocation_gb, None);
+    assert!(cleared.use_agent);
+    assert_eq!(settings::read_at(&config, &workshop).unwrap(), cleared);
+    assert!(settings::save_at(
+        &config,
+        &workshop,
+        settings::LauncherSettings {
+            use_agent: false,
+            allocation_gb: Some(99)
+        },
+        &[8]
+    )
+    .is_err());
+}
+
+#[test]
+fn archive_apply_preserves_originals_and_delete_everything_removes_the_archive() {
+    let temp = TempDir::new().unwrap();
+    let workshop = temp.path().join("workshop");
+    let game = temp.path().join("game");
+    fs::create_dir_all(game.join("zombie")).unwrap();
+    fs::write(game.join("zombie/original.txt"), b"vanilla").unwrap();
+    fs::write(game.join("unrelated"), b"keep").unwrap();
+    zip_fixture(&workshop, &[]);
+    let apply = |gb| {
+        let lock = optimization::acquire_maintenance_lock(&workshop).unwrap();
+        optimization::apply_archive_locked(&lock, &game, Some(gb))
+    };
+    assert!(apply(8).unwrap().applied);
+    assert!(apply(8).unwrap().already);
+    assert!(apply(12).is_err());
+    assert_eq!(
+        fs::read(paths::optimization_backup_root(&workshop).join("zombie/original.txt")).unwrap(),
+        b"vanilla"
+    );
+    assert!(!paths::optimization_backup_root(&workshop)
+        .join("media/new.txt")
+        .exists());
+    crate::delete_everything_at_roots(&workshop, Some(&game)).unwrap();
+    assert_eq!(
+        fs::read(game.join("zombie/original.txt")).unwrap(),
+        b"vanilla"
+    );
+    assert!(!game.join("media/new.txt").exists());
+    assert_eq!(fs::read(game.join("unrelated")).unwrap(), b"keep");
+    assert!(!archive::source_path(&workshop).exists());
+}

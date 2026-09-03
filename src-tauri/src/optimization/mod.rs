@@ -11,14 +11,18 @@ use std::path::{Path, PathBuf};
 use crate::{
     cleanup,
     error::{BackendError, BackendResult},
-    paths::{canonical_directory, identities_match, optimization_source_root, root_identity},
+    paths::{canonical_directory, identities_match, root_identity},
 };
+
+#[cfg(test)]
+use crate::paths::optimization_source_root;
 
 #[cfg(test)]
 pub(crate) use lock::ensure_process_names_allow_maintenance;
 pub(crate) use lock::MaintenanceLock;
-pub(crate) use model::{ApplyResult, OptimizationStatus, RestoreResult, StatusKind};
-use model::{EntryState, Manifest, ManifestEntry, MANIFEST_VERSION};
+pub(crate) use model::StatusKind;
+pub(crate) use model::{ApplyResult, OptimizationStatus, RestoreResult};
+use model::{ArchiveIdentity, EntryState, Manifest, ManifestEntry, MANIFEST_VERSION};
 
 pub(crate) struct RestorePlan {
     workshop: PathBuf,
@@ -27,26 +31,59 @@ pub(crate) struct RestorePlan {
     recovered: u64,
 }
 
+#[cfg(test)]
 pub(crate) fn apply_to_root(workshop: &Path, destination: &Path) -> BackendResult<ApplyResult> {
     let maintenance = acquire_maintenance_lock(workshop)?;
     ensure_no_interrupted_delete_locked(&maintenance)?;
-    apply_to_root_locked(&maintenance, destination)
+    apply_from_source_locked(
+        &maintenance,
+        destination,
+        &optimization_source_root(workshop),
+        None,
+    )
 }
 
-fn apply_to_root_locked(
+pub(crate) fn apply_archive_locked(
     maintenance: &MaintenanceLock,
     destination: &Path,
+    allocation: Option<u32>,
+) -> BackendResult<ApplyResult> {
+    ensure_no_interrupted_delete_locked(maintenance)?;
+    let allocation = allocation.ok_or_else(|| {
+        BackendError::InvalidPath("Choose a RAM allocation before Apply Optimization".into())
+    })?;
+    let bundle = crate::archive::Bundle::open(maintenance.workshop())?;
+    let staged = bundle.stage(allocation)?;
+    let mut result = apply_from_source_locked(
+        maintenance,
+        destination,
+        staged.path(),
+        Some(ArchiveIdentity {
+            sha256: bundle.sha256,
+            allocation_gb: allocation,
+        }),
+    )?;
+    result.source = crate::archive::source_path(maintenance.workshop())
+        .display()
+        .to_string();
+    Ok(result)
+}
+
+fn apply_from_source_locked(
+    maintenance: &MaintenanceLock,
+    destination: &Path,
+    source: &Path,
+    archive: Option<ArchiveIdentity>,
 ) -> BackendResult<ApplyResult> {
     let workshop = maintenance.workshop();
     let destination = canonical_directory(destination)?;
     recover_pending(workshop, &destination)?;
-    let source = optimization_source_root(workshop);
-    let sources = inventory::inventory(&source)?;
+    let sources = inventory::inventory(source)?;
     let destination_identity = root_identity(&destination)?;
 
     if let Some(manifest) = store::read_manifest(workshop)? {
         validate_destination(&manifest, &destination_identity)?;
-        if !inventory::source_matches(&manifest, &sources) {
+        if manifest.archive != archive || !inventory::source_matches(&manifest, &sources) {
             return Err(BackendError::SourceChanged);
         }
         if !inventory::destination_matches(&manifest, &destination)? {
@@ -73,6 +110,7 @@ fn apply_to_root_locked(
         version: MANIFEST_VERSION,
         destination_root: destination_identity,
         entries,
+        archive,
     };
     if let Err(error) = store::write_pending(workshop, &manifest) {
         let cleanup = store::remove_pending_state(workshop);
@@ -80,7 +118,7 @@ fn apply_to_root_locked(
     }
 
     for source_file in &sources {
-        if let Err(error) = transaction::install(&source, &destination, source_file) {
+        if let Err(error) = transaction::install(source, &destination, source_file) {
             return rollback_pending_failure(workshop, &destination, &manifest.entries, error);
         }
     }
@@ -146,6 +184,7 @@ pub(crate) fn optimization_status_at_root(
     optimization_status_at_root_locked(&maintenance, destination)
 }
 
+#[cfg(test)]
 pub(crate) fn optimization_status_at_root_locked(
     maintenance: &MaintenanceLock,
     destination: &Path,
@@ -173,6 +212,60 @@ pub(crate) fn optimization_status_at_root_locked(
         state,
         files: manifest.entries.len() as u64,
         destination_root: Some(manifest.destination_root),
+        available_allocations: Vec::new(),
+    })
+}
+
+pub(crate) fn archive_status_locked(
+    maintenance: &MaintenanceLock,
+    destination: &Path,
+    allocation: Option<u32>,
+) -> BackendResult<OptimizationStatus> {
+    ensure_no_interrupted_delete_locked(maintenance)?;
+    let workshop = maintenance.workshop();
+    let destination = canonical_directory(destination)?;
+    if destination.starts_with(workshop) || workshop.starts_with(&destination) {
+        return Err(BackendError::InvalidPath(
+            "Game and Workshop roots must not overlap".into(),
+        ));
+    }
+    recover_pending(workshop, &destination)?;
+    let bundle = match crate::archive::Bundle::open(workshop) {
+        Ok(bundle) => Some(bundle),
+        Err(BackendError::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let available_allocations = bundle
+        .as_ref()
+        .map(|bundle| bundle.allocations())
+        .unwrap_or_default();
+    let Some(manifest) = store::read_manifest(workshop)? else {
+        return Ok(OptimizationStatus {
+            available_allocations,
+            ..not_applied_status()
+        });
+    };
+    validate_destination(&manifest, &root_identity(&destination)?)?;
+    let matches = bundle
+        .as_ref()
+        .zip(manifest.archive.as_ref())
+        .is_some_and(|(bundle, saved)| {
+            bundle.sha256 == saved.sha256
+                && Some(saved.allocation_gb) == allocation
+                && available_allocations.contains(&saved.allocation_gb)
+        });
+    let state = if !matches {
+        StatusKind::SourceChanged
+    } else if inventory::destination_matches(&manifest, &destination)? {
+        StatusKind::Applied
+    } else {
+        StatusKind::DestinationChanged
+    };
+    Ok(OptimizationStatus {
+        state,
+        files: manifest.entries.len() as u64,
+        destination_root: Some(manifest.destination_root),
+        available_allocations,
     })
 }
 
@@ -312,5 +405,6 @@ const fn not_applied_status() -> OptimizationStatus {
         state: StatusKind::NotApplied,
         files: 0,
         destination_root: None,
+        available_allocations: Vec::new(),
     }
 }

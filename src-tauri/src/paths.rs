@@ -51,6 +51,7 @@ pub(crate) fn workshop_zomboid_root(workshop: &Path) -> PathBuf {
     workshop.join("mods").join(MODPACK_DIR).join("Zomboid")
 }
 
+#[cfg(test)]
 pub(crate) fn optimization_source_root(workshop: &Path) -> PathBuf {
     workshop
         .join("mods")

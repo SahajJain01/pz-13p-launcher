@@ -56,6 +56,7 @@
   --border-panel: 2px;
   --control-compact-height: 32px;
   --control-main-height: 48px;
+  --control-touch-height: 44px;
   --button-primary-width: 180px;
   --panel-main-width: 420px;
   --panel-settings-width: 460px;
@@ -280,6 +281,33 @@ summary:focus-visible {
 .settings-panel__header,
 .settings-section__header,
 .path-row__control,
+.setting-checkbox {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: var(--control-touch-height);
+}
+
+.setting-checkbox input { accent-color: var(--color-accent); }
+.setting-field { display: block; margin-bottom: var(--space-3); }
+.setting-select {
+  width: 100%;
+  min-height: var(--control-touch-height);
+  padding: var(--space-4);
+  margin-bottom: var(--space-5);
+  color: var(--color-text);
+  background: var(--color-surface-raised);
+  border: var(--border-thin) solid var(--color-border);
+  border-radius: var(--radius-field);
+  font: inherit;
+}
+.setting-select:disabled, .setting-checkbox input:disabled { opacity: var(--opacity-disabled); }
+.setting-hint { color: var(--color-text-muted); font-size: var(--text-sm); }
+.setting-select:focus-visible, .setting-checkbox input:focus-visible {
+  outline: var(--border-panel) solid var(--color-focus);
+  outline-offset: var(--space-1);
+}
+
 .settings-actions {
   display: flex;
   align-items: center;

@@ -140,17 +140,29 @@ impl SessionTracker {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_launch_args(appid: &str, workshop: &Path) -> Vec<String> {
+    build_launch_args_with_agent(appid, workshop, false)
+}
+
+pub(crate) fn build_launch_args_with_agent(
+    appid: &str,
+    workshop: &Path,
+    use_agent: bool,
+) -> Vec<String> {
     let cachedir = workshop_zomboid_root(workshop)
         .to_string_lossy()
         .replace('/', "\\");
-    vec![
-        "-applaunch".to_owned(),
-        appid.to_owned(),
+    let mut arguments = vec!["-applaunch".to_owned(), appid.to_owned()];
+    if use_agent {
+        arguments.extend(["-agentlib:zbNative".to_owned(), "--".to_owned()]);
+    }
+    arguments.extend([
         format!("-cachedir={cachedir}"),
         format!("-connect={SERVER_IP}"),
         format!("-port={SERVER_PORT}"),
-    ]
+    ]);
+    arguments
 }
 
 pub(crate) fn play(
@@ -177,6 +189,9 @@ pub(crate) fn play(
     let maintenance =
         optimization::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
     ensure_session_start_is_safe(&maintenance).map_err(|error| error.to_string())?;
+    let config = crate::settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+    let preferences =
+        crate::settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
     if optimization::has_pending_state_locked(&maintenance).map_err(|error| error.to_string())? {
         let destination = discovery::pz_install_dir(&steam_root)
             .ok_or_else(|| "Could not locate ProjectZomboid install directory".to_owned())?;
@@ -202,7 +217,11 @@ pub(crate) fn play(
 
     let cachedir_windows = cachedir.to_string_lossy().replace('/', "\\");
     Command::new(&steam_exe)
-        .args(build_launch_args(appid, &workshop))
+        .args(build_launch_args_with_agent(
+            appid,
+            &workshop,
+            preferences.use_agent,
+        ))
         .spawn()
         .map_err(|error| format!("Failed to launch Steam/PZ: {error}"))?;
 

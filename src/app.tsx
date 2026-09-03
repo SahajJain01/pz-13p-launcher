@@ -7,6 +7,7 @@ import {
   SettingsPanel,
   type NativeOperation,
   type OptimizationStatus,
+  type LauncherSettings,
 } from "./components/SettingsPanel";
 import "./app.css";
 
@@ -48,14 +49,29 @@ function App() {
   const [status, setStatus] = useState<Status>("not_found");
   const [operation, setOperation] = useState<NativeOperation>(null);
   const [optimizationStatus, setOptimizationStatus] = useState<OptimizationStatus | null>(null);
-  const destructiveOperationInFlight = useRef(false);
+  const operationInFlight = useRef<NativeOperation>(null);
+  const [launcherSettings, setLauncherSettings] = useState<LauncherSettings | null>(null);
   const settingsToggleRef = useRef<HTMLButtonElement>(null);
+
+  const beginOperation = useCallback((next: Exclude<NativeOperation, null>) => {
+    if (operationInFlight.current !== null) return false;
+    operationInFlight.current = next;
+    setOperation(next);
+    return true;
+  }, []);
+  const endOperation = useCallback(() => { operationInFlight.current = null; setOperation(null); }, []);
 
   const addLog = useCallback((entry: string) => {
     setLog(previous => previous + "[" + new Date().toLocaleTimeString() + "] " + entry + "\n");
   }, []);
 
   const refreshOptimizationStatus = useCallback(async (path: string) => {
+    try {
+      setLauncherSettings(await invoke<LauncherSettings>("get_launcher_settings", { workshopPath: path }));
+    } catch (error) {
+      setLauncherSettings(null);
+      addLog("Launcher settings failed: " + errorMessage(error));
+    }
     try {
       const result = await invoke<OptimizationStatus>("get_optimization_status", { workshopPath: path });
       setOptimizationStatus(result);
@@ -66,7 +82,7 @@ function App() {
   }, [addLog]);
 
   const runAutoDetect = useCallback(async () => {
-    setOperation("refresh");
+    if (!beginOperation("refresh")) return;
     try {
       const result = await invoke<DetectionResult>("auto_detect", { workshopId: WORKSHOP_ID });
       const nextDataPath = result.workshop_path
@@ -85,13 +101,13 @@ function App() {
         addLog("Game root resolution failed: " + errorMessage(error));
       }
       if (result.workshop_path) await refreshOptimizationStatus(result.workshop_path);
-      else setOptimizationStatus(null);
+      else { setOptimizationStatus(null); setLauncherSettings(null); }
     } catch (error) {
       addLog("Auto-detect error: " + errorMessage(error));
     } finally {
-      setOperation(null);
+      endOperation();
     }
-  }, [addLog, refreshOptimizationStatus]);
+  }, [addLog, refreshOptimizationStatus, beginOperation, endOperation]);
 
   useEffect(() => { void runAutoDetect(); }, [runAutoDetect]);
 
@@ -116,7 +132,7 @@ function App() {
           ? "Game session ended (process not detected). Cachedir: " + info
           : "Game session ended. Cachedir: " + info);
         setStatus(previous => previous === "playing" ? "ready" : previous);
-        setOperation(null);
+        if (operationInFlight.current === "play") endOperation();
       })));
       try {
         await Promise.all([launchedRegistration, endedRegistration]);
@@ -125,7 +141,7 @@ function App() {
         cleanup();
         addLog("Failed to bind session listeners: " + errorMessage(error));
         setStatus(previous => previous === "playing" ? "ready" : previous);
-        setOperation(null);
+        if (operationInFlight.current === "play") endOperation();
       }
     };
     void attach();
@@ -133,23 +149,22 @@ function App() {
       disposed = true;
       cleanup();
     };
-  }, [addLog]);
+  }, [addLog, endOperation]);
 
   const handleMainButton = async () => {
     if (status === "not_found") {
-      setOperation("refresh");
+      if (!beginOperation("refresh")) return;
       try {
         await invoke("open_workshop", { workshopId: WORKSHOP_ID });
         addLog("Opened Workshop page in Steam. Subscribe to the mod, then click Refresh after download completes.");
       } catch (error) {
         addLog("Failed to open Workshop: " + errorMessage(error));
       } finally {
-        setOperation(null);
+        endOperation();
       }
       return;
     }
-    if (status !== "ready") return;
-    setOperation("play");
+    if (status !== "ready" || !launcherSettings || !beginOperation("play")) return;
     setStatus("playing");
     try {
       addLog("Launching with cachedir: " + (dataPath || "(auto)"));
@@ -158,12 +173,12 @@ function App() {
     } catch (error) {
       addLog("Play error: " + errorMessage(error));
       setStatus("ready");
-      setOperation(null);
+      endOperation();
     }
   };
 
   const handleApply = async () => {
-    setOperation("apply");
+    if (status === "playing" || !launcherSettings?.allocationGb || !beginOperation("apply")) return;
     try {
       const result = await invoke<ApplyResult>("apply_optimizations", { workshopPath });
       if (result.already) addLog("Optimization already applied; no files changed.");
@@ -171,16 +186,15 @@ function App() {
       await refreshOptimizationStatus(workshopPath);
     } catch (error) {
       addLog("Apply Optimization failed: " + errorMessage(error));
+      await refreshOptimizationStatus(workshopPath);
     } finally {
-      setOperation(null);
+      endOperation();
     }
   };
 
   const handleDelete = async (kind: "data" | "everything") => {
     const label = kind === "data" ? "Delete Data" : "Delete Everything";
-    if (destructiveOperationInFlight.current) return;
-    destructiveOperationInFlight.current = true;
-    setOperation(kind === "data" ? "deleteData" : "deleteEverything");
+    if (status === "playing" || !beginOperation(kind === "data" ? "deleteData" : "deleteEverything")) return;
     try {
       const command = kind === "data" ? "delete_data" : "delete_everything";
       const result = await invoke<DeleteResult>(command, { workshopPath });
@@ -191,12 +205,23 @@ function App() {
     } catch (error) {
       addLog(label + " failed: " + errorMessage(error));
     } finally {
-      destructiveOperationInFlight.current = false;
-      setOperation(null);
+      endOperation();
     }
   };
 
-  const disabled = operation !== null || status === "playing";
+  const handleSettingsChange = async (next: LauncherSettings) => {
+    if (status === "playing" || !beginOperation("saveSettings")) return;
+    try {
+      const saved = await invoke<LauncherSettings>("set_launcher_settings", { workshopPath, ...next });
+      setLauncherSettings(saved);
+      addLog("Launcher settings saved.");
+      await refreshOptimizationStatus(workshopPath);
+    } catch (error) {
+      addLog("Save settings failed: " + errorMessage(error));
+    } finally { endOperation(); }
+  };
+
+  const disabled = operation !== null || status === "playing" || (status === "ready" && !launcherSettings);
   return (
     <main className={"app-container" + (showSettings ? " app-container--settings-open" : "")}>
       <section className="main-panel" aria-labelledby="launcher-title">
@@ -223,6 +248,9 @@ function App() {
             onOpenPath={path => { if (path) void invoke("open_path", { path }).catch(error => addLog("Open folder failed: " + errorMessage(error))); }}
             operation={operation}
             optimizationStatus={optimizationStatus}
+            launcherSettings={launcherSettings}
+            onSettingsChange={next => { void handleSettingsChange(next); }}
+            onRefresh={() => { void runAutoDetect(); }}
             isPlaying={status === "playing"}
             workshopDetected={workshopPath.length > 0}
           />

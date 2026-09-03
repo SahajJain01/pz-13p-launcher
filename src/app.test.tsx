@@ -22,7 +22,7 @@ const detectedPaths = {
   steam_root: "C:\\Steam",
   workshop_path: "C:\\Steam\\workshop\\3487726294",
 } as const;
-const optimizationStatus = { state: "applied", files: 7, destination_root: "C:\\ProjectZomboid" } as const;
+const optimizationStatus = { state: "applied", files: 7, destination_root: "C:\\ProjectZomboid", available_allocations: [8, 12] } as const;
 
 describe("App", () => {
   let invokeMock: Mock;
@@ -44,6 +44,7 @@ describe("App", () => {
         case "auto_detect": return Promise.resolve(detectedPaths);
         case "resolve_game_root": return Promise.resolve("C:\\ProjectZomboid");
         case "get_optimization_status": return Promise.resolve(optimizationStatus);
+        case "get_launcher_settings": return Promise.resolve({ useAgent: false, allocationGb: 8 });
         default: return Promise.resolve(undefined);
       }
     });
@@ -54,6 +55,55 @@ describe("App", () => {
     fireEvent.click(await screen.findByTitle("Show Settings & Console"));
     await screen.findByRole("heading", { name: "Settings & Console" });
   }
+
+  it("loads saved settings and requires manual RAM selection with exact settings IPC", async () => {
+    let preferences = { useAgent: false, allocationGb: null as number | null };
+    invokeMock.mockImplementation((command: string, payload: typeof preferences) => {
+      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
+      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve(preferences);
+      if (command === "set_launcher_settings") { preferences = { useAgent: payload.useAgent, allocationGb: payload.allocationGb }; return Promise.resolve(preferences); }
+      return Promise.resolve(undefined);
+    });
+    render(<App />);
+    await openSettings();
+    expect(invokeMock).toHaveBeenCalledWith("get_launcher_settings", { workshopPath: detectedPaths.workshop_path });
+    expect(screen.getByLabelText("Enable zbNative agent")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
+    expect(screen.queryByRole("option", { name: "Automatic" })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("RAM allocation"), { target: { value: "12" } });
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: detectedPaths.workshop_path, useAgent: false, allocationGb: 12 }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: detectedPaths.workshop_path, useAgent: true, allocationGb: 12 }));
+    await waitFor(() => expect(screen.getByLabelText("Enable zbNative agent")).toBeChecked());
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("play", { appid: "108600", workshopId: "3487726294", workshopPath: detectedPaths.workshop_path }));
+  });
+
+  it("keeps saved settings on save failure and locks every action while saving", async () => {
+    let failSave: ((error: Error) => void) | undefined;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
+      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
+      if (command === "set_launcher_settings") return new Promise((_resolve, reject) => { failSave = reject; });
+      return Promise.resolve(undefined);
+    });
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
+    expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
+    expect(screen.getByLabelText("RAM allocation")).toBeDisabled();
+    expect(screen.getByLabelText("Enable zbNative agent")).not.toBeChecked();
+    await act(async () => failSave?.(new Error("disk full")));
+    expect(screen.getByRole("log")).toHaveTextContent("disk full");
+    expect(screen.getByLabelText("Enable zbNative agent")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
+  });
 
   it("preserves download/open Workshop and refresh behavior", async () => {
     invokeMock.mockImplementation((command: string) => {
@@ -71,6 +121,54 @@ describe("App", () => {
     invokeMock.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("auto_detect", { workshopId: "3487726294" }));
+  });
+
+  it("clears a removed preset on Refresh and after full cleanup", async () => {
+    let removed = false;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: true, allocationGb: removed ? null : 8 });
+      if (command === "get_optimization_status") return Promise.resolve({ ...optimizationStatus, state: removed ? "not_applied" : "applied", files: removed ? 0 : 7, available_allocations: removed ? [] : [8, 12] });
+      if (command === "delete_everything") { removed = true; return Promise.resolve({ removed: 4 }); }
+      return Promise.resolve(undefined);
+    });
+    render(<App />);
+    await openSettings();
+    expect(screen.getByLabelText("RAM allocation")).toHaveValue("8");
+    removed = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByLabelText("RAM allocation")).toHaveValue(""));
+    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
+    expect(screen.getByLabelText("Enable zbNative agent")).toBeChecked();
+    removed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Delete Everything" }));
+    await waitFor(() => expect(screen.getByText("Not applied · 0 files")).toBeInTheDocument());
+    expect(screen.getByLabelText("RAM allocation")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
+    expect(invokeMock).not.toHaveBeenCalledWith("restore_optimizations", expect.anything());
+  });
+
+  it("does not let a late session event unlock pending settings IPC", async () => {
+    let finishSave: ((value: { useAgent: boolean; allocationGb: number }) => void) | undefined;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
+      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "set_launcher_settings") return new Promise(resolve => { finishSave = resolve; });
+      return Promise.resolve(undefined);
+    });
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
+    act(() => listeners["pz-session-ended"]?.({ payload: { found: true } }));
+    expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
+    await act(async () => finishSave?.({ useAgent: true, allocationGb: 8 }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
   });
 
   it("marks Refresh busy while detection IPC is pending", async () => {
@@ -103,6 +201,7 @@ describe("App", () => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "play") return new Promise<void>((_resolve, reject) => { rejectPlay = reject; });
       return Promise.resolve(undefined);
     });
@@ -160,6 +259,7 @@ describe("App", () => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "play") return Promise.resolve(undefined);
       return Promise.resolve(undefined);
     });
@@ -204,6 +304,9 @@ describe("App", () => {
           onOpenPath={() => {}}
           operation={null}
           optimizationStatus={optimizationStatus}
+          launcherSettings={{ useAgent: false, allocationGb: 8 }}
+          onSettingsChange={() => {}}
+          onRefresh={() => {}}
           workshopDetected
         />,
       );
@@ -227,6 +330,7 @@ describe("App", () => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.reject(new Error("game root unavailable"));
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       return Promise.resolve(undefined);
     });
     render(<App />);
@@ -350,11 +454,13 @@ describe("App", () => {
       state: "destination_changed",
       files: 3,
       destination_root: "C:\\ProjectZomboid",
+      available_allocations: [8, 12],
     } as const;
     invokeMock.mockImplementation((command: string) => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(destinationChangedStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       return Promise.resolve(undefined);
     });
     render(<App />);
@@ -371,6 +477,7 @@ describe("App", () => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "apply_optimizations") return Promise.resolve({ copied: 3, replaced: 2, source: "source", dest: "dest" });
       return Promise.resolve(undefined);
     });
@@ -393,6 +500,7 @@ describe("App", () => {
       if (calledCommand === "auto_detect") return Promise.resolve(detectedPaths);
       if (calledCommand === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (calledCommand === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (calledCommand === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (calledCommand === command) return Promise.resolve(result);
       return Promise.resolve(undefined);
     });
@@ -414,6 +522,7 @@ describe("App", () => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "delete_data") return Promise.reject(new Error("Operation cancelled; no files were changed"));
       return Promise.resolve(undefined);
     });
@@ -434,6 +543,7 @@ describe("App", () => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "delete_data") return new Promise<{ readonly removed: number }>(resolve => {
         resolveDelete = resolve;
       });
@@ -470,6 +580,7 @@ describe("App", () => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "apply_optimizations") return new Promise<ApplyResult>(resolve => { finishApply = resolve; });
       return Promise.resolve(undefined);
     });
@@ -490,6 +601,7 @@ describe("App", () => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "delete_data") return Promise.reject(new Error("locked file"));
       if (command === "play") return Promise.resolve(undefined);
       return Promise.resolve(undefined);

@@ -36,5 +36,5 @@ Thumbs.db
 src-tauri/target/
 
 # Rust/Cargo
-Cargo.lock
+# Commit the native application lockfile for reproducible releases.
 Cargo.toml.orig

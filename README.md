@@ -35,7 +35,7 @@
 
 1) Subscribe to the 13th Pandemic Workshop mod (or click "Download" in the app).
 2) Click "Refresh" once Steam finishes downloading the mod.
-3) Optional: open Settings ? "Apply Optimizations" to copy extra performance files into your PZ install (skips if already applied).
+3) Optional: open Settings, select a RAM allocation from the archive, then click "Apply Optimization". There is no automatic allocation.
 4) Click "Play". The launcher starts Steam (if needed), sets `-cachedir` to the mod's Zomboid folder, and joins the server.
 
 ## How It Works
@@ -44,7 +44,7 @@
 - Launches Project Zomboid through Steam with `-cachedir` pointing to the pseudo mod's Zomboid folder.
 - Provides an optional optimization step that syncs the workshop's performance files into the game install if needed.
 
-The no-agent release launch arguments are kept in this order:
+v0.4.0 is one configurable release. **Enable zbNative agent** is off by default and saved per Workshop installation. With it disabled, launch arguments are:
 
 ```text
 -applaunch
@@ -54,10 +54,43 @@ The no-agent release launch arguments are kept in this order:
 -port=16261
 ```
 
+Enabling the agent inserts `-agentlib:zbNative` and `--` immediately after `108600`, before cachedir. Both are separate argv tokens. RAM selection affects the optimization-installed JSON, not the Play IPC payload.
+
+## Required optimization archive
+
+The source is a ZIP payload named `Launcher.xml`, at this exact location (there is no fallback to the old direct source folder):
+
+```text
+<workshopPath>\mods\13thPandemic\Zomboid\Workshop\13thPandemic\Contents\mods\13thPandemic\Launcher.xml
+```
+
+| Archive contents | Game Folder destination |
+| --- | --- |
+| `Launcher/ProjectZomboid/**` | Remove both wrapper folders |
+| Selected `Launcher/Allocation/<N>GB/ProjectZomboid64.json` | `ProjectZomboid64.json` at Game root |
+| Other regular non-preset files under `Launcher/` | Preserve paths relative to `Launcher/` |
+
+All regular non-preset contents are copied recursively. Unselected presets are not installed. RAM choices are sorted positive integer `<N>GB` folders containing exactly `ProjectZomboid64.json`; there is no Automatic choice. Apply requires a selected available preset. Refresh clears a missing preset and disables Apply until another is selected. Preferences are not chosen based on installed system RAM.
+
+The Rust ZIP reader snapshots the archive into OS temporary storage, validates every central directory entry, stages mapped files, and verifies every regular entry's decompression/CRC before Game mutation. It rejects traversal, absolute paths, Windows reserved names, links/reparse attributes, duplicate/case-equivalent destinations, malformed presets, overlapping entries, and file/directory conflicts. Supported compression is Stored or Deflate. Resource limits are 100,000 entries and 32 GiB each for compressed and total expanded data. Temporary snapshots/staging are removed on normal return; an abrupt process termination may leave OS temporary files, never authoritative recovery state.
+
+## Preferences and IPC
+
+Preferences live in Tauri's application config directory (normally `%APPDATA%\com.administrator.tauri-app\launcher-settings.json`), outside Data cleanup. A versioned file maps canonical Workshop identities to `{ useAgent, allocationGb }`. Writes are atomic and protected by an OS lock; invalid files fail closed rather than resetting saved values.
+
+```text
+get_launcher_settings({ workshopPath }) -> { useAgent, allocationGb }
+set_launcher_settings({ workshopPath, useAgent, allocationGb }) -> saved settings
+get_optimization_status({ workshopPath }) -> { state, files, destination_root, available_allocations }
+play({ appid, workshopId, workshopPath })
+apply_optimizations({ workshopPath })
+```
+
+Play and Apply read preferences natively; their payloads are unchanged. All native actions and preference controls are disabled while an operation is active or a game session is playing. Failed saves retain the last confirmed UI value and log the error.
+
 ## Safety and Maintenance
 
-Optimization is manifest-backed and reversible. The source is
-`<workshop>\\mods\\13thPandemic\\ProjectZomboid`; before an existing game file is
+Optimization is manifest-backed and reversible. Before an existing game file is
 overwritten, the original is copied to the backup root. New optimization files are
 recorded as created and do not need a backup.
 
@@ -93,8 +126,9 @@ The cleaning actions are deliberately different:
 - **Delete Everything** removes all contents of the Data Folder with no exceptions,
   then automatically performs the full optimization undo in the Game Folder. It
   restores every manifested overwritten file from its backup and removes every
-  manifested file that Optimization added. Unrelated game files and the Workshop
-  source are never deleted.
+  manifested file that Optimization added. Unrelated Game files and Workshop contents outside the Data Folder remain untouched.
+
+**Both cleaning actions delete the nested Launcher.xml archive**, because it resides under Data/Workshop. This is intentional: download/repopulate the archive again before applying Optimization. Delete Everything has no Data exceptions. The Data root itself remains. Preferences and backup state remain outside it. Changing archive bytes or selected allocation after Apply requires Delete Everything before reapplying; reverting the choice/source to the applied identity remains idempotent. Successful restore removes the manifest, owner proof, and backup set. Legacy v0.3.0 manifests remain restorable without an archive.
 
 Delete Everything durably records `clearing_data` / `data_cleared` progress before
 and after the ordered Data clear. If Game rollback fails afterward, the marker,
@@ -153,8 +187,8 @@ The existing commands, payloads, and `pz-session-launched` /
 
 ### Prerequisites
 
-- Node.js (18+) or [Bun](https://bun.sh/)
-- Rust (stable), Cargo
+- Node.js (22.12+ when using Node/Vite) or [Bun](https://bun.sh/)
+- Rust 1.89+ (file-lock API), Cargo
 - Windows build tools (MSVC) and WebView2
 - [Tauri CLI](https://tauri.app/) 2.x
 
@@ -186,7 +220,7 @@ bun run tauri build  # or npm run tauri build
 ```bash
 bun run lint         # or npm run lint
 bun x vitest run     # one-shot frontend tests
-bun test             # watch-mode frontend tests, or npm test
+bun run test         # Vitest watch mode; do not use Bun’s native test runner
 bun run build        # TypeScript and production frontend build
 cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
 cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps
@@ -214,6 +248,10 @@ if (import.meta.env.DEV) {
 
 Validation uses temporary fixtures and parsed configuration only. Do not run the
 cleanup commands against a real Workshop, Data Folder, or Game Folder during QA.
+
+## Release verification
+
+Commit both `bun.lock` and `src-tauri/Cargo.lock`. Before publishing, run the commands above plus `bun run tauri build`, browser layout/keyboard QA at 375/768/1280px, and Windows launcher/native-dialog smoke checks using temporary fixtures only. Run four independent read-only reviews (native safety, frontend integration, requirements/tests, release readiness) against the same source; reconcile findings and rebuild artifacts after fixes. Record commit, tag, artifact SHA-256 hashes, executed checks, and limitations. Do not claim browser or native-dialog QA from jsdom tests alone.
 
 ## Troubleshooting
 

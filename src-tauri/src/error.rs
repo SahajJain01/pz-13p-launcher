@@ -39,10 +39,10 @@ impl fmt::Display for BackendError {
                 "The optimization manifest belongs to a different Project Zomboid installation",
             ),
             Self::SourceChanged => formatter.write_str(
-                "Optimization sources changed after they were applied; restore optimizations first",
+                "Optimization source or allocation changed; use Delete Everything to restore originals before applying again",
             ),
             Self::DestinationChanged => formatter.write_str(
-                "Managed Project Zomboid files changed after optimizations were applied; restore optimizations first",
+                "Managed Project Zomboid files changed; use Delete Everything to restore originals before applying again",
             ),
             Self::MaintenanceBusy => formatter.write_str(
                 "Another launcher instance is using optimization or maintenance state; retry after it finishes",
