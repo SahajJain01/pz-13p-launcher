@@ -75,11 +75,28 @@ impl Seek for DirectoryReader {
         if self.poisoned {
             return Err(io::Error::other("Rejected ZIP end record"));
         }
-        let offset = self.input.seek(position)?;
+        let offset = match self.input.seek(position) {
+            Ok(offset) => offset,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
         let mut magic = [0; 4];
-        let read = self.input.read(&mut magic)?;
-        self.input.seek(SeekFrom::Start(offset))?;
-        if read == 4
+        let probe = self.input.read_exact(&mut magic);
+        if let Err(error) = self.input.seek(SeekFrom::Start(offset)) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        let complete = match probe {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
+        if complete
             && ((magic == [0x50, 0x4b, 0x05, 0x06] && offset != self.records.end)
                 || (magic == [0x50, 0x4b, 0x06, 0x06] && Some(offset) != self.records.end64))
         {
@@ -163,9 +180,11 @@ pub(crate) fn check(input: &mut File, limit: u64) -> BackendResult<EndRecords> {
             .map_err(invalid)?;
         let mut record = [0; 56];
         input.read_exact(&mut record).map_err(invalid)?;
+        if u64_at(&record, 4) > 44 + 65_536 {
+            return Err(invalid("ZIP64 extension exceeds 64 KiB"));
+        }
         if record[..4] != [0x50, 0x4b, 0x06, 0x06]
             || u64_at(&record, 4) < 44
-            || u64_at(&record, 4) > 44 + 65_536
             || directory_end
                 .checked_add(12)
                 .and_then(|n| n.checked_add(u64_at(&record, 4)))
@@ -315,11 +334,61 @@ mod tests {
     }
 
     #[test]
+    fn guard_probes_preserve_near_eof_and_failed_read_cursors() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"abcd").unwrap();
+        let records = EndRecords {
+            end: 100,
+            end64: None,
+            directory: 0,
+            count: 1,
+        };
+        let mut guarded = DirectoryReader {
+            input: file.reopen().unwrap(),
+            records,
+            poisoned: false,
+        };
+        assert_eq!(guarded.seek(SeekFrom::End(-3)).unwrap(), 1);
+        let mut tail = [0; 3];
+        guarded.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, b"bcd");
+        assert_eq!(guarded.seek(SeekFrom::End(0)).unwrap(), 4);
+        assert_eq!(guarded.read(&mut tail).unwrap(), 0);
+        let write_only = std::fs::OpenOptions::new()
+            .write(true)
+            .open(file.path())
+            .unwrap();
+        let mut failing = DirectoryReader {
+            input: write_only,
+            records,
+            poisoned: false,
+        };
+        assert!(failing.seek(SeekFrom::Start(2)).is_err());
+        assert_eq!(failing.input.stream_position().unwrap(), 2);
+        assert!(failing.poisoned);
+    }
+
+    #[test]
     fn excessive_zip64_extension_is_rejected_before_allocation() {
-        let mut file = zip64(1, 1);
-        file.seek(SeekFrom::Start(50)).unwrap();
-        file.write_all(&(44u64 + 65_537).to_le_bytes()).unwrap();
-        assert!(check(&mut file.reopen().unwrap(), 1).is_err());
+        for extension in [65_536usize, 65_537] {
+            let original = zip64(1, 1);
+            let mut bytes = std::fs::read(original.path()).unwrap();
+            // Keep the record and locator boundaries consistent. Without the cap,
+            // both fixtures must pass all structural preflight checks.
+            bytes[50..58].copy_from_slice(&(44u64 + extension as u64).to_le_bytes());
+            bytes.splice(102..102, std::iter::repeat_n(0, extension));
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(&bytes).unwrap();
+            let result = check(&mut file.reopen().unwrap(), 1);
+            if extension == 65_536 {
+                assert!(result.is_ok());
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("extension exceeds 64 KiB"));
+            }
+        }
     }
 
     #[test]
