@@ -1,0 +1,130 @@
+use std::{fs, path::PathBuf};
+
+use regex::Regex;
+use serde::Serialize;
+use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+
+use crate::error::{BackendError, BackendResult};
+
+pub(crate) const APPID: &str = "108600";
+pub(crate) const WORKSHOP_ID: &str = "3487726294";
+
+#[derive(Clone, Copy)]
+pub(crate) struct WorkshopId<'a>(&'a str);
+
+impl<'a> WorkshopId<'a> {
+    pub(crate) fn parse(value: &'a str) -> BackendResult<Self> {
+        if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+            Ok(Self(value))
+        } else {
+            Err(BackendError::InvalidPath(
+                "Workshop id must contain only ASCII digits".to_owned(),
+            ))
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct DetectResp {
+    pub(crate) steam_root: String,
+    pub(crate) workshop_path: String,
+}
+
+pub(crate) fn steam_root_from_registry() -> Option<String> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let steam = hkcu.open_subkey("Software\\Valve\\Steam").ok()?;
+    steam.get_value::<String, _>("SteamPath").ok()
+}
+
+pub(crate) fn steam_root() -> String {
+    steam_root_from_registry().unwrap_or_else(|| "C:/Program Files (x86)/Steam".to_owned())
+}
+
+pub(crate) fn parse_libraryfolders(steam_root: &str) -> Vec<PathBuf> {
+    let mut libraries = vec![PathBuf::from(steam_root).join("steamapps")];
+    let vdf = libraries[0].join("libraryfolders.vdf");
+    let Ok(contents) = fs::read_to_string(vdf) else {
+        return libraries;
+    };
+    let Ok(path_pattern) = Regex::new(r#"path"\s*"([^"]+)"#) else {
+        return libraries;
+    };
+    for capture in path_pattern.captures_iter(&contents) {
+        let library = PathBuf::from(&capture[1]).join("steamapps");
+        if library.exists() && !libraries.contains(&library) {
+            libraries.push(library);
+        }
+    }
+    libraries
+}
+
+pub(crate) fn find_workshop_item(steam_root: &str, workshop_id: WorkshopId<'_>) -> Option<String> {
+    parse_libraryfolders(steam_root)
+        .into_iter()
+        .map(|library| {
+            library
+                .join("workshop")
+                .join("content")
+                .join(APPID)
+                .join(workshop_id.as_str())
+        })
+        .find(|candidate| candidate.is_dir())
+        .map(|path| path.to_string_lossy().replace('/', "\\"))
+}
+
+pub(crate) fn pz_install_dir(steam_root: &str) -> Option<PathBuf> {
+    parse_libraryfolders(steam_root)
+        .into_iter()
+        .map(|library| library.join("common").join("ProjectZomboid"))
+        .find(|candidate| candidate.is_dir())
+}
+
+pub(crate) fn auto_detect(workshop_id: &str) -> DetectResp {
+    let steam_root = steam_root();
+    auto_detect_at_root(steam_root, workshop_id, |uri| {
+        let _ = open::that(uri);
+    })
+}
+
+pub(crate) fn auto_detect_at_root(
+    steam_root: String,
+    workshop_id: &str,
+    open_workshop: impl FnOnce(&str),
+) -> DetectResp {
+    let Ok(workshop_id) = WorkshopId::parse(workshop_id) else {
+        return DetectResp {
+            steam_root,
+            workshop_path: String::new(),
+        };
+    };
+    if pz_install_dir(&steam_root).is_none() {
+        return DetectResp {
+            steam_root,
+            workshop_path: String::new(),
+        };
+    }
+
+    let workshop_path = find_workshop_item(&steam_root, workshop_id).unwrap_or_default();
+    if workshop_path.is_empty() {
+        open_workshop(&format!(
+            "steam://url/CommunityFilePage/{}",
+            workshop_id.as_str()
+        ));
+    }
+    DetectResp {
+        steam_root,
+        workshop_path,
+    }
+}
+
+pub(crate) fn workshop_uri(workshop_id: &str) -> BackendResult<String> {
+    let workshop_id = WorkshopId::parse(workshop_id)?;
+    Ok(format!(
+        "steam://url/CommunityFilePage/{}",
+        workshop_id.as_str()
+    ))
+}

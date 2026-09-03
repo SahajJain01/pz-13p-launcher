@@ -1,0 +1,517 @@
+use std::fs;
+
+use tempfile::TempDir;
+
+use crate::{
+    delete_data_at_root, delete_data_at_roots, delete_everything_at_roots,
+    delete_everything_at_roots_with_post_clear_failure,
+    launch::prepare_session_lease_at_root,
+    optimization::{
+        apply_to_root, optimization_status_at_root, recover_pending_at_root, StatusKind,
+    },
+};
+
+use super::helpers::{fixture_roots, write};
+
+fn convert_committed_to_pending(workshop: &std::path::Path) {
+    let launcher = workshop.join("mods/13thPandemic/Launcher");
+    fs::rename(
+        launcher.join("optimizations.json"),
+        launcher.join("optimizations.pending.json"),
+    )
+    .expect("committed fixture should become pending");
+}
+
+fn launcher_root(workshop: &std::path::Path) -> std::path::PathBuf {
+    workshop.join("mods/13thPandemic/Launcher")
+}
+
+fn applied_fixture() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    write(
+        &workshop.join("mods/13thPandemic/ProjectZomboid/a.txt"),
+        b"optimized",
+    );
+    write(&game.join("a.txt"), b"original");
+    apply_to_root(&workshop, &game).expect("optimization apply should succeed");
+    (temp, workshop, game)
+}
+
+#[test]
+fn publication_recovery_cleans_manifest_temp_boundary_without_touching_game() {
+    let (_temp, workshop, game) = applied_fixture();
+    let launcher = launcher_root(&workshop);
+    fs::rename(
+        launcher.join("optimizations.json"),
+        launcher.join("optimizations.pending.tmp"),
+    )
+    .expect("manifest should move to its first publication boundary");
+    fs::remove_file(launcher.join("optimizations.owner"))
+        .expect("owner does not exist at the first publication boundary");
+    write(&game.join("a.txt"), b"original");
+
+    let status = optimization_status_at_root(&workshop, &game)
+        .expect("status should finish cleanup after the first publication boundary");
+
+    assert_eq!(status.state, StatusKind::NotApplied);
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"original"
+    );
+    assert!(!launcher.join("optimizations.pending.tmp").exists());
+    assert!(!launcher.join("backup/ProjectZomboid").exists());
+}
+
+#[test]
+fn publication_recovery_rolls_back_verified_manifest_and_owner_temps() {
+    let (_temp, workshop, game) = applied_fixture();
+    let launcher = launcher_root(&workshop);
+    fs::rename(
+        launcher.join("optimizations.json"),
+        launcher.join("optimizations.pending.tmp"),
+    )
+    .expect("manifest temp boundary should be created");
+    fs::rename(
+        launcher.join("optimizations.owner"),
+        launcher.join("optimizations.owner.tmp"),
+    )
+    .expect("owner temp boundary should be created");
+
+    let status = optimization_status_at_root(&workshop, &game)
+        .expect("matching temporary publications should recover");
+
+    assert_eq!(status.state, StatusKind::NotApplied);
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"original"
+    );
+    assert!(!launcher.join("optimizations.pending.tmp").exists());
+    assert!(!launcher.join("optimizations.owner.tmp").exists());
+}
+
+#[test]
+fn publication_recovery_rolls_back_pending_with_temporary_owner() {
+    let (_temp, workshop, game) = applied_fixture();
+    let launcher = launcher_root(&workshop);
+    fs::rename(
+        launcher.join("optimizations.json"),
+        launcher.join("optimizations.pending.json"),
+    )
+    .expect("pending manifest boundary should be created");
+    fs::rename(
+        launcher.join("optimizations.owner"),
+        launcher.join("optimizations.owner.tmp"),
+    )
+    .expect("temporary owner boundary should be created");
+
+    let status = optimization_status_at_root(&workshop, &game)
+        .expect("pending manifest with verified temporary owner should recover");
+
+    assert_eq!(status.state, StatusKind::NotApplied);
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"original"
+    );
+    assert!(!launcher.join("optimizations.pending.json").exists());
+    assert!(!launcher.join("optimizations.owner.tmp").exists());
+}
+
+#[test]
+fn truncated_manifest_temp_is_removed_and_next_apply_succeeds() {
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    let launcher = launcher_root(&workshop);
+    write(
+        &workshop.join("mods/13thPandemic/ProjectZomboid/a.txt"),
+        b"optimized",
+    );
+    write(&game.join("a.txt"), b"original");
+    write(
+        &launcher.join("optimizations.pending.tmp"),
+        b"{\"version\":",
+    );
+
+    let status = optimization_status_at_root(&workshop, &game)
+        .expect("a torn uninstalled manifest temp should be discarded");
+    let apply = apply_to_root(&workshop, &game)
+        .expect("maintenance should remain usable after torn-temp cleanup");
+
+    assert_eq!(status.state, StatusKind::NotApplied);
+    assert!(apply.applied);
+    assert!(!launcher.join("optimizations.pending.tmp").exists());
+}
+
+#[test]
+fn truncated_owner_temp_is_removed_and_next_apply_succeeds() {
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    let launcher = launcher_root(&workshop);
+    write(
+        &workshop.join("mods/13thPandemic/ProjectZomboid/a.txt"),
+        b"optimized",
+    );
+    write(&game.join("a.txt"), b"original");
+    write(&launcher.join("optimizations.owner.tmp"), b"{\"version\":");
+
+    let status = optimization_status_at_root(&workshop, &game)
+        .expect("a torn uninstalled owner temp should be discarded");
+    let apply = apply_to_root(&workshop, &game)
+        .expect("maintenance should remain usable after torn-temp cleanup");
+
+    assert_eq!(status.state, StatusKind::NotApplied);
+    assert!(apply.applied);
+    assert!(!launcher.join("optimizations.owner.tmp").exists());
+}
+
+#[test]
+fn mismatched_temporary_publication_is_discarded_without_mutating_game() {
+    let (_temp, workshop, game) = applied_fixture();
+    let launcher = launcher_root(&workshop);
+    fs::rename(
+        launcher.join("optimizations.json"),
+        launcher.join("optimizations.pending.tmp"),
+    )
+    .expect("manifest temp boundary should be created");
+    fs::rename(
+        launcher.join("optimizations.owner"),
+        launcher.join("optimizations.owner.tmp"),
+    )
+    .expect("owner temp boundary should be created");
+    let mut manifest = fs::read(launcher.join("optimizations.pending.tmp"))
+        .expect("manifest temp should be readable");
+    manifest.push(b'\n');
+    write(&launcher.join("optimizations.pending.tmp"), &manifest);
+
+    let status = optimization_status_at_root(&workshop, &game)
+        .expect("an inconsistent uninstalled temp pair should be discarded");
+
+    assert_eq!(status.state, StatusKind::NotApplied);
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file should remain untouched"),
+        b"optimized"
+    );
+    assert!(!launcher.join("optimizations.pending.tmp").exists());
+    assert!(!launcher.join("optimizations.owner.tmp").exists());
+    assert!(!launcher.join("backup/ProjectZomboid").exists());
+}
+
+#[test]
+fn malformed_delete_everything_temp_without_commit_is_discarded_before_retry() {
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    let launcher = launcher_root(&workshop);
+    let data = workshop.join("mods/13thPandemic/Zomboid/Saves/player.bin");
+    write(&data, b"save");
+    write(&launcher.join("delete-everything.tmp"), b"{\"phase\":");
+
+    let retry = delete_everything_at_roots(&workshop, Some(&game))
+        .expect("malformed uncommitted state must not deadlock retry");
+
+    assert_eq!(retry.removed, 1);
+    assert!(!data.exists());
+    assert!(!launcher.join("delete-everything.tmp").exists());
+}
+
+#[test]
+fn malformed_delete_everything_temp_preserves_committed_recovery_for_retry() {
+    let (_temp, workshop, game) = applied_fixture();
+    let launcher = launcher_root(&workshop);
+    let data = workshop.join("mods/13thPandemic/Zomboid/Saves/player.bin");
+    write(&data, b"save");
+    let first = delete_everything_at_roots_with_post_clear_failure(&workshop, Some(&game));
+    assert!(first.is_err());
+    write(&launcher.join("delete-everything.tmp"), b"{\"phase\":");
+
+    let retry = delete_everything_at_roots(&workshop, Some(&game))
+        .expect("valid committed Data-cleared state must survive a malformed temp");
+
+    assert_eq!(retry.removed, 1);
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file should be restored"),
+        b"original"
+    );
+    assert!(!launcher.join("delete-everything.json").exists());
+    assert!(!launcher.join("delete-everything.tmp").exists());
+}
+
+#[test]
+fn next_status_operation_recovers_a_pending_optimization_transaction() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    write(
+        &workshop.join("mods/13thPandemic/ProjectZomboid/a.txt"),
+        b"optimized",
+    );
+    write(&game.join("a.txt"), b"original");
+    apply_to_root(&workshop, &game).expect("optimization apply should succeed");
+    convert_committed_to_pending(&workshop);
+
+    // When
+    let status =
+        optimization_status_at_root(&workshop, &game).expect("status should recover pending state");
+
+    // Then
+    assert_eq!(status.state, StatusKind::NotApplied);
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file should be restored"),
+        b"original"
+    );
+    assert!(!workshop
+        .join("mods/13thPandemic/Launcher/optimizations.pending.json")
+        .exists());
+}
+
+#[test]
+fn pending_recovery_rejects_an_incomplete_backup_set_before_mutation() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    let source = workshop.join("mods/13thPandemic/ProjectZomboid");
+    write(&source.join("a.txt"), b"optimized-a");
+    write(&source.join("b.txt"), b"optimized-b");
+    write(&game.join("a.txt"), b"original-a");
+    write(&game.join("b.txt"), b"original-b");
+    apply_to_root(&workshop, &game).expect("optimization apply should succeed");
+    convert_committed_to_pending(&workshop);
+    fs::remove_file(workshop.join("mods/13thPandemic/Launcher/backup/ProjectZomboid/b.txt"))
+        .expect("one backup should be removed to inject failure");
+
+    // When
+    let result = recover_pending_at_root(&workshop, &game);
+
+    // Then
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("other entry should remain optimized"),
+        b"optimized-a"
+    );
+    assert!(workshop
+        .join("mods/13thPandemic/Launcher/optimizations.pending.json")
+        .exists());
+    assert!(workshop
+        .join("mods/13thPandemic/Launcher/backup/ProjectZomboid/a.txt")
+        .exists());
+}
+
+#[test]
+fn delete_everything_leaves_data_untouched_when_pending_recovery_fails() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    let source = workshop.join("mods/13thPandemic/ProjectZomboid/a.txt");
+    let data = workshop.join("mods/13thPandemic/Zomboid/Saves/keep.txt");
+    write(&source, b"optimized");
+    write(&game.join("a.txt"), b"original");
+    write(&data, b"keep");
+    apply_to_root(&workshop, &game).expect("optimization apply should succeed");
+    convert_committed_to_pending(&workshop);
+    fs::remove_file(workshop.join("mods/13thPandemic/Launcher/backup/ProjectZomboid/a.txt"))
+        .expect("backup removal should inject recovery failure");
+
+    // When
+    let result = delete_everything_at_roots(&workshop, Some(&game));
+
+    // Then
+    assert!(result.is_err());
+    assert_eq!(fs::read(data).expect("data should remain"), b"keep");
+}
+
+#[test]
+fn delete_everything_leaves_data_untouched_when_committed_preflight_fails() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    let source = workshop.join("mods/13thPandemic/ProjectZomboid/a.txt");
+    let data = workshop.join("mods/13thPandemic/Zomboid/Saves/keep.txt");
+    write(&source, b"optimized");
+    write(&game.join("a.txt"), b"original");
+    write(&data, b"keep");
+    apply_to_root(&workshop, &game).expect("optimization apply should succeed");
+    fs::remove_file(workshop.join("mods/13thPandemic/Launcher/backup/ProjectZomboid/a.txt"))
+        .expect("backup removal should inject preflight failure");
+
+    // When
+    let result = delete_everything_at_roots(&workshop, Some(&game));
+
+    // Then
+    assert!(result.is_err());
+    assert_eq!(fs::read(data).expect("data should remain"), b"keep");
+}
+
+#[test]
+fn delete_everything_records_post_clear_failure_and_retry_restores_game() {
+    let (_temp, workshop, game) = applied_fixture();
+    let data = workshop.join("mods/13thPandemic/Zomboid/Saves/player.bin");
+    let launcher = launcher_root(&workshop);
+    write(&data, b"save");
+
+    let first = delete_everything_at_roots_with_post_clear_failure(&workshop, Some(&game));
+
+    assert!(first.is_err());
+    assert!(!data.exists());
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"optimized"
+    );
+    assert!(launcher.join("delete-everything.json").exists());
+    assert!(launcher.join("backup/ProjectZomboid/a.txt").exists());
+    fs::rename(
+        launcher.join("delete-everything.json"),
+        launcher.join("delete-everything.tmp"),
+    )
+    .expect("retry should also recover an interrupted state-file publication");
+
+    let retry = delete_everything_at_roots(&workshop, Some(&game))
+        .expect("retry should resume Game rollback without repeating Data loss");
+
+    assert_eq!(retry.removed, 1);
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"original"
+    );
+    assert!(!launcher.join("delete-everything.json").exists());
+    assert!(!launcher.join("delete-everything.tmp").exists());
+    assert!(!launcher.join("backup/ProjectZomboid").exists());
+}
+
+#[test]
+fn play_refuses_post_clear_recovery_without_retaining_the_session_lease() {
+    let (_temp, workshop, game) = applied_fixture();
+    let launcher = launcher_root(&workshop);
+    let data = workshop.join("mods/13thPandemic/Zomboid/Saves/player.bin");
+    write(&data, b"save");
+    let first = delete_everything_at_roots_with_post_clear_failure(&workshop, Some(&game));
+    assert!(first.is_err());
+    fs::rename(
+        launcher.join("delete-everything.json"),
+        launcher.join("delete-everything.tmp"),
+    )
+    .expect("fixture should represent an interrupted state publication");
+
+    let play = prepare_session_lease_at_root(&workshop, Some(&game));
+    assert!(play.is_err(), "Play must stop before its spawn boundary");
+    assert!(launcher.join("delete-everything.json").exists());
+    assert!(!launcher.join("delete-everything.tmp").exists());
+
+    let retry = delete_everything_at_roots(&workshop, Some(&game))
+        .expect("failed Play preflight must release its attempted session lease");
+    assert_eq!(retry.removed, 1);
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file should be restored"),
+        b"original"
+    );
+}
+
+#[test]
+fn delete_everything_retry_reports_planned_count_after_clear_before_phase_commit() {
+    let (_temp, workshop, game) = applied_fixture();
+    let data_root = workshop.join("mods/13thPandemic/Zomboid");
+    write(&data_root.join("Saves/player.bin"), b"save");
+    let state = crate::cleanup::DeleteEverythingState::clearing(
+        Some(crate::paths::root_identity(&game).expect("game identity should resolve")),
+        1,
+    );
+    crate::cleanup::write_delete_everything_state(&workshop, &state)
+        .expect("clearing phase should be durable before Data mutation");
+    fs::remove_dir_all(data_root.join("Saves"))
+        .expect("fixture should model a crash after clear but before phase commit");
+
+    let retry = delete_everything_at_roots(&workshop, Some(&game))
+        .expect("retry should complete rollback from the clearing phase");
+
+    assert_eq!(retry.removed, 1);
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"original"
+    );
+}
+
+#[test]
+fn delete_data_refuses_pending_recovery_without_mutating_game_or_data() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    let source = workshop.join("mods/13thPandemic/ProjectZomboid/a.txt");
+    let data = workshop.join("mods/13thPandemic/Zomboid/Saves/keep.txt");
+    write(&source, b"optimized");
+    write(&game.join("a.txt"), b"original");
+    write(&data, b"keep");
+    apply_to_root(&workshop, &game).expect("optimization apply should succeed");
+    convert_committed_to_pending(&workshop);
+
+    // When
+    let result = delete_data_at_root(&workshop);
+
+    // Then
+    assert!(result.is_err());
+    assert_eq!(fs::read(data).expect("data should remain"), b"keep");
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file should remain optimized"),
+        b"optimized"
+    );
+}
+
+#[test]
+fn delete_data_recovers_verified_pending_copies_before_clearing_data() {
+    let (_temp, workshop, game) = applied_fixture();
+    let data = workshop.join("mods/13thPandemic/Zomboid/Saves/remove.txt");
+    write(&data, b"remove");
+    convert_committed_to_pending(&workshop);
+
+    let result = delete_data_at_roots(&workshop, Some(&game))
+        .expect("Delete Data should recover the pending Game transaction first");
+
+    assert_eq!(result.removed, 1);
+    assert!(!data.exists());
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"original"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn restore_retries_cleanup_after_an_observable_filesystem_cleanup_failure() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, game) = fixture_roots(&temp);
+    let source = workshop.join("mods/13thPandemic/ProjectZomboid");
+    let launcher = workshop.join("mods/13thPandemic/Launcher");
+    let backup = launcher.join("backup/ProjectZomboid/a.txt");
+    write(&source.join("a.txt"), b"optimized");
+    write(&game.join("a.txt"), b"original");
+    apply_to_root(&workshop, &game).expect("optimization apply should succeed");
+    write(&game.join("a.txt"), b"original");
+    fs::rename(
+        launcher.join("optimizations.json"),
+        launcher.join("optimizations.cleanup.json"),
+    )
+    .expect("fixture should represent a completed rollback awaiting cleanup");
+    let locked_backup = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&backup)
+        .expect("backup should be exclusively locked");
+
+    // When
+    let first = crate::optimization::restore_to_root(&workshop, &game);
+
+    // Then
+    assert!(first.is_err());
+    assert!(launcher.join("optimizations.cleanup.json").exists());
+    assert!(backup.exists());
+
+    // Given the ordinary filesystem obstacle is repaired, when Restore is retried
+    drop(locked_backup);
+    let retry = crate::optimization::restore_to_root(&workshop, &game);
+
+    // Then the retained state supports a complete recovery
+    assert!(retry.is_ok());
+    assert!(!launcher.join("optimizations.cleanup.json").exists());
+    assert!(!launcher.join("backup/ProjectZomboid").exists());
+    assert!(!launcher.join("optimizations.owner").exists());
+}
