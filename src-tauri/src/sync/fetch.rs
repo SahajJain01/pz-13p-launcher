@@ -43,7 +43,7 @@ use crate::{
     paths::{
         ensure_existing_components_safe, open_read_no_reparse_for, open_write_no_reparse,
         reject_open_handle_reparse, reject_reparse, remove_file_no_reparse, rename_file_no_reparse,
-        set_open_reparse_point,
+        retry_sharing_violation, set_open_reparse_point,
     },
 };
 
@@ -521,13 +521,14 @@ pub(super) fn flush_files(
 }
 
 fn flush_one(root: &Path, path: &Path) -> BackendResult<()> {
-    // Write access (no create, no truncate): Windows' FlushFileBuffers requires it.
+    // Write access (no create, no truncate): Windows' FlushFileBuffers requires it. A file
+    // just written is often briefly held by antivirus or the indexer with deny-write
+    // sharing, so the open is retried like renames and removes are.
     ensure_existing_components_safe(root, path)?;
     let mut options = fs::OpenOptions::new();
     options.write(true);
     set_open_reparse_point(&mut options);
-    let file = options
-        .open(path)
+    let file = retry_sharing_violation(|| options.open(path))
         .map_err(|error| BackendError::io("open file to flush", path, error))?;
     reject_open_handle_reparse(&file, path)?;
     file.sync_all()

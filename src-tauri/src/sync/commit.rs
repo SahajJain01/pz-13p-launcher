@@ -11,9 +11,11 @@
 //! gone, placed files already match, so replaying is idempotent. Folders emptied by deletes
 //! that ran before the crash are pruned on the resumed run. Every file, including an empty
 //! one, is moved into place by an atomic rename, so a crash never leaves a half-written or
-//! truncated file and an existing hard link is never written through. Staged blobs are
-//! renamed into their last destination only after every other path sharing that content has
-//! been copied, so a blob never disappears while a path still needs it.
+//! truncated file and an existing hard link is never written through. Every placed file is
+//! durable before its rename: staged blobs are flushed before the commit, and copies of
+//! shared content are all written to staging and flushed (in parallel) before any of them is
+//! renamed. A staged blob is renamed into the last path of its content, after every copy of
+//! it was made, so a blob never disappears while a path still needs it.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -121,6 +123,9 @@ pub(super) struct Commit<'a> {
     pub(super) fail_after_placements: Option<u64>,
     #[cfg(test)]
     pub(super) fail_after_deletes: Option<u64>,
+    /// Test seam: `copy`/`flush`/`place` operations in the order they happened.
+    #[cfg(test)]
+    pub(super) ops: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 /// Everything one commit needs.
@@ -200,14 +205,19 @@ impl Commit<'_> {
         }
         journal.sync()?;
 
-        // 2. Move staged content into place.
-        #[cfg(test)]
-        let mut placed_count = 0_u64;
+        // 2. Move staged content into place, in three passes so that every file reaches its
+        //    destination only once its data is durable (a seed is never re-checked once it
+        //    exists, so a copy renamed before its flush could stay corrupt for good after a
+        //    power loss):
+        //    a. every path except the last one of each content gets its own copy in staging;
+        //    b. those copies are flushed, in parallel (the staged blobs themselves were
+        //       flushed before the commit);
+        //    c. everything is renamed into place.
+        let mut steps: Vec<Step<'_>> = Vec::new();
         // Parent folders already created and checked in this commit; the rename itself still
         // re-checks every component of its destination.
         let mut ensured: HashSet<PathBuf> = HashSet::new();
-        // Copies of shared content (not flushed one by one; see below).
-        let mut copied: Vec<PathBuf> = Vec::new();
+        let mut copies: Vec<PathBuf> = Vec::new();
         for placement in &placements {
             let targets: Vec<&(String, Mode)> = placement
                 .paths
@@ -217,15 +227,6 @@ impl Commit<'_> {
             let skipped = placement.paths.len() - targets.len();
             self.tracker.advance(0, skipped as u64);
             for (at, (path, _)) in targets.iter().enumerate() {
-                #[cfg(test)]
-                {
-                    if self.fail_after_placements == Some(placed_count) {
-                        return Err(BackendError::InvalidPath(
-                            "injected commit failure".to_owned(),
-                        ));
-                    }
-                    placed_count += 1;
-                }
                 let destination = self.pack.manifest_file(path)?;
                 if let Some(parent) = destination.parent() {
                     if !ensured.contains(parent) {
@@ -233,40 +234,66 @@ impl Commit<'_> {
                         ensured.insert(parent.to_path_buf());
                     }
                 }
-                if placement.size == 0 {
-                    self.place_empty(&destination)?;
+                let source = if placement.size == 0 {
+                    Source::Empty
+                } else if at + 1 == targets.len() {
+                    Source::Staged(self.staging.blob(&placement.sha256))
                 } else {
-                    let staged = self.staging.blob(&placement.sha256);
-                    if at + 1 == targets.len() {
-                        rename_file_no_reparse(root, &staged, &destination)?;
-                    } else {
-                        self.copy_into_place(&staged, &destination, &placement.sha256)?;
-                        copied.push(destination.clone());
-                    }
-                }
-                journal.record("place", path)?;
-                stats.placed_files += 1;
-                let metadata = fs::symlink_metadata(&destination)
-                    .map_err(|error| BackendError::io("inspect", &destination, error))?;
-                let stamp = Stamp::of(&metadata);
-                if let Some(mtime_ns) = stamp.mtime_ns {
-                    index.files.insert(
-                        path.clone(),
-                        IndexEntry {
-                            size: stamp.size,
-                            mtime_ns,
-                            sha256: placement.sha256.clone(),
-                        },
-                    );
-                }
-                self.tracker.advance(placement.size, 1);
+                    let temp = self.copy_to_temp(&placement.sha256, copies.len())?;
+                    self.log_op("copy", path);
+                    copies.push(temp.clone());
+                    Source::Copy(temp)
+                };
+                steps.push(Step {
+                    path,
+                    placement,
+                    destination,
+                    source,
+                });
             }
+        }
+        flush_files(root, &copies, &std::sync::atomic::AtomicBool::new(false))?;
+        for step in &steps {
+            if matches!(step.source, Source::Copy(_)) {
+                self.log_op("flush", step.path);
+            }
+        }
+
+        for (placed, step) in steps.iter().enumerate() {
+            #[cfg(test)]
+            if self.fail_after_placements == Some(placed as u64) {
+                return Err(BackendError::InvalidPath(
+                    "injected commit failure".to_owned(),
+                ));
+            }
+            #[cfg(not(test))]
+            let _ = placed;
+            match &step.source {
+                Source::Empty => self.place_empty(&step.destination)?,
+                Source::Staged(from) | Source::Copy(from) => {
+                    rename_file_no_reparse(root, from, &step.destination)?;
+                }
+            }
+            self.log_op("place", step.path);
+            journal.record("place", step.path)?;
+            stats.placed_files += 1;
+            let metadata = fs::symlink_metadata(&step.destination)
+                .map_err(|error| BackendError::io("inspect", &step.destination, error))?;
+            let stamp = Stamp::of(&metadata);
+            if let Some(mtime_ns) = stamp.mtime_ns {
+                index.files.insert(
+                    step.path.to_owned(),
+                    IndexEntry {
+                        size: stamp.size,
+                        mtime_ns,
+                        sha256: step.placement.sha256.clone(),
+                    },
+                );
+            }
+            self.tracker.advance(step.placement.size, 1);
         }
         journal.record("placed", &target.release)?;
         journal.sync()?;
-        // Staged blobs were flushed before the commit; copies are flushed here, in parallel,
-        // before the index vouches for them.
-        flush_files(root, &copied, &std::sync::atomic::AtomicBool::new(false))?;
 
         // 3. Index, then installed.json last.
         self.state.write_index(&index)?;
@@ -302,24 +329,53 @@ impl Commit<'_> {
             .is_some_and(|location| fs::symlink_metadata(location).is_ok())
     }
 
-    fn copy_into_place(
-        &self,
-        staged: &Path,
-        destination: &Path,
-        sha256: &str,
-    ) -> BackendResult<()> {
+    /// Copies the staged blob `sha256` to a new `.part` file in staging (number `n` of this
+    /// commit) and returns its path. It is flushed and renamed into place later; a crash
+    /// before that leaves only a `.part` file, which the next run removes.
+    fn copy_to_temp(&self, sha256: &str, n: usize) -> BackendResult<PathBuf> {
         let root = self.pack.root();
+        let staged = self.staging.blob(sha256);
         let temp: PathBuf = self
             .staging
             .dir
-            .join(format!("{sha256}.copy.{}.part", std::process::id()));
-        let mut source = open_read_no_reparse_for(root, staged, "read staged file")?;
+            .join(format!("{sha256}.copy.{n}.{}.part", std::process::id()));
+        let mut source = open_read_no_reparse_for(root, &staged, "read staged file")?;
         let mut target = open_write_no_reparse(root, &temp, false)?;
         io::copy(&mut source, &mut target)
             .map_err(|error| BackendError::io("copy staged file", &temp, error))?;
-        drop(target);
-        rename_file_no_reparse(root, &temp, destination)
+        Ok(temp)
     }
+
+    /// Test seam: records commit file operations in order.
+    #[cfg(test)]
+    fn log_op(&self, op: &str, path: &str) {
+        if let Some(log) = &self.ops {
+            log.lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(format!("{op} {path}"));
+        }
+    }
+
+    #[cfg(not(test))]
+    fn log_op(&self, _op: &str, _path: &str) {}
+}
+
+/// One file the commit moves into place.
+struct Step<'a> {
+    path: &'a str,
+    placement: &'a Placement,
+    destination: PathBuf,
+    source: Source,
+}
+
+/// Where a placed file's bytes come from.
+enum Source {
+    /// A new empty file (no data to flush).
+    Empty,
+    /// The staged blob itself (flushed before the commit); the content's last path.
+    Staged(PathBuf),
+    /// A flushed copy of the staged blob, for every other path sharing the content.
+    Copy(PathBuf),
 }
 
 struct Placement {

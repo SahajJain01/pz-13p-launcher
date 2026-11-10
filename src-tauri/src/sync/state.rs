@@ -63,7 +63,8 @@ pub(crate) struct InstalledState {
     pub(crate) in_progress: Option<ReleaseRef>,
     /// Earlier targets whose commits were interrupted and then superseded by a newer channel
     /// release before finishing. Their files may be on disk, so the next commit plans
-    /// against their manifests too (they are never downloaded again). Usually empty.
+    /// against their manifests too (they are never downloaded again). Usually empty; capped
+    /// at the newest `MAX_INTERRUPTED` (older ones are forgotten, so their files are kept).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) interrupted: Vec<ReleaseRef>,
 }
@@ -144,13 +145,28 @@ impl StateDir {
         let bytes = serde_json::to_vec_pretty(&state).map_err(|error| {
             BackendError::PackIntegrity(format!("cannot serialize installed state: {error}"))
         })?;
+        // Never write what `load_installed` would refuse to read back (that would wedge
+        // every later sync); the interrupted list is capped well below this.
+        if bytes.len() as u64 > MAX_INSTALLED_JSON_BYTES {
+            return Err(BackendError::PackIntegrity(format!(
+                "installed state would be {} bytes, over the {MAX_INSTALLED_JSON_BYTES}-byte limit",
+                bytes.len()
+            )));
+        }
         self.write_atomic(INSTALLED_FILE, &bytes)
     }
 
-    /// Stores verified manifest bytes (already checked by `decode_manifest`).
+    /// Stores verified manifest bytes (already checked by `decode_manifest`). A stored copy
+    /// is kept only when it holds exactly these bytes; a corrupt or different one is replaced
+    /// atomically (otherwise every run would re-download it and, once the release is
+    /// installed, the next update would plan without it and orphan its dropped files).
     pub(super) fn store_manifest(&self, sha256: &str, bytes: &[u8]) -> BackendResult<()> {
         let name = format!("{MANIFESTS_DIR}/{sha256}.json.zst");
-        if self.manifest_path(sha256).is_file() {
+        let current = self
+            .read_optional(&self.manifest_path(sha256), MAX_MANIFEST_JSON_BYTES)
+            .ok()
+            .flatten();
+        if current.as_deref() == Some(bytes) {
             return Ok(());
         }
         self.write_atomic(&name, bytes)

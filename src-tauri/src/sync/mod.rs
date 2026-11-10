@@ -112,6 +112,9 @@ pub(crate) struct SyncConfig {
     /// the real process table), through the lock module's name check.
     #[cfg(test)]
     pub(crate) processes_before_commit: Option<Vec<String>>,
+    /// Test hook: receives the commit's `copy`/`flush`/`place` operations in order.
+    #[cfg(test)]
+    pub(crate) commit_ops: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 impl SyncConfig {
@@ -131,6 +134,8 @@ impl SyncConfig {
             fail_after_deletes: None,
             #[cfg(test)]
             processes_before_commit: None,
+            #[cfg(test)]
+            commit_ops: None,
         }
     }
 }
@@ -366,6 +371,29 @@ fn check_root(root: &Path) -> BackendResult<()> {
     }
 }
 
+/// Most interrupted targets remembered (review O-3). Each costs a manifest in memory and one
+/// extra plan per sync, and `installed.json` is read with a size limit. Forgetting an older
+/// one is the safe direction: files only it placed are no longer deleted, never wrongly.
+pub(super) const MAX_INTERRUPTED: usize = 8;
+
+/// The interrupted targets to plan against: `interrupted` (oldest first) then `in_progress`,
+/// keeping only the newest [`MAX_INTERRUPTED`] (the oldest are dropped, with a log line).
+fn newest_partials(installed: &InstalledState) -> Vec<&ReleaseRef> {
+    let all: Vec<&ReleaseRef> = installed
+        .interrupted
+        .iter()
+        .chain(&installed.in_progress)
+        .collect();
+    let excess = all.len().saturating_sub(MAX_INTERRUPTED);
+    for dropped in &all[..excess] {
+        eprintln!(
+            "pack sync: forgetting interrupted release {} ({}); files only it placed are kept",
+            dropped.release, dropped.manifest_sha256
+        );
+    }
+    all[excess..].to_vec()
+}
+
 /// A release whose commit was interrupted, with its verified manifest.
 struct Partial {
     release: ReleaseRef,
@@ -388,7 +416,7 @@ impl Engine<'_> {
         // Interrupted targets other than the channel release (and the installed one).
         let resumed = installed.in_progress.is_some() || !installed.interrupted.is_empty();
         let mut partials: Vec<Partial> = Vec::new();
-        for release in installed.interrupted.iter().chain(&installed.in_progress) {
+        for release in newest_partials(&installed) {
             let duplicate = release.manifest_sha256 == target.manifest_sha256
                 || installed.release.as_ref().map(|r| &r.manifest_sha256)
                     == Some(&release.manifest_sha256)
@@ -624,6 +652,8 @@ impl Engine<'_> {
             fail_after_placements: self.config.fail_after_placements,
             #[cfg(test)]
             fail_after_deletes: self.config.fail_after_deletes,
+            #[cfg(test)]
+            ops: self.config.commit_ops.clone(),
         };
         let index = std::mem::take(&mut local.index);
         let stats = commit.run(CommitJob {
@@ -650,7 +680,38 @@ impl Engine<'_> {
 
 #[cfg(test)]
 mod unit_tests {
-    use super::published_key;
+    use super::{newest_partials, published_key, InstalledState, ReleaseRef, MAX_INTERRUPTED};
+
+    fn release(n: usize) -> ReleaseRef {
+        ReleaseRef {
+            release: format!("r{n}"),
+            published_at: "2026-11-10T12:00:00Z".to_owned(),
+            manifest_sha256: format!("{n:064x}"),
+        }
+    }
+
+    #[test]
+    fn interrupted_targets_are_capped_to_the_newest() {
+        let installed = InstalledState {
+            format: 1,
+            release: None,
+            interrupted: (0..11).map(release).collect(),
+            in_progress: Some(release(11)),
+        };
+        let kept: Vec<&str> = newest_partials(&installed)
+            .into_iter()
+            .map(|r| r.release.as_str())
+            .collect();
+        assert_eq!(kept.len(), MAX_INTERRUPTED);
+        assert_eq!(kept, ["r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11"]);
+        let few = InstalledState {
+            format: 1,
+            release: None,
+            interrupted: vec![release(0)],
+            in_progress: Some(release(1)),
+        };
+        assert_eq!(newest_partials(&few).len(), 2);
+    }
 
     #[test]
     fn published_at_keys_sort_chronologically() {
