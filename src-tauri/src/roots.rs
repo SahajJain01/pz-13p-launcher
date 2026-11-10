@@ -4,10 +4,14 @@
 //! since v0.5.0 the trust anchor is the configured install root (`installRoot` in the
 //! launcher settings, compared by canonical identity). The IPC field keeps its name and now
 //! carries the install root. The detected Steam Workshop item is trusted only for the
-//! one-time migration: [`trusted_maintenance_root`] (optimization status, restore and Delete
-//! Everything, so applied optimization state on the old copy can be undone with the existing
-//! code before importing) and the import itself. The Game root comes from [`game_root`] /
-//! [`discovered_game_root`].
+//! one-time migration: [`trusted_maintenance_root`] (optimization status and restore, so
+//! applied optimization state on the old copy can be undone with the existing code before
+//! importing) and the import itself; never for Delete Data or Delete Everything, which would
+//! clear the saves the import carries over. When the settings cannot be read, the cleanup
+//! commands ([`trusted_cleanup_root`]: Delete Data, Delete Everything, and restore through
+//! [`trusted_maintenance_root`]) still accept the default install root if it holds an
+//! install, so corrupt preferences never block cleanup of the usual install. The Game root
+//! comes from [`game_root`] / [`discovered_game_root`].
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -31,30 +35,68 @@ pub(crate) fn trusted_pack_root(config: &Path, supplied: &str) -> Result<PackRoo
         .map_err(|error| error.to_string())
 }
 
-/// [`trusted_pack_root`], or the detected Steam Workshop item (legacy copy, migration only).
-/// Used by optimization status, restore and Delete Everything; never by Apply, Play, sync or
-/// preference writes, so no new state is ever created on the Workshop copy.
-pub(crate) fn trusted_maintenance_root(config: &Path, supplied: &str) -> Result<PackRoot, String> {
+/// What the cleanup and restore commands resolve `workshopPath` against.
+pub(crate) struct Anchors<'a> {
+    /// The app config directory (settings with `installRoot`).
+    pub(crate) config: &'a Path,
+    /// `defaultInstallRoot`. Trusted only while the settings cannot be read (corrupt,
+    /// unknown version, unreadable), and only when it holds a launcher install
+    /// (`.pack/installed.json`), so corrupt preferences never block cleanup of the usual
+    /// install.
+    pub(crate) default_root: &'a Path,
+    /// The detected Steam Workshop item. Trusted only by [`trusted_maintenance_root`]
+    /// (optimization status and restore).
+    pub(crate) workshop: Option<&'a Path>,
+}
+
+/// Root for Delete Data and Delete Everything: the configured install root; when the
+/// settings cannot be read, the default install root if it holds an install (see
+/// [`Anchors::default_root`]). Never the Steam Workshop copy (its Data folder holds the
+/// saves the import carries over).
+pub(crate) fn trusted_cleanup_root(
+    anchors: &Anchors<'_>,
+    supplied: &str,
+) -> Result<PackRoot, String> {
     if supplied.is_empty() {
         return Err("Workshop path is empty".to_owned());
     }
-    let configured = settings::install_root(config).map_err(|error| error.to_string())?;
-    if let Some(configured) = &configured {
-        if let Ok(root) = validate_install_path(Path::new(supplied), configured) {
+    let supplied = Path::new(supplied);
+    match settings::install_root(anchors.config) {
+        Ok(Some(configured)) => validate_install_path(supplied, &configured)
+            .map(|root| PackRoot::from_workshop(&root))
+            .map_err(|error| error.to_string()),
+        Ok(None) => Err(NO_INSTALL_ROOT.to_owned()),
+        Err(settings_error) => {
+            let installed =
+                crate::install::root::has_installed_state(anchors.default_root).unwrap_or(false);
+            match validate_install_path(supplied, anchors.default_root) {
+                Ok(root) if installed => Ok(PackRoot::from_workshop(&root)),
+                _ => Err(format!(
+                    "{settings_error}; while the preferences cannot be read only the default install folder is accepted"
+                )),
+            }
+        }
+    }
+}
+
+/// [`trusted_cleanup_root`], or the detected Steam Workshop item (legacy copy, migration
+/// only). Used by optimization status and restore only; never by Apply, Play, sync,
+/// preference writes or the Delete commands, so no new state is created on the Workshop copy
+/// and its saves are never cleared.
+pub(crate) fn trusted_maintenance_root(
+    anchors: &Anchors<'_>,
+    supplied: &str,
+) -> Result<PackRoot, String> {
+    let install_error = match trusted_cleanup_root(anchors, supplied) {
+        Ok(pack) => return Ok(pack),
+        Err(error) => error,
+    };
+    if let Some(workshop) = anchors.workshop {
+        if let Ok(root) = validate_workshop_path(Path::new(supplied), workshop) {
             return Ok(PackRoot::from_workshop(&root));
         }
     }
-    if let Some(workshop) = detected_workshop() {
-        if let Ok(root) = validate_workshop_path(Path::new(supplied), &workshop) {
-            return Ok(PackRoot::from_workshop(&root));
-        }
-    }
-    Err(if configured.is_some() {
-        "supplied path is neither the configured install folder nor the detected Steam Workshop item"
-            .to_owned()
-    } else {
-        NO_INSTALL_ROOT.to_owned()
-    })
+    Err(install_error)
 }
 
 /// The configured install root (as stored; it may not exist yet).

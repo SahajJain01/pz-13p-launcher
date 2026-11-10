@@ -24,7 +24,7 @@ use crate::{
 };
 use sysinfo::System;
 
-const LOCK_FILE: &str = "maintenance.lock";
+pub(crate) const LOCK_FILE: &str = "maintenance.lock";
 
 /// Holds the per-Workshop OS lock until dropped; the OS also releases it on process termination.
 pub(crate) struct MaintenanceLock {

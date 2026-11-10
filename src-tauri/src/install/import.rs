@@ -2,26 +2,32 @@
 //!
 //! 1. The Workshop copy must carry no optimization state (committed, pending or half-cleaned):
 //!    otherwise the import refuses and the player first undoes it on the Workshop copy with
-//!    the existing restore code (`restore_optimizations` / Delete Everything, which accept the
-//!    detected Workshop item for exactly this). No safety state is ever moved.
+//!    the existing restore code (`restore_optimizations`, which accepts the detected Workshop
+//!    item for exactly this; the Delete commands do not, as they would clear the saves this
+//!    import carries over). No safety state is ever moved.
 //! 2. `mods/13thPandemic/**` is copied into the install root, except the `Launcher/` state
-//!    folder. Links, junctions and reparse points are never followed (they are skipped), and
-//!    every destination write goes through the reparse-safe `paths` helpers below the
-//!    canonical install root. The player's Data folder (`Zomboid/`: saves, options, Lua) is
+//!    folder. Links, junctions and reparse points are never followed: they are skipped,
+//!    logged and counted (`skippedLinks`). Any other entry that cannot be inspected, or that
+//!    is neither a file nor a folder, fails the import. Every destination write goes through
+//!    the reparse-safe `paths` helpers below the canonical install root, and each copy keeps
+//!    the source's modification time. The player's Data folder (`Zomboid/`: saves, options, Lua) is
 //!    copied too. The import never writes `.pack/installed.json`: the next sync treats the
 //!    copied files as local state and downloads only what differs.
 //! 3. The preferences saved for the Workshop item are copied to the install root's key.
 //!
 //! Both maintenance locks are held for the whole copy (each refuses while Project Zomboid
 //! runs). Cancellable between files and between 1 MiB chunks; files already copied are kept
-//! and skipped by the next import (same size), and staging temporaries live in
-//! `<root>/.pack/import/`, outside the pack tree.
+//! and skipped by the next import only when size and modification time both still match the
+//! source (a save the player changed meanwhile is copied again). Staging temporaries live in
+//! `<root>/.pack/import/`, outside the pack tree; whatever an earlier import left there
+//! (files, folders, links) is removed first without following links.
 use std::{
     ffi::OsString,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
 };
 
 use serde::Serialize;
@@ -35,9 +41,9 @@ use crate::{
     lock::{ensure_no_interrupted_delete_locked, MaintenanceLock},
     optimization,
     paths::{
-        canonical_directory, create_dir_all_no_reparse, open_read_no_reparse,
-        open_write_no_reparse, reject_reparse, remove_empty_dir_no_reparse, remove_file_no_reparse,
-        rename_file_no_reparse, roots_overlap,
+        canonical_directory, create_dir_all_no_reparse, ensure_existing_components_safe,
+        is_link_or_reparse, open_read_no_reparse, open_write_no_reparse, reject_reparse,
+        remove_empty_dir_no_reparse, remove_file_no_reparse, rename_file_no_reparse, roots_overlap,
     },
     settings,
 };
@@ -51,17 +57,23 @@ pub(crate) const IMPORT_CANCELLED: &str = "Import cancelled. Files copied so far
 pub(crate) struct ImportResult {
     pub(crate) copied_files: u64,
     pub(crate) copied_bytes: u64,
+    /// Symlinks, junctions and other reparse points in the Workshop copy that were not
+    /// followed (and so not copied).
+    pub(crate) skipped_links: u64,
 }
 
 struct PlannedFile {
     relative: Vec<OsString>,
     size: u64,
+    modified: Option<SystemTime>,
 }
 
+#[derive(Default)]
 struct Plan {
     directories: Vec<Vec<OsString>>,
     files: Vec<PlannedFile>,
     total_bytes: u64,
+    skipped_links: u64,
 }
 
 fn check_cancel(cancel: &AtomicBool) -> BackendResult<()> {
@@ -81,13 +93,10 @@ fn join(base: &Path, relative: &[OsString]) -> PathBuf {
 }
 
 /// Lists what to copy below `source` (the Workshop `mods/13thPandemic`), skipping the
-/// top-level `Launcher` folder and anything that is a link or reparse point.
+/// top-level `Launcher` folder and (counting them) links and reparse points. An entry that
+/// cannot be inspected, or that is neither a file nor a folder, fails the plan.
 fn plan(source: &Path, launcher_name: &str, cancel: &AtomicBool) -> BackendResult<Plan> {
-    let mut plan = Plan {
-        directories: Vec::new(),
-        files: Vec::new(),
-        total_bytes: 0,
-    };
+    let mut plan = Plan::default();
     let mut pending: Vec<Vec<OsString>> = vec![Vec::new()];
     while let Some(relative) = pending.pop() {
         let directory = join(source, &relative);
@@ -100,12 +109,17 @@ fn plan(source: &Path, launcher_name: &str, cancel: &AtomicBool) -> BackendResul
             check_cancel(cancel)?;
             let path = entry.path();
             let name = entry.file_name();
-            // Never follow links: skip symlinks, junctions and other reparse points.
-            if reject_reparse(&path).is_err() {
-                continue;
-            }
             let metadata = fs::symlink_metadata(&path)
                 .map_err(|error| BackendError::io("inspect", &path, error))?;
+            // Never follow links: skip symlinks, junctions and other reparse points.
+            if is_link_or_reparse(&metadata) {
+                eprintln!(
+                    "import: not following link or reparse point {}",
+                    path.display()
+                );
+                plan.skipped_links += 1;
+                continue;
+            }
             let mut child = relative.clone();
             child.push(name.clone());
             if metadata.is_dir() {
@@ -120,12 +134,40 @@ fn plan(source: &Path, launcher_name: &str, cancel: &AtomicBool) -> BackendResul
                 plan.files.push(PlannedFile {
                     relative: child,
                     size: metadata.len(),
+                    modified: metadata.modified().ok(),
                 });
+            } else {
+                return Err(BackendError::InvalidPath(format!(
+                    "{} is neither a file nor a folder; the import cannot copy it",
+                    path.display()
+                )));
             }
         }
     }
     plan.directories.sort();
     Ok(plan)
+}
+
+/// Removes one leftover entry of `<root>/.pack/import/`: a file, a folder tree (std's
+/// `remove_dir_all` does not follow links inside it) or a link itself (never its target).
+fn remove_scratch_entry(install: &Path, scratch: &Path, path: &Path) -> BackendResult<()> {
+    // The scratch folder itself must be safe; the entry may be a link (removed, not followed).
+    ensure_existing_components_safe(install, scratch)?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| BackendError::io("inspect", path, error))?;
+    if is_link_or_reparse(&metadata) {
+        // A file symlink is removed with `remove_file`; a directory symlink or junction on
+        // Windows needs `remove_dir`. Both remove the link, not what it points to.
+        fs::remove_file(path)
+            .or_else(|_| fs::remove_dir(path))
+            .map_err(|error| BackendError::io("remove link", path, error))?;
+    } else if metadata.is_dir() {
+        fs::remove_dir_all(path)
+            .map_err(|error| BackendError::io("remove directory", path, error))?;
+    } else {
+        remove_file_no_reparse(install, path)?;
+    }
+    ensure_existing_components_safe(install, scratch)
 }
 
 /// Copies one file through a temporary in `<root>/.pack/import/`, then renames it into place.
@@ -139,6 +181,10 @@ fn copy_file(
     mut copied: impl FnMut(u64),
 ) -> BackendResult<()> {
     let mut input = open_read_no_reparse(workshop_root, source)?;
+    let modified = input
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .map_err(|error| BackendError::io("inspect Workshop file", source, error))?;
     let mut output = open_write_no_reparse(install_root, temporary, false)?;
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
@@ -161,6 +207,11 @@ fn copy_file(
     output
         .flush()
         .map_err(|error| BackendError::io("write imported file", temporary, error))?;
+    // Keep the source's modification time: a resumed import compares it (with the size) to
+    // decide whether this copy is still current.
+    output
+        .set_modified(modified)
+        .map_err(|error| BackendError::io("set modification time", temporary, error))?;
     drop(output);
     rename_file_no_reparse(install_root, temporary, destination)
 }
@@ -221,11 +272,7 @@ pub(crate) fn import_workshop(
             reject_reparse(&source)?;
             plan(&source, &launcher_name, cancel)?
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Plan {
-            directories: Vec::new(),
-            files: Vec::new(),
-            total_bytes: 0,
-        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Plan::default(),
         Err(error) => return Err(BackendError::io("inspect", &source, error)),
     };
     event.total_bytes = plan.total_bytes;
@@ -245,10 +292,13 @@ pub(crate) fn import_workshop(
         .map_err(|error| BackendError::io("scan directory", &scratch, error))?
     {
         let entry = entry.map_err(|error| BackendError::io("scan directory", &scratch, error))?;
-        remove_file_no_reparse(install, &entry.path())?;
+        remove_scratch_entry(install, &scratch, &entry.path())?;
     }
     let temporary = scratch.join(format!("{}.part", std::process::id()));
-    let mut result = ImportResult::default();
+    let mut result = ImportResult {
+        skipped_links: plan.skipped_links,
+        ..ImportResult::default()
+    };
     for file in &plan.files {
         check_cancel(cancel)?;
         let from = join(&source, &file.relative);
@@ -258,11 +308,14 @@ pub(crate) fn import_workshop(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(BackendError::io("inspect", &to, error)),
         };
-        // A complete copy from an earlier (cancelled) import: keep it.
-        if existing
-            .as_ref()
-            .is_some_and(|metadata| metadata.is_file() && metadata.len() == file.size)
-        {
+        // A complete copy from an earlier (cancelled) import that still matches the source
+        // (same size and modification time; copies keep the source's time): keep it.
+        if existing.as_ref().is_some_and(|metadata| {
+            metadata.is_file()
+                && metadata.len() == file.size
+                && file.modified.is_some()
+                && metadata.modified().ok() == file.modified
+        }) {
             reject_reparse(&to)?;
             event.done_bytes = event.done_bytes.saturating_add(file.size);
         } else {

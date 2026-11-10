@@ -29,8 +29,11 @@ pub(crate) struct UpdateCheck {
     pub(crate) installed: Option<InstalledState>,
     /// The installed release is complete and equals the channel release.
     pub(crate) up_to_date: bool,
-    /// Estimated bytes the next sync downloads (0 when up to date).
+    /// Estimated bytes the next sync downloads (0 when up to date or when the channel is
+    /// older).
     pub(crate) download_bytes: u64,
+    /// The channel is older than the installed state (`sync` would refuse the downgrade).
+    pub(crate) channel_older: bool,
 }
 
 /// Fetches and verifies the channel, then estimates the download for the install at `root`
@@ -67,6 +70,19 @@ pub(crate) fn check_update(root: Option<&Path>, config: &SyncConfig) -> BackendR
             installed,
             up_to_date: true,
             download_bytes: 0,
+            channel_older: false,
+        });
+    }
+    if installed
+        .as_ref()
+        .is_some_and(|installed| super::channel_is_older(installed, &channel.published_at))
+    {
+        return Ok(UpdateCheck {
+            channel,
+            installed,
+            up_to_date: false,
+            download_bytes: 0,
+            channel_older: true,
         });
     }
 
@@ -122,5 +138,6 @@ pub(crate) fn check_update(root: Option<&Path>, config: &SyncConfig) -> BackendR
         installed,
         up_to_date: false,
         download_bytes,
+        channel_older: false,
     })
 }

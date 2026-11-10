@@ -280,6 +280,23 @@ fn published_key(value: &str) -> Option<String> {
     Some(format!("{}{fraction:0<9}", &value[..19]))
 }
 
+/// Whether a channel published at `channel_published_at` is older than anything installed or
+/// being installed (the condition [`check_downgrade`] refuses). Unreadable times prove
+/// nothing and give `false`. Used by the update check and Play gating (a channel rollback is
+/// reported, not treated as an update).
+pub(crate) fn channel_is_older(installed: &InstalledState, channel_published_at: &str) -> bool {
+    let Some(channel_key) = published_key(channel_published_at) else {
+        return false;
+    };
+    installed
+        .release
+        .iter()
+        .chain(&installed.in_progress)
+        .chain(&installed.interrupted)
+        .filter_map(|local| published_key(&local.published_at))
+        .any(|local_key| channel_key < local_key)
+}
+
 /// Refuses a channel older than anything installed or being installed, unless allowed.
 fn check_downgrade(
     installed: &InstalledState,

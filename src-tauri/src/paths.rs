@@ -568,6 +568,12 @@ pub(crate) fn reject_reparse(path: &Path) -> BackendResult<()> {
     Ok(())
 }
 
+/// Whether `metadata` (from `symlink_metadata`) describes a symlink, junction or other
+/// reparse point.
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink() || has_windows_reparse_attribute(metadata)
+}
+
 #[cfg(windows)]
 fn has_windows_reparse_attribute(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;

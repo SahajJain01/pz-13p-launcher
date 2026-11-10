@@ -20,7 +20,8 @@ use crate::{
     steam,
     sync::{self, InstalledState},
 };
-/// How long Play waits for the channel pointer before treating the server as offline.
+/// Total time Play waits for the channel pointer (connect, response and body together)
+/// before treating the server as offline.
 pub(crate) const PLAY_CHANNEL_TIMEOUT: Duration = Duration::from_secs(5);
 // Steam may update or bootstrap PZ before creating its process. Keep the UI locked for a
 // bounded two-minute startup window, then emit the existing found=false fallback payload.
@@ -169,6 +170,7 @@ pub(crate) enum ChannelCheck {
     /// The verified channel release.
     Release {
         release: String,
+        published_at: String,
         manifest_sha256: String,
     },
     /// Pre-v0.5.0 session tests that exercise only the lock/recovery pipeline.
@@ -202,10 +204,15 @@ pub(crate) fn ensure_playable(
         ));
     };
     match channel {
+        // A channel older than the install (a rollback) does not block Play: sync refuses
+        // the downgrade, so the installed release stays the newest one available.
         ChannelCheck::Release {
             release: channel_release,
+            published_at,
             manifest_sha256,
-        } if *manifest_sha256 != release.manifest_sha256 => {
+        } if *manifest_sha256 != release.manifest_sha256
+            && !sync::channel_is_older(installed, published_at) =>
+        {
             Err(BackendError::Refused(format!(
                 "A modpack update is available ({} installed, {channel_release} published). Update before playing.",
                 release.release
@@ -215,17 +222,43 @@ pub(crate) fn ensure_playable(
     }
 }
 
-/// Checks the channel for Play with a short timeout; unreachable means [`ChannelCheck::Offline`].
-/// A channel that is reachable but fails verification refuses Play.
+/// Checks the channel for Play within [`PLAY_CHANNEL_TIMEOUT`] in total; unreachable or too
+/// slow means [`ChannelCheck::Offline`]. A channel that is reachable but fails verification
+/// refuses Play.
 pub(crate) fn check_channel_for_play() -> BackendResult<ChannelCheck> {
-    channel_check(&distribution::load()?.quick_check_config(PLAY_CHANNEL_TIMEOUT)?)
+    channel_check_within(
+        distribution::load()?.quick_check_config(PLAY_CHANNEL_TIMEOUT)?,
+        PLAY_CHANNEL_TIMEOUT,
+    )
 }
 
-/// [`check_channel_for_play`] for an explicit configuration.
+/// [`channel_check`] bounded by a total `deadline`: the per-phase HTTP timeouts alone allow
+/// a server that trickles bytes to hold Play for several times the timeout. The request runs
+/// on a helper thread; past the deadline Play proceeds as offline and the thread ends on its
+/// own HTTP timeouts.
+pub(crate) fn channel_check_within(
+    config: sync::SyncConfig,
+    deadline: Duration,
+) -> BackendResult<ChannelCheck> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(channel_check(&config));
+    });
+    match receiver.recv_timeout(deadline) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(ChannelCheck::Offline),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Refused(
+            "The modpack update check failed unexpectedly. Try again.".to_owned(),
+        )),
+    }
+}
+
+/// [`check_channel_for_play`] for an explicit configuration (no total deadline).
 pub(crate) fn channel_check(config: &sync::SyncConfig) -> BackendResult<ChannelCheck> {
     match sync::fetch_channel(config) {
         Ok(channel) => Ok(ChannelCheck::Release {
             release: channel.release,
+            published_at: channel.published_at,
             manifest_sha256: channel.manifest_sha256,
         }),
         Err(BackendError::Network(_)) => Ok(ChannelCheck::Offline),

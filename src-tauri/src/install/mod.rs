@@ -15,7 +15,10 @@ mod tests;
 
 use std::{
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 
@@ -23,11 +26,18 @@ use serde::Serialize;
 
 use crate::{
     error::{BackendError, BackendResult},
+    lock::{ensure_no_interrupted_delete_locked, MaintenanceLock},
+    optimization,
+    paths::{canonical_directory, identities_match},
     settings,
     sync::{self, SyncConfig, SyncMode, SyncProgress},
 };
 
 pub(crate) use import::ImportResult;
+
+/// Apply refusal while the Steam Workshop copy still owns applied optimizations (the same
+/// wording as the import refusal, [`import::OPTIMIZATION_APPLIED`]).
+pub(crate) const WORKSHOP_OPTIMIZED_APPLY: &str = "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then apply again.";
 use root::{display_path, ForbiddenRoots};
 
 /// Timeout for the status check's channel/manifest requests (no retries).
@@ -64,6 +74,10 @@ pub(crate) struct PackUpdate {
     pub(crate) offline: bool,
     /// Estimated download for the next `sync_pack` (see `sync::check_update`).
     pub(crate) download_bytes: u64,
+    /// The channel release is older (`published_at`) than the installed release (a channel
+    /// rollback). `upToDate` is false, `downloadBytes` is 0, `sync_pack` refuses with the
+    /// downgrade error, and Play stays allowed on the installed release.
+    pub(crate) channel_older: bool,
 }
 
 /// `sync_pack` / `verify_pack`.
@@ -78,8 +92,12 @@ pub(crate) struct SyncResult {
 
 /// The single running pack operation of this process and its cancel flag. Production uses
 /// the process-wide [`slot`]; tests use their own.
+///
+/// `running` is guarded by a mutex, and both [`begin`](Self::begin) (which resets the cancel
+/// flag) and [`cancel`](Self::cancel) (which sets it only while an operation runs) act under
+/// it, so a cancel aimed at an operation that is just ending can never land on the next one.
 pub(crate) struct OperationSlot {
-    running: AtomicBool,
+    running: Mutex<bool>,
     cancel: AtomicBool,
 }
 
@@ -90,7 +108,7 @@ pub(crate) struct OperationGuard<'a>(&'a OperationSlot);
 
 impl Drop for OperationGuard<'_> {
     fn drop(&mut self) {
-        self.0.running.store(false, Ordering::SeqCst);
+        *self.0.lock_running() = false;
     }
 }
 
@@ -103,32 +121,40 @@ impl OperationGuard<'_> {
 impl OperationSlot {
     pub(crate) const fn new() -> Self {
         Self {
-            running: AtomicBool::new(false),
+            running: Mutex::new(false),
             cancel: AtomicBool::new(false),
         }
     }
 
+    fn lock_running(&self) -> std::sync::MutexGuard<'_, bool> {
+        // The flag stays meaningful even if a holder panicked.
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn begin(&self) -> BackendResult<OperationGuard<'_>> {
-        if self
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        let mut running = self.lock_running();
+        if *running {
             return Err(BackendError::Refused(
                 "A modpack install, update, verify or import is already running".to_owned(),
             ));
         }
+        // Reset under the lock, before the operation is visible as running.
         self.cancel.store(false, Ordering::SeqCst);
+        *running = true;
         Ok(OperationGuard(self))
     }
 
+    #[cfg(test)]
     pub(crate) fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        *self.lock_running()
     }
 
     /// Requests cancellation of the running operation (no-op when idle).
     pub(crate) fn cancel(&self) {
-        if self.is_running() {
+        let running = self.lock_running();
+        if *running {
             self.cancel.store(true, Ordering::SeqCst);
         }
     }
@@ -193,6 +219,7 @@ pub(crate) fn check_pack_update(
             up_to_date: check.up_to_date,
             offline: false,
             download_bytes: check.download_bytes,
+            channel_older: check.channel_older,
         }),
         Err(BackendError::Network(_)) => {
             let installed = root::installed_summary(configured.as_deref())?;
@@ -202,6 +229,7 @@ pub(crate) fn check_pack_update(
                 up_to_date: false,
                 offline: true,
                 download_bytes: 0,
+                channel_older: false,
             })
         }
         Err(error) => Err(error),
@@ -257,4 +285,38 @@ pub(crate) fn run_import(
         }
         other => other,
     }
+}
+
+/// Migration safety across roots (review I-2): while the detected Steam Workshop copy still
+/// owns applied, pending or half-cleaned optimization state (or an interrupted Delete
+/// Everything), new optimization state must not be created on the install root, or two
+/// manifests would own the same Game files and the new backups would hold optimized bytes.
+///
+/// Returns the Workshop copy's maintenance lock, to be held while the caller acts on
+/// `install_root` (lock order: Workshop copy, then install root, as in the import). `None`
+/// when there is no Workshop copy or it is the install root itself.
+pub(crate) fn ensure_workshop_unoptimized(
+    workshop: Option<&Path>,
+    install_root: &Path,
+    refusal: &str,
+) -> BackendResult<Option<MaintenanceLock>> {
+    let Some(workshop) = workshop else {
+        return Ok(None);
+    };
+    let workshop = match canonical_directory(workshop) {
+        Ok(workshop) => workshop,
+        // Gone since detection (unsubscribed): nothing left to protect.
+        Err(_) if std::fs::symlink_metadata(workshop).is_err() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let install_root = canonical_directory(install_root)?;
+    if identities_match(&workshop.to_string_lossy(), &install_root.to_string_lossy()) {
+        return Ok(None);
+    }
+    let lock = MaintenanceLock::acquire(&workshop)?;
+    ensure_no_interrupted_delete_locked(&lock)?;
+    if optimization::recover_and_check_applied_locked(&lock)? {
+        return Err(BackendError::Refused(refusal.to_owned()));
+    }
+    Ok(Some(lock))
 }

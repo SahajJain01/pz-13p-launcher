@@ -185,7 +185,12 @@ fn confirmation_token_is_issued_only_for_an_approved_dialog() {
 fn confirmed_entry_points_still_validate_the_workshop_path_first() {
     let confirmed = crate::maintenance::Confirmed::for_test();
     let temp = tempfile::TempDir::new().unwrap();
-    let config = temp.path();
+    let anchors = crate::roots::Anchors {
+        config: temp.path(),
+        default_root: &temp.path().join("default"),
+        workshop: None,
+    };
+    let config = &anchors;
 
     assert_eq!(
         crate::maintenance::delete_data_at_path(&confirmed, config, "").err(),
