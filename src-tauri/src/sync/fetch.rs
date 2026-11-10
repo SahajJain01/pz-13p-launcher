@@ -54,11 +54,11 @@ use crate::{
 const FLUSH_THREADS: usize = 64;
 const FLUSH_STACK_BYTES: usize = 256 * 1024;
 
-/// Largest zstd window the decoder accepts (2^25 = 32 MiB). The publisher's level 19 uses a
-/// 2^23 window; the cap bounds what an unverified response can make each worker allocate
-/// before the hash check (zstd's default limit is 2^27 = 128 MiB). A frame needing more is
-/// rejected as a pack-integrity failure.
-pub(super) const ZSTD_WINDOW_LOG_MAX: u32 = 25;
+/// Largest zstd window the decoder accepts (2^25 = 32 MiB). The publisher pins a 2^23 window
+/// (`pack_core::limits::ZSTD_WINDOW_LOG`); the cap bounds what an unverified response can make
+/// each worker allocate before the hash check (zstd's default limit is 2^27 = 128 MiB). A
+/// frame needing more is rejected as a pack-integrity failure.
+pub(super) const ZSTD_WINDOW_LOG_MAX: u32 = pack_core::limits::ZSTD_WINDOW_LOG_MAX;
 
 /// A streaming zstd decoder with the window cap applied.
 pub(super) fn blob_decoder<R: Read>(

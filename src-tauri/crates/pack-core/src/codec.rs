@@ -10,7 +10,8 @@ use std::io::{Read, Write};
 use crate::error::{PackError, PackResult};
 use crate::hash::{require_sha256_hex, sha256_hex, verify_bytes, Sha256Stream};
 use crate::limits::{
-    MAX_MANIFEST_JSON_BYTES, PACK_TARGET_BYTES, RAW_THRESHOLD_PERCENT, ZSTD_LEVEL,
+    MAX_MANIFEST_JSON_BYTES, PACK_TARGET_BYTES, RAW_THRESHOLD_PERCENT, ZSTD_LEVEL, ZSTD_WINDOW_LOG,
+    ZSTD_WINDOW_LOG_MAX,
 };
 use crate::model::{BlobRef, Codec, Manifest, ValidatedManifest, EMPTY_SHA256};
 use crate::plan::FetchRange;
@@ -45,9 +46,20 @@ impl EncodedBlob {
     }
 }
 
+/// zstd level 19 with the window pinned to 2^[`ZSTD_WINDOW_LOG`], so every frame decodes
+/// under the readers' 2^[`ZSTD_WINDOW_LOG_MAX`] cap. zstd still shrinks the window for small
+/// inputs (the content size is known), so the bytes equal plain level-19 output.
+fn compress(raw: &[u8]) -> PackResult<Vec<u8>> {
+    let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL).map_err(codec_error)?;
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::WindowLog(ZSTD_WINDOW_LOG))
+        .map_err(codec_error)?;
+    compressor.compress(raw).map_err(codec_error)
+}
+
 /// Applies the codec rule: zstd level 19, unless the result is ≥ 95 % of the raw size.
 pub fn encode_blob_bytes(raw: &[u8]) -> PackResult<(Codec, Vec<u8>)> {
-    let compressed = zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(codec_error)?;
+    let compressed = compress(raw)?;
     let raw_len = raw.len() as u128;
     if (compressed.len() as u128) * 100 >= raw_len * u128::from(RAW_THRESHOLD_PERCENT) {
         Ok((Codec::Raw, raw.to_vec()))
@@ -233,9 +245,13 @@ fn slice_blob<'a>(range: &'a [u8], range_start: u64, blob: &BlobRef) -> PackResu
     Ok(&range[start as usize..end as usize])
 }
 
-/// Decompresses a zstd frame, failing if the output would exceed `limit` bytes.
+/// Decompresses a zstd frame, failing if the output would exceed `limit` bytes or the frame
+/// needs a window above 2^[`ZSTD_WINDOW_LOG_MAX`].
 fn decompress_bounded(stored: &[u8], limit: u64) -> PackResult<Vec<u8>> {
-    let decoder = zstd::stream::read::Decoder::with_buffer(stored).map_err(codec_error)?;
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(stored).map_err(codec_error)?;
+    decoder
+        .window_log_max(ZSTD_WINDOW_LOG_MAX)
+        .map_err(codec_error)?;
     let mut out = Vec::new();
     decoder
         .take(limit.saturating_add(1))
@@ -310,7 +326,7 @@ pub fn encode_manifest(manifest: &Manifest) -> PackResult<(Vec<u8>, String)> {
     if json.len() as u64 > MAX_MANIFEST_JSON_BYTES {
         return Err(PackError::Limit("manifest JSON too large".to_owned()));
     }
-    let bytes = zstd::bulk::compress(&json, ZSTD_LEVEL).map_err(codec_error)?;
+    let bytes = compress(&json)?;
     let sha256 = sha256_hex(&bytes);
     Ok((bytes, sha256))
 }
@@ -375,6 +391,55 @@ mod tests {
                 state as u8
             })
             .collect()
+    }
+
+    /// Decodes with the launcher's settings (`sync::fetch::blob_decoder`: a streaming decoder
+    /// capped at 2^`window_log_max`).
+    fn capped_decode(stored: &[u8], window_log_max: u32) -> std::io::Result<Vec<u8>> {
+        let mut decoder = zstd::stream::read::Decoder::new(stored)?;
+        decoder.window_log_max(window_log_max)?;
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn published_frames_fit_the_readers_window_cap() {
+        const { assert!(ZSTD_WINDOW_LOG <= ZSTD_WINDOW_LOG_MAX) };
+        // 9 MiB of compressible but non-periodic text: larger than a 2^23 window, so a frame
+        // compressed without the pinned window would declare a 2^24 window.
+        let mut raw = Vec::with_capacity(9 << 20);
+        let mut state = 7_u64;
+        while raw.len() < 9 << 20 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            raw.extend_from_slice(format!("zombie {} ", state % 64).as_bytes());
+        }
+        let (codec, stored) = encode_blob_bytes(&raw).unwrap();
+        assert_eq!(codec, Codec::Zstd);
+        // The launcher's capped decoder reads it, and so does one capped at the publisher's own
+        // window (the stronger guarantee).
+        assert_eq!(capped_decode(&stored, ZSTD_WINDOW_LOG_MAX).unwrap(), raw);
+        assert_eq!(capped_decode(&stored, ZSTD_WINDOW_LOG).unwrap(), raw);
+        assert_eq!(decompress_bounded(&stored, raw.len() as u64).unwrap(), raw);
+
+        // The check is sensitive: the same input with a 2^24 window is refused by a decoder
+        // capped at 2^23, and a frame above the readers' cap is refused by pack-core's reader.
+        let wide = |log: u32| {
+            let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+            compressor
+                .set_parameter(zstd::zstd_safe::CParameter::WindowLog(log))
+                .unwrap();
+            compressor.compress(&raw).unwrap()
+        };
+        assert!(capped_decode(&wide(24), ZSTD_WINDOW_LOG).is_err());
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.include_contentsize(false).unwrap();
+        encoder.window_log(ZSTD_WINDOW_LOG_MAX + 1).unwrap();
+        encoder.write_all(&raw).unwrap();
+        let oversized = encoder.finish().unwrap();
+        assert!(decompress_bounded(&oversized, raw.len() as u64).is_err());
     }
 
     #[test]

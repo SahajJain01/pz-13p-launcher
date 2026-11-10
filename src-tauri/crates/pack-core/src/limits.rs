@@ -25,5 +25,11 @@ pub const PACK_TARGET_BYTES: u64 = 32 * 1024 * 1024;
 pub const RANGE_MERGE_GAP_BYTES: u64 = 1024 * 1024;
 /// zstd level used for blobs and manifests.
 pub const ZSTD_LEVEL: i32 = 19;
+/// zstd window log the publisher sets explicitly for blobs and manifests (2^23 = 8 MiB, the
+/// level-19 default, pinned so a library or level change cannot raise it).
+pub const ZSTD_WINDOW_LOG: u32 = 23;
+/// Largest zstd window log a reader accepts (2^25 = 32 MiB). Bounds what an unverified frame
+/// can make the decoder allocate (zstd's own default is 2^27). Must stay >= [`ZSTD_WINDOW_LOG`].
+pub const ZSTD_WINDOW_LOG_MAX: u32 = 25;
 /// A blob is stored `raw` when its zstd output is at least this percentage of the raw size.
 pub const RAW_THRESHOLD_PERCENT: u64 = 95;

@@ -84,3 +84,9 @@ codegen-units = 1
 lto = true
 opt-level = 3
 strip = true
+
+# The C zstd library is built with the profile's opt-level; at 0 a level-19 compress of a few
+# MiB takes tens of seconds, which made the codec and publisher tests slow. Debug builds of the
+# Rust code are unaffected.
+[profile.dev.package.zstd-sys]
+opt-level = 3
