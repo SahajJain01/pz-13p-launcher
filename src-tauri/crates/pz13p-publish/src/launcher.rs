@@ -124,7 +124,7 @@ fn find_installer(bundle: &Path, version: &str) -> Result<PathBuf> {
     match matching.len() {
         1 => Ok(matching.remove(0)),
         0 if installers.is_empty() => bail!(
-            "no *-setup.exe in {} (build with `bun run tauri build`; the NSIS output is in src-tauri/target/release/bundle/nsis)",
+            "no *-setup.exe in {} (build with `bun run tauri build`, output in src-tauri/target/release/bundle/nsis; a staging build with `bun run tauri build --debug` writes to src-tauri/target/debug/bundle/nsis)",
             bundle.display()
         ),
         0 => {

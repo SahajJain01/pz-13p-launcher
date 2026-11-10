@@ -134,6 +134,7 @@ mockIPC(async (command, args) => {
       channel.onmessage({ event: "Finished" });
       return 2;
     }
+    case "prepare_self_update": return undefined;
     case "plugin:updater|install": await sleep(1200); return undefined;
     case "plugin:process|restart": location.reload(); return undefined;
     default: return undefined;

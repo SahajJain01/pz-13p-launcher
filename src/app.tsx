@@ -392,11 +392,17 @@ function App() {
     }
   }, [addLog]);
 
+  // One launcher check per page load by construction (review M-8), even if a dependency of
+  // this effect ever changes identity; the pack checks still follow every run.
+  const launcherCheckStarted = useRef(false);
   useEffect(() => {
     void (async () => {
       if (!beginOperation("refresh")) return;
       try {
-        await checkLauncherUpdate();
+        if (!launcherCheckStarted.current) {
+          launcherCheckStarted.current = true;
+          await checkLauncherUpdate();
+        }
         await reload();
       } finally {
         endOperation();
@@ -640,8 +646,9 @@ function App() {
     if (restored && thenImport) await handleImport();
   };
 
-  // Download, install (on Windows the installer replaces and relaunches the launcher), then
-  // relaunch. Refused while a pack operation or a game session is active; while it runs it
+  // Download, ask the native side (prepare_self_update), install (on Windows the installer
+  // replaces and relaunches the launcher), then relaunch. Refused while a pack operation or a
+  // game session is active; while it runs it
   // holds the operation lock, so no pack operation or Play can start.
   const handleLauncherUpdate = async () => {
     const update = launcherUpdate;
@@ -658,6 +665,16 @@ function App() {
         else if (event.event === "Progress") downloaded += event.data.chunkLength;
         setLauncherUpdatePhase({ kind: "downloading", downloadedBytes: downloaded, totalBytes: total });
       });
+      // install() exits the process at once. The checks above are this page's view only (a
+      // webview reload loses it), so the native side re-checks its own state right before:
+      // a pack operation, maintenance command or Play session refuses (review I-1).
+      try {
+        await invoke("prepare_self_update");
+      } catch (error) {
+        reportError("Launcher update refused: " + parseNativeError(error).message);
+        setLauncherUpdatePhase({ kind: "available" });
+        return;
+      }
       setLauncherUpdatePhase({ kind: "installing" });
       addLog("Installing launcher update " + update.version + ". The launcher restarts when it finishes.");
       await update.install();

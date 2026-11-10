@@ -1976,6 +1976,11 @@ describe("App", () => {
       await waitFor(() => expect(relaunchMock).toHaveBeenCalledTimes(1));
       expect(update.install).toHaveBeenCalledTimes(1);
       expect(update.download.mock.invocationCallOrder[0]).toBeLessThan(update.install.mock.invocationCallOrder[0]);
+      // The native probe runs after the download, immediately before install().
+      const prepareIndex = invokeMock.mock.calls.findIndex(([command]) => command === "prepare_self_update");
+      expect(prepareIndex).toBeGreaterThanOrEqual(0);
+      expect(update.download.mock.invocationCallOrder[0]).toBeLessThan(invokeMock.mock.invocationCallOrder[prepareIndex]);
+      expect(invokeMock.mock.invocationCallOrder[prepareIndex]).toBeLessThan(update.install.mock.invocationCallOrder[0]);
       expect(update.install.mock.invocationCallOrder[0]).toBeLessThan(relaunchMock.mock.invocationCallOrder[0]);
       expect(callsOf("play")).toHaveLength(0);
     });
@@ -1988,6 +1993,62 @@ describe("App", () => {
       await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
       fireEvent.click(within(banner()!).getByRole("button", { name: "Update now" }));
       expect(await screen.findByRole("alert")).toHaveTextContent("Launcher update failed: signature mismatch");
+      expect(relaunchMock).not.toHaveBeenCalled();
+      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+      expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
+    });
+
+    it("a native refusal before install (e.g. after a webview reload) blocks the install", async () => {
+      const update = fakeUpdate();
+      checkMock.mockResolvedValue(update);
+      mockPack({
+        state: installedState, update: upToDate,
+        overrides: { prepare_self_update: () => Promise.reject("[E_BUSY] Another launcher instance is using optimization or maintenance state; retry after it finishes") },
+      });
+      render(<App />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      fireEvent.click(within(banner()!).getByRole("button", { name: "Update now" }));
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("Launcher update refused: Another launcher instance is using optimization or maintenance state; retry after it finishes");
+      expect(alert).not.toHaveTextContent("E_BUSY");
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+      expect(update.download).toHaveBeenCalledTimes(1);
+      expect(update.install).not.toHaveBeenCalled();
+      expect(relaunchMock).not.toHaveBeenCalled();
+      // The offer stays and nothing stays locked.
+      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+      expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
+    });
+
+    it("the native game-running refusal also blocks the install", async () => {
+      const update = fakeUpdate();
+      checkMock.mockResolvedValue(update);
+      mockPack({
+        state: installedState, update: upToDate,
+        overrides: { prepare_self_update: () => Promise.reject("[E_GAME_RUNNING] Project Zomboid is running; close the game before changing optimization or maintenance state") },
+      });
+      render(<App />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      fireEvent.click(within(banner()!).getByRole("button", { name: "Update now" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Launcher update refused: Project Zomboid is running");
+      expect(update.install).not.toHaveBeenCalled();
+      expect(banner()).toBeInTheDocument();
+    });
+
+    it.each([
+      ["a bad signature", "the signature verification failed"],
+      ["a missing installer (404)", "Download request failed with status: 404 Not Found"],
+    ])("a download failure (%s) alerts once, never installs and leaves Play available", async (_label, reason) => {
+      const update = fakeUpdate({ download: () => Promise.reject(reason) });
+      checkMock.mockResolvedValue(update);
+      mockPack({ state: installedState, update: upToDate });
+      render(<App />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      fireEvent.click(within(banner()!).getByRole("button", { name: "Update now" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Launcher update failed: " + reason);
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+      expect(update.install).not.toHaveBeenCalled();
+      expect(callsOf("prepare_self_update")).toHaveLength(0);
       expect(relaunchMock).not.toHaveBeenCalled();
       await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
       expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();

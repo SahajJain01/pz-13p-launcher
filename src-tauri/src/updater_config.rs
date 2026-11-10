@@ -10,7 +10,7 @@
 //!   build. (The plugin refuses a non-https endpoint in a release build when it parses its
 //!   configuration, so a release build with an http endpoint would not even start.)
 //! - `plugins.updater.pubkey` is a base64 minisign public key; no `dangerous*` switches.
-//! - `windows.installMode` is `passive`; `bundle.createUpdaterArtifacts` is `true`; the NSIS
+//! - `windows` holds only `installMode`, which is `passive`; `bundle.createUpdaterArtifacts` is `true`; the NSIS
 //!   `installMode` stays `currentUser`.
 
 use serde_json::Value;
@@ -68,8 +68,18 @@ pub fn check(tauri_conf: &str, distribution: &str, debug_build: bool) -> Result<
         .and_then(Value::as_str)
         .ok_or("tauri.conf.json plugins.updater.pubkey is missing")?;
     check_pubkey(pubkey)?;
-    let install_mode = updater
-        .get("windows")
+    let windows = updater.get("windows").and_then(Value::as_object);
+    // Only `installMode`: anything else (e.g. `installerArgs`) reaches the NSIS command line.
+    if let Some(key) = windows
+        .into_iter()
+        .flat_map(|windows| windows.keys())
+        .find(|key| key.as_str() != "installMode")
+    {
+        return Err(format!(
+            "tauri.conf.json plugins.updater.windows.{key} is not allowed (only installMode)"
+        ));
+    }
+    let install_mode = windows
         .and_then(|windows| windows.get("installMode"))
         .and_then(Value::as_str);
     if install_mode != Some("passive") {
@@ -273,6 +283,9 @@ mod tests {
             conf_with(|c| c["plugins"]["updater"]["pubkey"] = "".into()),
             conf_with(|c| c["plugins"]["updater"]["pubkey"] = "bm90IGEga2V5".into()),
             conf_with(|c| c["plugins"]["updater"]["windows"]["installMode"] = "quiet".into()),
+            conf_with(|c| {
+                c["plugins"]["updater"]["windows"]["installerArgs"] = serde_json::json!(["/D=x"])
+            }),
             conf_with(|c| {
                 c["plugins"]["updater"]["dangerousInsecureTransportProtocol"] = true.into()
             }),

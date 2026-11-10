@@ -21,7 +21,9 @@ fn check_updater_config() {
     println!("cargo:rerun-if-changed=distribution.json");
     println!("cargo:rerun-if-changed=tauri.conf.json");
     println!("cargo:rerun-if-changed=src/updater_config.rs");
-    let debug_build = std::env::var("PROFILE").as_deref() != Ok("release");
+    // The plugin refuses non-https endpoints under `not(debug_assertions)`, so key on the
+    // same condition (not the profile name: a custom profile may turn assertions off).
+    let debug_build = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
     let read = |path: &str| {
         std::fs::read_to_string(path).unwrap_or_else(|error| panic!("cannot read {path}: {error}"))
     };
