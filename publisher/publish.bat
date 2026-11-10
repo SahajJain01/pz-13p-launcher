@@ -17,14 +17,29 @@ if not exist "%~dp0pz13p-publish.exe" (
   exit /b 1
 )
 "%~dp0pz13p-publish.exe" publish --config "%~dp0publish.toml"
-if errorlevel 1 (
-  echo.
-  echo PUBLISH FAILED. Players still get the previous release; nothing they download changed.
-  echo Read the error above, fix it, and double-click publish.bat again.
-  echo.
-  pause
-  exit /b 1
-)
+set "PZ_EXIT=%ERRORLEVEL%"
+rem Compare exact codes: 0 = done, 2 = live but bookkeeping failed, anything else
+rem (1 = ordinary error, 101 = crash/panic, negative = Windows crash code) = failed.
+if "%PZ_EXIT%"=="0" goto published
+if "%PZ_EXIT%"=="2" goto live_incomplete
+echo.
+echo PUBLISH FAILED - exit code %PZ_EXIT%.
+echo Read the error above. If it starts with "error:", players still get the previous release.
+echo If there is no such line, the publisher crashed: run pz13p-publish.exe verify to see which release is live.
+echo Fix the cause and double-click publish.bat again.
+echo.
+pause
+exit /b %PZ_EXIT%
+
+:live_incomplete
+echo.
+echo THE NEW RELEASE IS LIVE, but the publisher could not finish its bookkeeping.
+echo Players already get the new release. Read the error above, then double-click publish.bat again to tidy up.
+echo.
+pause
+exit /b 2
+
+:published
 echo.
 echo Publish finished. Players get the new release the next time they open the launcher.
 echo.

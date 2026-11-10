@@ -5,9 +5,12 @@
 cdn.13thpandemic.net {
 	root * C:\pz13p\site
 
-	# Publisher state and in-flight temp files are never served.
+	# Never served: publisher state, in-flight temp files and anything else whose name starts
+	# with a dot (any dot-file or dot-directory at any depth), and key files (*.key, *.pem,
+	# *.p12, *.pfx, any case) in case one is ever copied into the site by mistake. The
+	# publisher also refuses to run while a key file is inside the site.
 	@private {
-		path /.publisher /.publisher/*
+		path_regexp private (?i)(^|/)\.|\.(key|pem|p12|pfx)$
 	}
 	respond @private 404
 
@@ -23,6 +26,17 @@ cdn.13thpandemic.net {
 	}
 	header @immutable Cache-Control "public, max-age=31536000, immutable"
 
+	# Explicit types, independent of the OS MIME table: packs and manifests are opaque bytes
+	# (zstd), the channel and latest.json are JSON.
+	@binary {
+		path /packs/* /manifests/*
+	}
+	header @binary Content-Type application/octet-stream
+	@jsontype {
+		path /channel/*.json /launcher/latest.json
+	}
+	header @jsontype Content-Type "application/json; charset=utf-8"
+
 	# Compress only the small JSON files. Never compress /packs or /manifests: they are
 	# already zstd, and the launcher downloads byte ranges of packs (Range needs the exact
 	# stored bytes). There is deliberately no `encode` for anything else.
@@ -34,7 +48,7 @@ cdn.13thpandemic.net {
 	# Static files; HTTP Range requests are supported by file_server out of the box.
 	# No directory listings.
 	file_server {
-		hide .publisher *.tmp
+		hide .publisher *.tmp *.key
 	}
 
 	log {

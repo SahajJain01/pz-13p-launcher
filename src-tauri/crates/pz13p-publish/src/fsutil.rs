@@ -74,23 +74,161 @@ fn commit_temp(dest: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> R
     Ok(())
 }
 
+/// Windows `ERROR_SHARING_VIOLATION`: another process has the file open without the needed
+/// share mode (Caddy/Go open files without `FILE_SHARE_DELETE`).
+pub const ERROR_SHARING_VIOLATION: i32 = 32;
+/// Windows `ERROR_LOCK_VIOLATION`: part of the file is locked by another process.
+pub const ERROR_LOCK_VIOLATION: i32 = 33;
+
+/// Delays between retries of a rename or delete that failed because the file was in use:
+/// exponential from 25 ms, capped at 1 s, 12 retries (about 6.6 s in total).
+pub fn retry_delays() -> impl Iterator<Item = Duration> {
+    (0..12u32).map(|n| Duration::from_millis((25u64 << n.min(6)).min(1_000)))
+}
+
+/// True for errors that mean "the file is momentarily in use" on Windows: access denied
+/// (pending delete or a reader without share-delete), sharing violation or lock violation.
+/// Unix has no such transient errors, so nothing is retried there.
+pub fn is_transient_in_use(error: &io::Error) -> bool {
+    cfg!(windows)
+        && (error.kind() == io::ErrorKind::PermissionDenied
+            || matches!(
+                error.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            ))
+}
+
+/// Runs `op`, retrying with [`retry_delays`] while it fails with [`is_transient_in_use`].
+pub fn retry_in_use<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut delays = retry_delays();
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient_in_use(&error) => match delays.next() {
+                Some(delay) => std::thread::sleep(delay),
+                None => return Err(error),
+            },
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Renames `from` over `to`, retrying briefly when the destination is momentarily in use (a
 /// web server reading the old file can cause a sharing violation on Windows).
 pub fn rename_replace(from: &Path, to: &Path) -> Result<()> {
-    let mut attempt = 0;
+    retry_in_use(|| fs::rename(from, to))
+        .with_context(|| format!("replacing {} with {}", to.display(), from.display()))
+}
+
+/// Deletes a file, retrying while it is momentarily in use. A file that is already gone counts
+/// as deleted.
+pub fn remove_file_retry(path: &Path) -> io::Result<()> {
+    match retry_in_use(|| fs::remove_file(path)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Absolute, canonical form of `path`. Missing trailing components (a folder `keygen` will
+/// create) are resolved through their deepest existing ancestor and appended as given.
+pub fn canonical_lenient(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("reading the current folder")?
+            .join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut missing = Vec::new();
     loop {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && attempt < 20 => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(250));
+        match fs::canonicalize(existing) {
+            Ok(mut resolved) => {
+                for part in missing.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
             }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("replacing {} with {}", to.display(), from.display()))
+            Err(_) => {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    bail!("cannot resolve {}", path.display());
+                };
+                missing.push(name.to_owned());
+                existing = parent;
             }
         }
     }
+}
+
+/// Case folding for path comparison: Windows paths are case-insensitive.
+fn fold_case(path: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path
+    }
+}
+
+/// True when `path` is `dir` or anywhere inside it, after canonicalising both (symlinks,
+/// junctions, `..`, drive-letter case) and, on Windows, ignoring case.
+pub fn is_within(path: &Path, dir: &Path) -> Result<bool> {
+    let path = fold_case(canonical_lenient(path)?);
+    let dir = fold_case(canonical_lenient(dir)?);
+    Ok(path.starts_with(&dir))
+}
+
+/// Refuses `path` (a signing key or key folder) when it lies inside the served `site`.
+pub fn ensure_outside_site(what: &str, path: &Path, site: &Path) -> Result<()> {
+    if is_within(path, site)? {
+        bail!(
+            "{what} {} is inside the site folder {}, which the web server publishes; keep keys outside it (for example C:\\pz13p\\keys)",
+            path.display(),
+            site.display()
+        );
+    }
+    Ok(())
+}
+
+/// True for file names that look like private key material (`*.key`, `*.pem`, `*.p12`,
+/// `*.pfx`, any case).
+pub fn is_key_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".key", ".pem", ".p12", ".pfx"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Refuses a site that contains key files anywhere (walks without following links): a key in
+/// the web root can be downloaded by anyone.
+pub fn ensure_site_has_no_keys(site: &Path) -> Result<()> {
+    let mut found = Vec::new();
+    let mut stack = vec![site.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
+        };
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            if meta.is_dir() && !is_link_or_reparse(&meta) {
+                stack.push(entry.path());
+            } else if entry.file_name().to_str().is_some_and(is_key_file_name) {
+                found.push(entry.path());
+            }
+        }
+    }
+    if !found.is_empty() {
+        found.sort();
+        let list: Vec<String> = found.iter().map(|p| format!("  {}", p.display())).collect();
+        bail!(
+            "the site folder {} contains key files that the web server would publish; move them out of the site and, if one is the pack signing key, treat it as leaked:\n{}",
+            site.display(),
+            list.join("\n")
+        );
+    }
+    Ok(())
 }
 
 /// Flushes directory metadata (the rename) where the platform supports it. Best effort.
@@ -238,6 +376,99 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"two");
         let names: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn in_use_errors_are_retried_only_on_windows_and_with_bounded_backoff() {
+        let sharing = io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION);
+        let lock = io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION);
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(is_transient_in_use(&sharing), cfg!(windows));
+        assert_eq!(is_transient_in_use(&lock), cfg!(windows));
+        assert_eq!(is_transient_in_use(&denied), cfg!(windows));
+        assert!(!is_transient_in_use(&missing));
+
+        let delays: Vec<Duration> = retry_delays().collect();
+        assert_eq!(delays.len(), 12);
+        assert_eq!(delays[0], Duration::from_millis(25));
+        assert!(delays.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(*delays.last().unwrap(), Duration::from_secs(1));
+        assert!(delays.iter().sum::<Duration>() < Duration::from_secs(8));
+
+        // A non-transient error is returned at once; success after transient failures (on
+        // Windows) returns the value.
+        let mut calls = 0;
+        let result: io::Result<()> = retry_in_use(|| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        if cfg!(windows) {
+            let mut calls = 0;
+            let value = retry_in_use(|| {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION))
+                } else {
+                    Ok(7)
+                }
+            })
+            .unwrap();
+            assert_eq!((value, calls), (7, 3));
+        }
+    }
+
+    #[test]
+    fn remove_file_retry_treats_missing_as_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x");
+        fs::write(&path, b"x").unwrap();
+        remove_file_retry(&path).unwrap();
+        remove_file_retry(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn containment_is_canonical_and_handles_missing_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        fs::create_dir_all(site.join("sub")).unwrap();
+        assert!(is_within(&site.join("keys/new/pack.key"), &site).unwrap());
+        assert!(is_within(&site, &site).unwrap());
+        assert!(is_within(&dir.path().join("site/sub/../x.key"), &site).unwrap());
+        assert!(!is_within(&dir.path().join("keys/pack.key"), &site).unwrap());
+        // A sibling whose name merely starts with the site's name is outside.
+        assert!(!is_within(&dir.path().join("site2/pack.key"), &site).unwrap());
+        #[cfg(unix)]
+        {
+            // A link to the site is the site.
+            std::os::unix::fs::symlink(&site, dir.path().join("alias")).unwrap();
+            assert!(is_within(&dir.path().join("alias/k/pack.key"), &site).unwrap());
+        }
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(site.to_string_lossy().to_uppercase());
+            assert!(is_within(&upper.join("KEYS"), &site).unwrap());
+        }
+        let error = ensure_outside_site("signing key", &site.join("a.key"), &site)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("inside the site folder"), "{error}");
+    }
+
+    #[test]
+    fn key_files_in_the_site_are_found_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_site_has_no_keys(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("launcher/0.5.0")).unwrap();
+        fs::write(dir.path().join("launcher/0.5.0/x-setup.exe"), b"x").unwrap();
+        ensure_site_has_no_keys(dir.path()).unwrap();
+        fs::write(dir.path().join("launcher/0.5.0/Pack-Signing.KEY"), b"k").unwrap();
+        let error = ensure_site_has_no_keys(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("Pack-Signing.KEY"), "{error}");
+        assert!(is_key_file_name("a.pem") && !is_key_file_name("a.keys"));
     }
 
     #[test]

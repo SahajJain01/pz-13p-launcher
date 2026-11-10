@@ -8,14 +8,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use pack_core::limits::{FORMAT, PACK_TARGET_BYTES};
 use pack_core::{
-    decode_signing_key, encode_manifest, manifest_object_path, parse_channel, validate_release_id,
-    BlobRef, Channel, EncodedBlob, FileEntry, Manifest, Mode, PackRef, PackWriter, SealedPack,
+    decode_signing_key, encode_manifest, manifest_object_path, parse_channel, BlobRef, Channel,
+    EncodedBlob, FileEntry, Manifest, Mode, PackRef, PackWriter, SealedPack,
 };
 use rayon::prelude::*;
 
 use crate::fsutil::{self, human_bytes, write_atomic, SiteLock};
 use crate::scan::{self, Progress, ScannedFile};
-use crate::site::{self, HistoryEntry};
+use crate::site::{self, HistoryEntry, HistoryLoss, Reconciled};
 
 /// Seed globs used when none are configured (spec "File modes").
 pub const DEFAULT_SEED_GLOBS: [&str; 2] = [
@@ -44,6 +44,9 @@ pub struct PublishOptions {
     /// Test hook: fail after packs and manifest are written, before the channel swap.
     #[cfg(test)]
     pub fail_before_channel: bool,
+    /// Test hook: fail right after the channel swap, before the history write.
+    #[cfg(test)]
+    pub fail_after_channel: bool,
 }
 
 impl PublishOptions {
@@ -60,6 +63,8 @@ impl PublishOptions {
             pack_target_bytes: PACK_TARGET_BYTES,
             #[cfg(test)]
             fail_before_channel: false,
+            #[cfg(test)]
+            fail_after_channel: false,
         }
     }
 }
@@ -84,7 +89,35 @@ pub struct PublishSummary {
     pub added: usize,
     pub changed: usize,
     pub removed: usize,
+    /// While the history is incomplete: manifests on disk it does not list (the same list
+    /// prune prints as "not in the history").
+    pub unlisted_releases: Vec<String>,
 }
+
+/// A failure after the channel swap: the new release is live for players, but the history
+/// write (or the read-back check) did not finish. `main` exits with [`LiveButIncomplete::EXIT_CODE`]
+/// so scripts can tell this apart from an ordinary failure, where nothing changed for players.
+#[derive(Debug)]
+pub struct LiveButIncomplete {
+    pub release: String,
+    pub error: anyhow::Error,
+}
+
+impl LiveButIncomplete {
+    pub const EXIT_CODE: u8 = 2;
+}
+
+impl std::fmt::Display for LiveButIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "release {} IS LIVE; post-publish bookkeeping failed: {:#}; re-run publish or prune to reconcile",
+            self.release, self.error
+        )
+    }
+}
+
+impl std::error::Error for LiveButIncomplete {}
 
 macro_rules! say {
     ($quiet:expr, $($arg:tt)*) => {
@@ -124,7 +157,7 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     let verifying = key.verifying_key();
     let seeds = seed_set(&options.seed_globs)?;
     if let Some(release) = &options.release {
-        validate_release_id(release)?;
+        site::check_new_release_id(release)?;
     }
     if !site_dir.is_dir() {
         bail!(
@@ -132,6 +165,9 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
             site_dir.display()
         );
     }
+    // The web server publishes everything in the site: the key must live elsewhere.
+    fsutil::ensure_outside_site("signing key", &options.signing_key, site_dir)?;
+    fsutil::ensure_site_has_no_keys(site_dir)?;
 
     // Dry runs write nothing, not even the lock file.
     let _lock = if options.dry_run {
@@ -141,20 +177,94 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     };
 
     let live = site::read_live(site_dir, &verifying)?;
-    let history = site::read_history(site_dir)?;
-    let published: BTreeSet<&str> = history
+    let on_disk = site::manifests_on_disk(site_dir)?;
+    let (mut history, loss) = site::load_history(site_dir)?;
+    // A live release missing from the history (an earlier publish died after its channel swap)
+    // goes back in before anything else, so it stays a counted release once it is replaced. A
+    // lost history records only the live release and is marked incomplete (never guessed).
+    // Same rule as prune (`site::history_gap`).
+    let reconciled = site::reconcile_history(
+        &mut history,
+        loss.as_ref(),
+        live.as_ref().map(|l| &l.channel),
+        &on_disk,
+    );
+    match &reconciled {
+        Reconciled::Unchanged => {}
+        Reconciled::LiveAdded => say!(
+            quiet,
+            "note: the live release was missing from the publish history (an earlier publish was interrupted); {}",
+            if options.dry_run { "a real publish adds it back" } else { "added it back" }
+        ),
+        Reconciled::Lost(reason) => eprintln!(
+            "warning: {reason}; {} only the live release{}",
+            if options.dry_run { "a real publish records" } else { "recorded" },
+            live.as_ref()
+                .map_or(String::new(), |l| format!(" ({})", l.channel.release))
+        ),
+    }
+    let ranking = site::rank_releases(
+        &on_disk,
+        &history,
+        live.as_ref().map(|l| l.channel.release.as_str()),
+    );
+    let unlisted = if history.incomplete {
+        // The same list prune prints, so the owner sees it before `--accept-history`.
+        eprintln!("{}", site::incomplete_warning(&history));
+        eprintln!(
+            "{}",
+            site::incomplete_listing(&ranking.ranked, &ranking.orphans)
+        );
+        ranking.orphans
+    } else {
+        Vec::new()
+    };
+    if reconciled != Reconciled::Unchanged && !options.dry_run {
+        if let Some(HistoryLoss::Unreadable { bytes, .. }) = &loss {
+            let kept = site::keep_unreadable_history(site_dir, bytes)?;
+            eprintln!(
+                "warning: the unreadable history was kept as {}",
+                kept.display()
+            );
+        }
+        site::write_history(site_dir, &history)?;
+    }
+    // Lower-case keys: release ids compare ignoring case (`site::same_release`).
+    let published: BTreeSet<String> = history
+        .releases
         .iter()
-        .map(|entry| entry.release.as_str())
-        .chain(live.iter().map(|live| live.channel.release.as_str()))
+        .map(|entry| site::release_key(&entry.release))
+        .chain(
+            live.iter()
+                .map(|live| site::release_key(&live.channel.release)),
+        )
         .collect();
     let release = match &options.release {
         Some(release) => {
-            if published.contains(release.as_str()) {
+            if published.contains(&site::release_key(release)) {
                 bail!("release {release:?} was already published; choose another --release");
+            }
+            // A manifest is never replaced, whatever the history says: an unlisted manifest
+            // may be a real release whose history entry was lost.
+            if let Some(existing) = on_disk
+                .iter()
+                .find(|name| site::same_release(name, release))
+            {
+                bail!(
+                    "release {release:?} already has a manifest ({}); choose another --release",
+                    site::manifest_path(site_dir, existing).display()
+                );
             }
             release.clone()
         }
-        None => default_release(&published),
+        // The default id skips published releases and every manifest on disk.
+        None => default_release(
+            &published
+                .iter()
+                .cloned()
+                .chain(on_disk.iter().map(|name| site::release_key(name)))
+                .collect(),
+        ),
     };
     let previous = live.as_ref().map(|live| &live.manifest);
     say!(
@@ -223,13 +333,15 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         })
         .collect();
 
-    // Reusable blobs: everything the live manifest stores in a pack that is still on disk.
+    // Reusable blobs: everything the live manifest stores in a pack that is still on disk with
+    // the listed size. Only the size is checked here (metadata, no reads), so `--dry-run` and
+    // the "no changes" path never read the live packs. The full SHA-256 check runs below, only
+    // when a new release is actually written, and only on the packs it will reuse.
     let mut pack_sizes: BTreeMap<String, u64> = BTreeMap::new();
     let mut known: BTreeMap<String, BlobRef> = BTreeMap::new();
     if let Some(previous) = previous {
         for pack in &previous.packs {
-            let on_disk = fs::metadata(site::pack_path(site_dir, &pack.id)).map(|m| m.len());
-            if on_disk.as_ref().is_ok_and(|size| *size == pack.size) {
+            if pack_has_size(&site::pack_path(site_dir, &pack.id), pack.size) {
                 pack_sizes.insert(pack.id.clone(), pack.size);
             } else {
                 say!(
@@ -246,33 +358,18 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         }
     }
 
-    let mut new_blobs: Vec<&Hashed> = Vec::new();
-    let mut seen = BTreeSet::new();
-    // Empty files need no blob: they use the canonical empty reference and no pack.
-    for item in hashed.iter().filter(|item| item.size > 0) {
-        if !known.contains_key(&item.sha256) && seen.insert(item.sha256.as_str()) {
-            new_blobs.push(item);
-        }
-    }
-
-    let empty_files = hashed.iter().filter(|h| h.size == 0).count();
+    let mut new_blobs = plan_new_blobs(&hashed, &known);
     let mut summary = PublishSummary {
         release: release.clone(),
         previous_release: previous.map(|m| m.release.clone()),
         files: hashed.len(),
         seed_files: hashed.iter().filter(|h| h.mode == Mode::Seed).count(),
-        empty_files,
+        empty_files: hashed.iter().filter(|h| h.size == 0).count(),
         total_bytes: hashed.iter().map(|h| h.size).sum(),
-        reused_blobs: hashed
-            .iter()
-            .filter(|h| known.contains_key(&h.sha256))
-            .map(|h| h.sha256.as_str())
-            .collect::<BTreeSet<_>>()
-            .len(),
-        new_blobs: new_blobs.len(),
-        new_blob_bytes: new_blobs.iter().map(|h| h.size).sum(),
+        unlisted_releases: unlisted,
         ..PublishSummary::default()
     };
+    count_blobs(&hashed, &known, &new_blobs, &mut summary);
     diff_counts(previous, &hashed, &mut summary);
 
     let unchanged = previous.is_some_and(|previous| {
@@ -290,8 +387,44 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         return Ok(summary);
     }
     if options.dry_run {
-        say!(quiet, "Dry run: nothing written.");
+        say!(
+            quiet,
+            "Dry run: nothing written (existing packs were checked by size only; a real publish also checks their SHA-256)."
+        );
         return Ok(summary);
+    }
+
+    // A new release will be written: every live pack it reuses must still hash to its id
+    // (bit rot keeps the size). A damaged pack is dropped and its blobs are stored again.
+    let reused_packs: BTreeSet<&str> = hashed
+        .iter()
+        .filter_map(|item| known.get(&item.sha256))
+        .map(|blob| blob.pack.as_str())
+        .collect();
+    let to_check: Vec<PackRef> = reused_packs
+        .iter()
+        .map(|id| PackRef {
+            id: (*id).to_owned(),
+            size: pack_sizes[*id],
+        })
+        .collect();
+    let damaged: Vec<String> = to_check
+        .iter()
+        .zip(verify_packs(site_dir, &to_check, quiet))
+        .filter(|(_, ok)| !ok)
+        .map(|(pack, _)| pack.id.clone())
+        .collect();
+    if !damaged.is_empty() {
+        for id in &damaged {
+            say!(
+                quiet,
+                "warning: pack {id} is damaged (content does not match its id); its blobs will be re-stored"
+            );
+            pack_sizes.remove(id);
+        }
+        known.retain(|_, blob| pack_sizes.contains_key(&blob.pack));
+        new_blobs = plan_new_blobs(&hashed, &known);
+        count_blobs(&hashed, &known, &new_blobs, &mut summary);
     }
 
     for dir in ["packs", "manifests", "channel"] {
@@ -422,29 +555,79 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     channel.sign(&key);
     channel.validate()?;
     let channel_file = site::channel_path(site_dir);
+    // An error here means the rename did not happen: the previous channel is still live.
     write_atomic(&channel_file, &pack_core::channel_to_json(&channel))?;
-    let check = fs::read(&channel_file)?;
-    parse_channel(&check, &verifying).context("re-reading the written channel")?;
 
-    let mut history = history;
-    history.push(HistoryEntry {
+    // From here on the new release is live. Any failure is reported as such, never as a
+    // plain failure ("nothing changed for players" would be false). The next publish or
+    // prune adds a missing live release back to the history (`site::reconcile_history`).
+    let bookkeeping = || -> Result<()> {
+        #[cfg(test)]
+        if options.fail_after_channel {
+            bail!("injected failure after channel swap");
+        }
+        let check = fs::read(&channel_file)
+            .with_context(|| format!("re-reading {}", channel_file.display()))?;
+        parse_channel(&check, &verifying).context("re-reading the written channel")?;
+        history.releases.push(HistoryEntry {
+            release: release.clone(),
+            manifest_sha256,
+            published_at,
+        });
+        site::write_history(site_dir, &history)
+    };
+    bookkeeping().map_err(|error| LiveButIncomplete {
         release: release.clone(),
-        manifest_sha256,
-        published_at,
-    });
-    site::write_history(site_dir, &history)?;
+        error,
+    })?;
     summary.published = true;
     Ok(summary)
 }
 
-fn default_release(published: &BTreeSet<&str>) -> String {
+/// Distinct non-empty blobs with no reusable copy, in first-seen order.
+fn plan_new_blobs<'a>(
+    hashed: &'a [Hashed<'a>],
+    known: &BTreeMap<String, BlobRef>,
+) -> Vec<&'a Hashed<'a>> {
+    let mut seen = BTreeSet::new();
+    // Empty files need no blob: they use the canonical empty reference and no pack.
+    hashed
+        .iter()
+        .filter(|item| item.size > 0)
+        .filter(|item| !known.contains_key(&item.sha256) && seen.insert(item.sha256.as_str()))
+        .collect()
+}
+
+fn count_blobs(
+    hashed: &[Hashed],
+    known: &BTreeMap<String, BlobRef>,
+    new_blobs: &[&Hashed],
+    summary: &mut PublishSummary,
+) {
+    summary.reused_blobs = hashed
+        .iter()
+        .filter(|h| known.contains_key(&h.sha256))
+        .map(|h| h.sha256.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+    summary.new_blobs = new_blobs.len();
+    summary.new_blob_bytes = new_blobs.iter().map(|h| h.size).sum();
+}
+
+/// True when `path` is a file of exactly `size` bytes (metadata only; reads nothing).
+fn pack_has_size(path: &Path, size: u64) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+}
+
+/// `taken` holds lower-case keys; the stamp is digits and `-` only, so it is lower case.
+fn default_release(taken: &BTreeSet<String>) -> String {
     let base = fsutil::release_stamp(fsutil::now_secs());
-    if !published.contains(base.as_str()) {
+    if !taken.contains(&base) {
         return base;
     }
     (2..)
         .map(|n| format!("{base}-{n}"))
-        .find(|candidate| !published.contains(candidate.as_str()))
+        .find(|candidate| !taken.contains(candidate))
         .expect("unbounded candidates")
 }
 
@@ -466,6 +649,43 @@ fn batches<'a, 'b>(items: &'b [&'a Hashed<'a>]) -> Vec<&'b [&'a Hashed<'a>]> {
     out
 }
 
+/// True when `path` exists with `size` bytes whose SHA-256 is `id`.
+fn pack_is_intact(path: &Path, id: &str, size: u64) -> bool {
+    if fs::metadata(path).map(|m| m.len()).ok() != Some(size) {
+        return false;
+    }
+    fs::File::open(path)
+        .and_then(|file| {
+            pack_core::hash_reader(std::io::BufReader::with_capacity(256 * 1024, file))
+        })
+        .is_ok_and(|(len, sha)| len == size && sha == id)
+}
+
+/// Checks the given packs in parallel (size, then full SHA-256 against the id).
+fn verify_packs(site_dir: &Path, packs: &[PackRef], quiet: bool) -> Vec<bool> {
+    let total: u64 = packs.iter().map(|p| p.size).sum();
+    if !packs.is_empty() {
+        say!(
+            quiet,
+            "Checking {} reused pack(s) ({})...",
+            packs.len(),
+            human_bytes(total)
+        );
+    }
+    let progress = Progress::new("checking packs", packs.len() as u64, total, quiet);
+    progress.run(|| {
+        packs
+            .par_iter()
+            .map(|pack| {
+                let ok = pack_is_intact(&site::pack_path(site_dir, &pack.id), &pack.id, pack.size);
+                progress.add_file();
+                progress.add_bytes(pack.size);
+                ok
+            })
+            .collect()
+    })
+}
+
 fn store_pack(
     site_dir: &Path,
     sealed: SealedPack,
@@ -475,8 +695,9 @@ fn store_pack(
 ) -> Result<()> {
     let size = sealed.bytes.len() as u64;
     let path = site::pack_path(site_dir, &sealed.id);
-    // Packs are content-addressed: an existing file of the right size is this pack.
-    if fs::metadata(&path).map(|m| m.len()).ok() != Some(size) {
+    // Packs are content-addressed: an existing file is reused only when its bytes hash to the
+    // id. Anything else (missing, truncated, bit rot) is rewritten.
+    if !pack_is_intact(&path, &sealed.id, size) {
         write_atomic(&path, &sealed.bytes)?;
     }
     for placed in sealed.blobs {
