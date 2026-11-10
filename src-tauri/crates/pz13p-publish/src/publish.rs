@@ -8,8 +8,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use pack_core::limits::{FORMAT, PACK_TARGET_BYTES};
 use pack_core::{
-    decode_signing_key, encode_manifest, manifest_object_path, parse_channel, validate_release_id,
-    BlobRef, Channel, EncodedBlob, FileEntry, Manifest, Mode, PackRef, PackWriter, SealedPack,
+    decode_signing_key, encode_manifest, manifest_object_path, parse_channel, BlobRef, Channel,
+    EncodedBlob, FileEntry, Manifest, Mode, PackRef, PackWriter, SealedPack,
 };
 use rayon::prelude::*;
 
@@ -89,6 +89,9 @@ pub struct PublishSummary {
     pub added: usize,
     pub changed: usize,
     pub removed: usize,
+    /// While the history is incomplete: manifests on disk it does not list (the same list
+    /// prune prints as "not in the history").
+    pub unlisted_releases: Vec<String>,
 }
 
 /// A failure after the channel swap: the new release is live for players, but the history
@@ -154,7 +157,7 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     let verifying = key.verifying_key();
     let seeds = seed_set(&options.seed_globs)?;
     if let Some(release) = &options.release {
-        validate_release_id(release)?;
+        site::check_new_release_id(release)?;
     }
     if !site_dir.is_dir() {
         bail!(
@@ -200,9 +203,22 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
                 .map_or(String::new(), |l| format!(" ({})", l.channel.release))
         ),
     }
-    if history.incomplete {
+    let ranking = site::rank_releases(
+        &on_disk,
+        &history,
+        live.as_ref().map(|l| l.channel.release.as_str()),
+    );
+    let unlisted = if history.incomplete {
+        // The same list prune prints, so the owner sees it before `--accept-history`.
         eprintln!("{}", site::incomplete_warning(&history));
-    }
+        eprintln!(
+            "{}",
+            site::incomplete_listing(&ranking.ranked, &ranking.orphans)
+        );
+        ranking.orphans
+    } else {
+        Vec::new()
+    };
     if reconciled != Reconciled::Unchanged && !options.dry_run {
         if let Some(HistoryLoss::Unreadable { bytes, .. }) = &loss {
             let kept = site::keep_unreadable_history(site_dir, bytes)?;
@@ -213,23 +229,30 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         }
         site::write_history(site_dir, &history)?;
     }
-    let published: BTreeSet<&str> = history
+    // Lower-case keys: release ids compare ignoring case (`site::same_release`).
+    let published: BTreeSet<String> = history
         .releases
         .iter()
-        .map(|entry| entry.release.as_str())
-        .chain(live.iter().map(|live| live.channel.release.as_str()))
+        .map(|entry| site::release_key(&entry.release))
+        .chain(
+            live.iter()
+                .map(|live| site::release_key(&live.channel.release)),
+        )
         .collect();
     let release = match &options.release {
         Some(release) => {
-            if published.contains(release.as_str()) {
+            if published.contains(&site::release_key(release)) {
                 bail!("release {release:?} was already published; choose another --release");
             }
             // A manifest is never replaced, whatever the history says: an unlisted manifest
             // may be a real release whose history entry was lost.
-            if on_disk.contains(release) {
+            if let Some(existing) = on_disk
+                .iter()
+                .find(|name| site::same_release(name, release))
+            {
                 bail!(
                     "release {release:?} already has a manifest ({}); choose another --release",
-                    site::manifest_path(site_dir, release).display()
+                    site::manifest_path(site_dir, existing).display()
                 );
             }
             release.clone()
@@ -238,8 +261,8 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         None => default_release(
             &published
                 .iter()
-                .copied()
-                .chain(on_disk.iter().map(String::as_str))
+                .cloned()
+                .chain(on_disk.iter().map(|name| site::release_key(name)))
                 .collect(),
         ),
     };
@@ -343,6 +366,7 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         seed_files: hashed.iter().filter(|h| h.mode == Mode::Seed).count(),
         empty_files: hashed.iter().filter(|h| h.size == 0).count(),
         total_bytes: hashed.iter().map(|h| h.size).sum(),
+        unlisted_releases: unlisted,
         ..PublishSummary::default()
     };
     count_blobs(&hashed, &known, &new_blobs, &mut summary);
@@ -595,14 +619,15 @@ fn pack_has_size(path: &Path, size: u64) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
 }
 
-fn default_release(taken: &BTreeSet<&str>) -> String {
+/// `taken` holds lower-case keys; the stamp is digits and `-` only, so it is lower case.
+fn default_release(taken: &BTreeSet<String>) -> String {
     let base = fsutil::release_stamp(fsutil::now_secs());
-    if !taken.contains(base.as_str()) {
+    if !taken.contains(&base) {
         return base;
     }
     (2..)
         .map(|n| format!("{base}-{n}"))
-        .find(|candidate| !taken.contains(candidate.as_str()))
+        .find(|candidate| !taken.contains(candidate))
         .expect("unbounded candidates")
 }
 

@@ -205,8 +205,10 @@ later publishes only compress changed files.
 
 Options (command prompt, `pz13p-publish.exe publish --help`): `--dry-run` reports what would be
 published without writing anything; `--release <id>` sets the release name (default is the UTC
-time, `YYYYMMDD-HHMMSS`; an id that was already published, or whose `manifests\<id>.json.zst`
-already exists, is refused, because a manifest is never replaced); `--force` publishes even if nothing changed.
+time, `YYYYMMDD-HHMMSS`; use lower case only: an id with upper-case letters is refused, and
+ids are compared ignoring case like Windows file names, so an id that was already published, or
+whose `manifests\<id>.json.zst` already exists, in any mix of case, is refused, because a
+manifest is never replaced); `--force` publishes even if nothing changed.
 
 Check from outside: `https://cdn.13thpandemic.net/channel/stable.json` shows the new `release`.
 
@@ -259,12 +261,18 @@ and prune apply the same rule: they record only the live release (if any), mark 
 incomplete (`"incomplete": true` in `history.json`) and print `warning: release history was
 missing` (or `... was unreadable` / `... was empty`; an unreadable file is first saved as
 `.publisher\history.unreadable-<time>.json`). While the
-history is incomplete, prune deletes **no** release or pack, only leftover temp files. It lists
-the releases in the history and the manifests that are not in it, and prints:
+history is incomplete, prune deletes **no** release or pack, only leftover temp files. Every
+publish and prune run prints the same list: the releases in the history and the manifests that
+are not in it. Prune prints:
 
 ```text
 warning: the publish history is incomplete (release history was missing); no release or pack was deleted.
+  Releases in the history: 20261110-090000.
+  Manifests not in the history (kept): 20261020-090000, 20261101-090000. They may be real older releases or leftovers of failed publishes; the publisher cannot tell them apart.
 ```
+
+Publish prints `warning: the publish history is incomplete (...)` followed by the same two
+lines.
 
 To resolve it, best restore `site\.publisher\history.json` from a backup. Otherwise, wait until
 players have moved to a release in the history (normally one or two publishes later), check the

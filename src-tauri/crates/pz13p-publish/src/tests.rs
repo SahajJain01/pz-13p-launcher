@@ -1438,3 +1438,108 @@ fn publish_refuses_a_release_id_whose_manifest_exists() {
     let (live, _) = reconstruct(&fx.site, &fx.verifying);
     assert_eq!(live.release, "r2");
 }
+
+/// Round 5 (O-a residual): publish prints the same list of manifests not in the history that
+/// prune prints (one shared function), so the owner has seen it before `--accept-history`.
+#[test]
+fn publish_lists_the_same_unlisted_manifests_as_prune() {
+    let fx = fixture();
+    site_with_orphan(&fx);
+    fs::remove_file(site::history_path(&fx.site)).unwrap();
+    put(&fx.pack, "mods/13thPandemic/v5.txt", &noise(90, 9_000));
+
+    let mut dry = options(&fx, "r4");
+    dry.dry_run = true;
+    let published = publish(&dry).unwrap();
+    let pruned = prune(&fx.site, 1, true, false).unwrap();
+    assert_eq!(published.unlisted_releases, ["r1", "r3"]);
+    assert_eq!(published.unlisted_releases, pruned.unlisted_releases);
+
+    // A complete history lists nothing.
+    publish(&options(&fx, "r4")).unwrap();
+    let mut o = options(&fx, "r5");
+    o.force = true;
+    fs::write(
+        site::history_path(&fx.site),
+        br#"{"releases": [{"release": "r4", "manifest_sha256": "x", "published_at": "y"}]}"#,
+    )
+    .unwrap();
+    assert!(publish(&o).unwrap().unlisted_releases.is_empty());
+
+    let text = site::incomplete_listing(&["r2".to_owned()], &["r1".to_owned(), "r3".to_owned()]);
+    assert!(text.contains("Releases in the history: r2."), "{text}");
+    assert!(
+        text.contains("Manifests not in the history (kept): r1, r3."),
+        "{text}"
+    );
+    let none = site::incomplete_listing(&[], &[]);
+    assert!(
+        none.contains("history: none.") && none.contains("(kept): none."),
+        "{none}"
+    );
+}
+
+/// Round 5 (O-b residual): the publisher never creates a release id with upper case.
+#[test]
+fn publish_refuses_upper_case_release_ids() {
+    let fx = fixture();
+    for dry_run in [true, false] {
+        let mut o = options(&fx, "R1");
+        o.dry_run = dry_run;
+        let error = publish(&o).unwrap_err();
+        assert!(error.to_string().contains("upper-case"), "{error:#}");
+        assert!(error.to_string().contains("\"r1\""), "{error:#}");
+    }
+    assert_eq!(fs::read_dir(&fx.site).unwrap().count(), 0);
+    assert!(site::check_new_release_id("r1-b_2.x").is_ok());
+    assert!(site::check_new_release_id("20261111-120000").is_ok());
+    assert!(site::check_new_release_id("rC").is_err());
+    // pack-core still accepts upper case (older sites).
+    assert!(pack_core::validate_release_id("R1").is_ok());
+}
+
+/// Round 5 (O-b residual): release ids compare ignoring ASCII case (history, manifests on
+/// disk, orphans), so `r1` and `R1` can never coexist and a manifest is never replaced on NTFS.
+#[test]
+fn release_ids_compare_ignoring_case() {
+    let fx = fixture();
+    site_with_orphan(&fx);
+    // An older publisher recorded r1 as `R1`, and left the orphan as `R3.json.zst`.
+    let history = fs::read_to_string(site::history_path(&fx.site)).unwrap();
+    fs::write(
+        site::history_path(&fx.site),
+        history.replace("\"r1\"", "\"R1\""),
+    )
+    .unwrap();
+    assert_eq!(history_releases(&fx.site), ["R1", "r2"]);
+    fs::rename(
+        site::manifest_path(&fx.site, "r3"),
+        site::manifest_path(&fx.site, "R3"),
+    )
+    .unwrap();
+    put(&fx.pack, "mods/13thPandemic/v6.txt", &noise(91, 9_000));
+
+    let error = publish(&options(&fx, "r1")).unwrap_err();
+    assert!(error.to_string().contains("already published"), "{error:#}");
+    let error = publish(&options(&fx, "r3")).unwrap_err();
+    assert!(
+        error.to_string().contains("already has a manifest"),
+        "{error:#}"
+    );
+    assert!(error.to_string().contains("R3.json.zst"), "{error:#}");
+
+    let history = site::read_history(&fx.site).unwrap();
+    assert!(history.contains("r1") && history.contains("R2"));
+    let on_disk = site::manifests_on_disk(&fx.site).unwrap();
+    let ranking = site::rank_releases(&on_disk, &history, Some("R2"));
+    assert_eq!(ranking.ranked, ["r1", "r2"]);
+    assert_eq!(ranking.orphans, ["R3"]);
+
+    // Prune treats `R1` in the history as the real release r1, not as an orphan.
+    let summary = prune(&fx.site, 1, false, false).unwrap();
+    assert_eq!(summary.kept_releases, ["r2"]);
+    assert_eq!(summary.deleted_releases, ["r1", "R3"]);
+    assert_eq!(summary.orphan_releases, ["R3"]);
+    assert_eq!(history_releases(&fx.site), ["r2"]);
+    reconstruct(&fx.site, &fx.verifying);
+}

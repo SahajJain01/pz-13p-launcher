@@ -45,8 +45,8 @@ enum Command {
         /// pack-signing.key from `keygen`.
         #[arg(long)]
         signing_key: Option<PathBuf>,
-        /// Release id (default: UTC time, YYYYMMDD-HHMMSS). Must be new: an id already published
-        /// or with a manifest on disk is refused.
+        /// Release id (default: UTC time, YYYYMMDD-HHMMSS). Lower case only. Must be new: an id
+        /// already published or with a manifest on disk (compared ignoring case) is refused.
         #[arg(long)]
         release: Option<String>,
         /// Glob of files installed as `seed` (only when missing); repeat for more. Replaces the

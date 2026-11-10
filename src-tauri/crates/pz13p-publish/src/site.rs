@@ -131,8 +131,11 @@ pub struct History {
 }
 
 impl History {
+    /// Case-insensitive, like NTFS: `r1` and `R1` name the same manifest file.
     pub fn contains(&self, release: &str) -> bool {
-        self.releases.iter().any(|entry| entry.release == release)
+        self.releases
+            .iter()
+            .any(|entry| same_release(&entry.release, release))
     }
 
     pub fn mark_incomplete(&mut self, reason: &str) {
@@ -147,6 +150,104 @@ impl History {
             .as_deref()
             .unwrap_or("release history was missing")
     }
+}
+
+/// Release ids are compared case-insensitively everywhere in the publisher: the documented host
+/// is NTFS, where `manifests/r1.json.zst` and `manifests/R1.json.zst` are one file. New ids
+/// with upper case are refused ([`check_new_release_id`]); older ones still compare equal.
+pub fn same_release(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// The comparison key of a release id (see [`same_release`]).
+pub fn release_key(release: &str) -> String {
+    release.to_ascii_lowercase()
+}
+
+/// True when `set` holds a release id equal to `release` ignoring ASCII case.
+pub fn contains_release<'a, I>(set: I, release: &str) -> bool
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    set.into_iter().any(|item| same_release(item, release))
+}
+
+/// Checks an id for a new release: the pack-core rules, and no ASCII upper case (pack-core
+/// still accepts upper case for compatibility; the publisher never creates such an id, so
+/// `r1` and `R1` can never both be published).
+pub fn check_new_release_id(release: &str) -> Result<()> {
+    validate_release_id(release)?;
+    if release.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        anyhow::bail!(
+            "release id {release:?} has upper-case letters; use lower case ({:?}): release ids \
+             are compared ignoring case, like file names on Windows",
+            release_key(release)
+        );
+    }
+    Ok(())
+}
+
+/// Releases that count toward `--keep`, oldest first, and the manifests not in the history.
+/// Names are the on-disk spellings (used to build paths).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Ranking {
+    pub ranked: Vec<String>,
+    /// Manifests on disk that neither the history nor the live channel lists: orphans of failed
+    /// publishes, or (while the history is incomplete) possibly real releases whose entry was
+    /// lost.
+    pub orphans: Vec<String>,
+}
+
+/// Ranks the manifests on disk by the history (oldest first), live release last. All
+/// comparisons ignore ASCII case (see [`same_release`]). Publish and prune both use this, so the
+/// list of manifests not in the history is the same in both.
+pub fn rank_releases(on_disk: &BTreeSet<String>, history: &History, live: Option<&str>) -> Ranking {
+    let mut order: Vec<String> = Vec::new();
+    for key in history
+        .releases
+        .iter()
+        .map(|entry| release_key(&entry.release))
+        .filter(|key| live.is_none_or(|live| !same_release(key, live)))
+        .chain(live.map(release_key))
+    {
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    let mut ranked: Vec<String> = Vec::new();
+    for key in &order {
+        ranked.extend(
+            on_disk
+                .iter()
+                .filter(|name| release_key(name) == *key)
+                .cloned(),
+        );
+    }
+    let orphans = on_disk
+        .iter()
+        .filter(|name| !ranked.contains(name))
+        .cloned()
+        .collect();
+    Ranking { ranked, orphans }
+}
+
+/// The two lines printed (by publish and prune alike) while the history is incomplete: the
+/// releases it lists and the manifests on disk it does not list.
+pub fn incomplete_listing(listed: &[String], unlisted: &[String]) -> String {
+    let list = |items: &[String]| {
+        if items.is_empty() {
+            "none".to_owned()
+        } else {
+            items.join(", ")
+        }
+    };
+    format!(
+        "  Releases in the history: {}.\n  Manifests not in the history (kept): {}. They may be \
+         real older releases or leftovers of failed publishes; the publisher cannot tell them \
+         apart.",
+        list(listed),
+        list(unlisted)
+    )
 }
 
 /// Earlier releases of the publisher wrote the history as a bare array.
@@ -356,8 +457,8 @@ pub fn incomplete_warning(history: &History) -> String {
     format!(
         "warning: the publish history is incomplete ({}): only the releases listed in \
          .publisher/history.json are known; older real releases may be missing from it. prune \
-         deletes no release or pack until you check the list and run \
-         `prune --keep N --accept-history`",
+         deletes no release or pack until you check the list of manifests not in the history \
+         (printed below, and by prune) and run `prune --keep N --accept-history`",
         history.reason()
     )
 }
