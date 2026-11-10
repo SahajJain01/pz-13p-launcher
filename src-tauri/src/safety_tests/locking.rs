@@ -194,11 +194,11 @@ fn launch_error_keeps_the_failed_steam_bootstrap_cause() {
     let bootstrap = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "bootstrap denied");
 
     assert_eq!(
-        crate::launch::launch_error_message(&launch, None),
+        crate::steam::launch_error_message(&launch, None),
         "Failed to launch Steam/PZ: launch missing"
     );
     assert_eq!(
-        crate::launch::launch_error_message(&launch, Some(&bootstrap)),
+        crate::steam::launch_error_message(&launch, Some(&bootstrap)),
         "Failed to launch Steam/PZ: launch missing (starting Steam first also failed: bootstrap denied)"
     );
 }

@@ -190,3 +190,45 @@ fn open_path_accepts_game_and_workshop_roots_before_data_exists() {
     )
     .is_err());
 }
+
+#[test]
+fn play_preparation_reads_the_saved_agent_and_holds_the_lease() {
+    // Given: the agent preference saved for this pack
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let workshop = temp.path().join("workshop");
+    let config = temp.path().join("config");
+    fs::create_dir_all(&workshop).expect("workshop fixture should be created");
+    crate::settings::save_at(
+        &config,
+        &workshop,
+        crate::settings::LauncherSettings {
+            use_agent: true,
+            allocation_gb: None,
+        },
+        &[],
+    )
+    .expect("preference should save");
+    let pack = crate::paths::PackRoot::from_workshop(&workshop);
+
+    // When: Play prepares the session with the production settings reader
+    let prepared = crate::launch::prepare_session(
+        &pack,
+        |root| crate::settings::read_at(&config, root),
+        || None,
+    )
+    .expect("Play should prepare");
+
+    // Then: the saved agent flag drives the argv, the cachedir exists, and the lease is held
+    assert!(prepared.settings.use_agent);
+    assert!(prepared.cachedir.is_dir());
+    assert_eq!(prepared.cachedir, pack.data_root());
+    let arguments =
+        crate::steam::launch_args("108600", &prepared.cachedir, prepared.settings.use_agent);
+    assert_eq!(
+        &arguments[..4],
+        ["-applaunch", "108600", "-agentlib:zbNative", "--"]
+    );
+    assert!(crate::lock::acquire_maintenance_lock(&workshop).is_err());
+    drop(prepared);
+    assert!(crate::lock::acquire_maintenance_lock(&workshop).is_ok());
+}

@@ -3,7 +3,7 @@ use std::fs;
 use tempfile::TempDir;
 
 use crate::{
-    launch::prepare_session_lease_at_root,
+    launch::prepare_session,
     maintenance::{
         delete_data_at_root, delete_data_at_roots, delete_everything_at_roots,
         delete_everything_at_roots_with_post_clear_failure,
@@ -392,7 +392,11 @@ fn play_refuses_post_clear_recovery_without_retaining_the_session_lease() {
     )
     .expect("fixture should represent an interrupted state publication");
 
-    let play = prepare_session_lease_at_root(&workshop, Some(&game));
+    let play = prepare_session(
+        &crate::paths::PackRoot::from_workshop(&workshop),
+        |_| Ok(crate::settings::LauncherSettings::default()),
+        || Some(game.clone()),
+    );
     assert!(play.is_err(), "Play must stop before its spawn boundary");
     assert!(launcher.join("delete-everything.json").exists());
     assert!(!launcher.join("delete-everything.tmp").exists());
@@ -659,4 +663,35 @@ fn delete_data_without_game_root_refuses_pending_recovery() {
         fs::read(game.join("a.txt")).expect("game file exists"),
         b"optimized"
     );
+}
+
+#[test]
+fn play_preparation_recovers_a_pending_apply_only_with_a_game_root() {
+    // Given: an Apply interrupted after installing its files
+    let (_temp, workshop, game) = applied_fixture();
+    convert_committed_to_pending(&workshop);
+    let pack = crate::paths::PackRoot::from_workshop(&workshop);
+    let settings = |_: &std::path::Path| Ok(crate::settings::LauncherSettings::default());
+
+    // When: the Game root cannot be discovered
+    let missing = prepare_session(&pack, settings, || None);
+
+    // Then: Play refuses without touching the Game folder or creating Data
+    assert_eq!(
+        missing.err().map(|error| error.to_string()),
+        Some("Could not locate ProjectZomboid install directory".to_owned())
+    );
+    assert_eq!(fs::read(game.join("a.txt")).unwrap(), b"optimized");
+    assert!(!pack.data_root().exists());
+
+    // When: the Game root is available
+    let prepared =
+        prepare_session(&pack, settings, || Some(game.clone())).expect("Play should prepare");
+
+    // Then: the pending Apply was rolled back before the cachedir was created
+    assert_eq!(fs::read(game.join("a.txt")).unwrap(), b"original");
+    assert!(prepared.cachedir.is_dir());
+    assert!(!launcher_root(&workshop)
+        .join("optimizations.pending.json")
+        .exists());
 }

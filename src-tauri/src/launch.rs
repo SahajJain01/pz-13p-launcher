@@ -1,8 +1,7 @@
 use std::{
     collections::HashSet,
     fs,
-    path::Path,
-    process::Command,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -12,17 +11,14 @@ use tauri::Emitter;
 
 use crate::{
     discovery,
+    error::{BackendError, BackendResult},
     lock::{self, MaintenanceLock},
     optimization,
     paths::{ensure_existing_components_safe, PackRoot},
     roots,
+    settings::{self, LauncherSettings},
+    steam,
 };
-
-#[cfg(test)]
-use crate::error::{BackendError, BackendResult};
-
-const SERVER_IP: &str = "pz.13thpandemic.net";
-const SERVER_PORT: u16 = 16261;
 // Steam may update or bootstrap PZ before creating its process. Keep the UI locked for a
 // bounded two-minute startup window, then emit the existing found=false fallback payload.
 pub(crate) const SESSION_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -146,27 +142,60 @@ pub(crate) fn build_launch_args(appid: &str, workshop: &Path) -> Vec<String> {
     build_launch_args_with_agent(appid, workshop, false)
 }
 
+/// The argv `play` sends for a pack rooted at `workshop`; production derives the same
+/// cachedir through [`prepare_session`].
+#[cfg(test)]
 pub(crate) fn build_launch_args_with_agent(
     appid: &str,
     workshop: &Path,
     use_agent: bool,
 ) -> Vec<String> {
-    let cachedir = PackRoot::from_workshop(workshop)
-        .data_root()
-        .to_string_lossy()
-        .replace('/', "\\");
-    let mut arguments = vec!["-applaunch".to_owned(), appid.to_owned()];
-    if use_agent {
-        arguments.extend(["-agentlib:zbNative".to_owned(), "--".to_owned()]);
-    }
-    arguments.extend([
-        format!("-cachedir={cachedir}"),
-        format!("-connect={SERVER_IP}"),
-        format!("-port={SERVER_PORT}"),
-    ]);
-    arguments
+    steam::launch_args(
+        appid,
+        &PackRoot::from_workshop(workshop).data_root(),
+        use_agent,
+    )
 }
 
+/// A session that may start: the maintenance lease (held until the game exits), the saved
+/// preferences, and a created Data folder to pass as `-cachedir`.
+pub(crate) struct PreparedSession {
+    pub(crate) maintenance: MaintenanceLock,
+    pub(crate) settings: LauncherSettings,
+    pub(crate) cachedir: PathBuf,
+}
+
+/// Everything Play does between root trust and Steam (AR-11): take the maintenance lease,
+/// refuse after an interrupted Delete Everything, load preferences, roll back a pending
+/// Apply (resolving the Game root only then), and create the Data folder.
+pub(crate) fn prepare_session(
+    pack: &PackRoot,
+    load_settings: impl FnOnce(&Path) -> BackendResult<LauncherSettings>,
+    resolve_game_root: impl FnOnce() -> Option<PathBuf>,
+) -> BackendResult<PreparedSession> {
+    let cachedir = pack.data_root();
+    ensure_existing_components_safe(pack.root(), &cachedir)?;
+    let maintenance = lock::acquire_maintenance_lock(pack.root())?;
+    lock::ensure_no_interrupted_delete_locked(&maintenance)?;
+    let settings = load_settings(pack.root())?;
+    if optimization::recover_and_check_pending_locked(&maintenance)? {
+        let destination = resolve_game_root().ok_or_else(|| {
+            BackendError::NotFound("Could not locate ProjectZomboid install directory".to_owned())
+        })?;
+        optimization::recover_pending_at_root_locked(&maintenance, &destination)?;
+    }
+    ensure_existing_components_safe(pack.root(), &cachedir)?;
+    fs::create_dir_all(&cachedir)
+        .map_err(|error| BackendError::io("create cachedir", &cachedir, error))?;
+    Ok(PreparedSession {
+        maintenance,
+        settings,
+        cachedir,
+    })
+}
+
+/// The `play` command: validate ids → trust the root → [`prepare_session`] →
+/// [`steam::launch`] → watch the session.
 pub(crate) fn play(
     app_handle: tauri::AppHandle,
     appid: &str,
@@ -181,75 +210,30 @@ pub(crate) fn play(
     }
     roots::trusted_workshop_id(workshop_id).map_err(|error| error.to_string())?;
     let pack = roots::trusted_pack_root(workshop_path)?;
-    let workshop = pack.root();
-    let cachedir = pack.data_root();
-    ensure_existing_components_safe(workshop, &cachedir).map_err(|error| error.to_string())?;
-    let maintenance =
-        lock::acquire_maintenance_lock(workshop).map_err(|error| error.to_string())?;
-    lock::ensure_no_interrupted_delete_locked(&maintenance).map_err(|error| error.to_string())?;
-    let config = crate::settings::config_root(&app_handle).map_err(|error| error.to_string())?;
-    let preferences =
-        crate::settings::read_at(&config, workshop).map_err(|error| error.to_string())?;
-    if optimization::recover_and_check_pending_locked(&maintenance)
-        .map_err(|error| error.to_string())?
-    {
-        let destination = roots::discovered_game_root()?;
-        optimization::recover_pending_at_root_locked(&maintenance, &destination)
-            .map_err(|error| error.to_string())?;
-    }
-    ensure_existing_components_safe(workshop, &cachedir).map_err(|error| error.to_string())?;
-    fs::create_dir_all(&cachedir)
-        .map_err(|error| format!("Failed to create cachedir {}: {error}", cachedir.display()))?;
+    let session = prepare_session(
+        &pack,
+        |root| settings::read_at(&settings::config_root(&app_handle)?, root),
+        roots::game_root,
+    )
+    .map_err(|error| error.to_string())?;
 
-    let steam_exe = Path::new(&discovery::steam_root()).join("steam.exe");
     let system = lock::process_snapshot();
-    let steam_running = system
-        .processes()
-        .values()
-        .any(|process| process.name().eq_ignore_ascii_case("steam.exe"));
     let baseline = pz_process_identities(&system);
-    let bootstrap_error = if steam_running {
-        None
-    } else {
-        let bootstrap = Command::new(&steam_exe).spawn().err();
-        thread::sleep(Duration::from_secs(3));
-        bootstrap
-    };
+    steam::launch(
+        &discovery::steam_root(),
+        steam::is_running(&system),
+        appid,
+        &session.cachedir,
+        session.settings.use_agent,
+    )?;
 
-    let cachedir_windows = cachedir.to_string_lossy().replace('/', "\\");
-    Command::new(&steam_exe)
-        .args(build_launch_args_with_agent(
-            appid,
-            workshop,
-            preferences.use_agent,
-        ))
-        .spawn()
-        .map_err(|error| launch_error_message(&error, bootstrap_error.as_ref()))?;
-
+    let cachedir_windows = session.cachedir.to_string_lossy().replace('/', "\\");
     let _ = app_handle.emit(
         "pz-session-launched",
         serde_json::json!({ "cachedir": cachedir_windows.clone() }),
     );
-    watch_session_end(app_handle, cachedir_windows, baseline, maintenance);
+    watch_session_end(app_handle, cachedir_windows, baseline, session.maintenance);
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn prepare_session_lease_at_root(
-    workshop: &Path,
-    pending_destination: Option<&Path>,
-) -> BackendResult<MaintenanceLock> {
-    let maintenance = lock::acquire_maintenance_lock(workshop)?;
-    lock::ensure_no_interrupted_delete_locked(&maintenance)?;
-    if optimization::recover_and_check_pending_locked(&maintenance)? {
-        let destination = pending_destination.ok_or_else(|| {
-            BackendError::NotFound(
-                "Game root is required to recover pending optimizations before Play".to_owned(),
-            )
-        })?;
-        optimization::recover_pending_at_root_locked(&maintenance, destination)?;
-    }
-    Ok(maintenance)
 }
 
 fn pz_process_identities(system: &System) -> Vec<ProcessIdentity> {
@@ -259,19 +243,6 @@ fn pz_process_identities(system: &System) -> Vec<ProcessIdentity> {
         .filter(|(_, process)| process.name().eq_ignore_ascii_case("ProjectZomboid64.exe"))
         .map(|(pid, process)| ProcessIdentity::new(pid.as_u32(), process.start_time()))
         .collect()
-}
-
-/// Folds a failed Steam bootstrap spawn into the launch error instead of discarding it.
-pub(crate) fn launch_error_message(
-    launch: &std::io::Error,
-    bootstrap: Option<&std::io::Error>,
-) -> String {
-    match bootstrap {
-        Some(bootstrap) => {
-            format!("Failed to launch Steam/PZ: {launch} (starting Steam first also failed: {bootstrap})")
-        }
-        None => format!("Failed to launch Steam/PZ: {launch}"),
-    }
 }
 
 fn watch_session_end(

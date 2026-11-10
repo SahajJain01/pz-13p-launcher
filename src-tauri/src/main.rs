@@ -12,6 +12,7 @@ mod optimization;
 mod paths;
 mod roots;
 mod settings;
+mod steam;
 
 #[cfg(test)]
 mod configuration_tests;
