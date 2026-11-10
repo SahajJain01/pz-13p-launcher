@@ -185,23 +185,12 @@ pub(crate) fn optimization_status_at_root_locked(
     };
     validate_destination(&manifest, &root_identity(&destination)?)?;
     let source = pack.legacy_source_root();
-    let state = match inventory::inventory(&source) {
-        Ok(sources) if inventory::source_matches(&manifest, &sources) => {
-            if inventory::destination_matches(&manifest, &destination)? {
-                StatusKind::Applied
-            } else {
-                StatusKind::DestinationChanged
-            }
-        }
-        Ok(_) | Err(BackendError::NotFound(_)) => StatusKind::SourceChanged,
+    let source_matches = match inventory::inventory(&source) {
+        Ok(sources) => inventory::source_matches(&manifest, &sources),
+        Err(BackendError::NotFound(_)) => false,
         Err(error) => return Err(error),
     };
-    Ok(OptimizationStatus {
-        state,
-        files: manifest.entries.len() as u64,
-        destination_root: Some(manifest.destination_root),
-        available_allocations: Vec::new(),
-    })
+    applied_status(manifest, &destination, source_matches, Vec::new())
 }
 
 pub(crate) fn archive_status_locked(
@@ -238,9 +227,21 @@ pub(crate) fn archive_status_locked(
                 && Some(saved.allocation_gb) == allocation
                 && available_allocations.contains(&saved.allocation_gb)
         });
-    let state = if !matches {
+    applied_status(manifest, &destination, matches, available_allocations)
+}
+
+/// The status of an existing manifest, shared by production (archive) status and the
+/// directory-source test double so both map states identically (TG-1). The destination is
+/// hashed only when the source still matches.
+fn applied_status(
+    manifest: Manifest,
+    destination: &Path,
+    source_matches: bool,
+    available_allocations: Vec<u32>,
+) -> BackendResult<OptimizationStatus> {
+    let state = if !source_matches {
         StatusKind::SourceChanged
-    } else if inventory::destination_matches(&manifest, &destination)? {
+    } else if inventory::destination_matches(&manifest, destination)? {
         StatusKind::Applied
     } else {
         StatusKind::DestinationChanged
