@@ -360,3 +360,159 @@ pub(crate) fn available(workshop: &Path) -> BackendResult<Vec<u32>> {
         Err(error) => Err(error),
     }
 }
+
+// TG-2: the documented resource limits, proven at their boundaries with the production
+// constants. Entry counts use synthetic central directories; byte limits use declared sizes
+// (or a sparse file), so no test writes gigabytes.
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use std::fs::File;
+
+    fn pack(workshop: &Path) -> std::path::PathBuf {
+        let path = source_path(workshop);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        path
+    }
+
+    /// A ZIP64 directory with `actual` blank central headers that declares `declared` entries.
+    fn zip64_directory(declared: u64, actual: usize) -> Vec<u8> {
+        let mut data = Vec::with_capacity(actual * 46 + 98);
+        for _ in 0..actual {
+            let mut header = [0u8; 46];
+            header[..4].copy_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            data.extend(header);
+        }
+        let directory_size = data.len() as u64;
+        let mut end64 = [0u8; 56];
+        end64[..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        end64[4..12].copy_from_slice(&44u64.to_le_bytes());
+        end64[24..32].copy_from_slice(&declared.to_le_bytes());
+        end64[32..40].copy_from_slice(&declared.to_le_bytes());
+        end64[40..48].copy_from_slice(&directory_size.to_le_bytes());
+        data.extend(end64);
+        let mut locator = [0u8; 20];
+        locator[..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        locator[8..16].copy_from_slice(&directory_size.to_le_bytes());
+        locator[16..20].copy_from_slice(&1u32.to_le_bytes());
+        data.extend(locator);
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        end[8..20].fill(0xff);
+        data.extend(end);
+        data
+    }
+
+    fn check(bytes: &[u8]) -> BackendResult<crate::archive_limits::EndRecords> {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(bytes).unwrap();
+        crate::archive_limits::check(&mut file, MAX_ENTRIES as u64)
+    }
+
+    #[test]
+    fn entry_limit_accepts_exactly_max_entries_and_rejects_one_more() {
+        let max = MAX_ENTRIES as u64;
+        check(&zip64_directory(max, MAX_ENTRIES)).expect("exactly MAX_ENTRIES is within the limit");
+        let declared = check(&zip64_directory(max + 1, MAX_ENTRIES + 1)).unwrap_err();
+        assert!(
+            declared.to_string().contains("declared entry limit"),
+            "{declared}"
+        );
+        let actual = check(&zip64_directory(max, MAX_ENTRIES + 1)).unwrap_err();
+        assert!(
+            actual.to_string().contains("actual entry limit"),
+            "{actual}"
+        );
+    }
+
+    #[test]
+    fn bundle_open_rejects_an_archive_declaring_more_than_max_entries() {
+        let temp = tempfile::TempDir::new().unwrap();
+        fs::write(
+            pack(temp.path()),
+            zip64_directory(MAX_ENTRIES as u64 + 1, 1),
+        )
+        .unwrap();
+        let error = Bundle::open(temp.path()).err().unwrap();
+        assert!(matches!(error, BackendError::InvalidArchive(_)));
+        assert!(
+            error.to_string().contains("declared entry limit"),
+            "{error}"
+        );
+    }
+
+    /// Stored entries whose central-directory uncompressed sizes are rewritten to `sizes`.
+    /// The preset comes first so its one real byte counts towards the expanded total.
+    fn declared_size_archive(workshop: &Path, sizes: &[u32]) {
+        let path = pack(workshop);
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("Launcher/Allocation/8GB/ProjectZomboid64.json", stored)
+            .unwrap();
+        zip.write_all(b"8").unwrap();
+        for index in 0..sizes.len() {
+            zip.start_file(format!("Launcher/ProjectZomboid/big{index}"), stored)
+                .unwrap();
+        }
+        zip.finish().unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let mut remaining = sizes.iter();
+        let mut offset = 0;
+        while let Some(found) = bytes[offset..]
+            .windows(4)
+            .position(|value| value == [0x50, 0x4b, 0x01, 0x02])
+        {
+            let header = offset + found;
+            let name_len = u16::from_le_bytes([bytes[header + 28], bytes[header + 29]]) as usize;
+            let name = &bytes[header + 46..header + 46 + name_len];
+            if name.starts_with(b"Launcher/ProjectZomboid/big") {
+                let size = remaining.next().unwrap();
+                bytes[header + 24..header + 28].copy_from_slice(&size.to_le_bytes());
+            }
+            offset = header + 46;
+        }
+        assert!(remaining.next().is_none());
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn expanded_limit_accepts_exactly_32_gib_and_rejects_one_more_byte() {
+        // 8 x 0xF000_0000 + 0x7FFF_FFFF + the preset's 1 byte == 32 GiB exactly.
+        let mut sizes = vec![0xF000_0000u32; 8];
+        sizes.push(0x7FFF_FFFF);
+        let total = sizes.iter().map(|size| *size as u64).sum::<u64>() + 1;
+        assert_eq!(total, MAX_BYTES);
+
+        let at_limit = tempfile::TempDir::new().unwrap();
+        declared_size_archive(at_limit.path(), &sizes);
+        let bundle = Bundle::open(at_limit.path()).expect("exactly 32 GiB is within the limit");
+        // The declared sizes are fiction, so staging must still fail closed on verification.
+        assert!(bundle.stage(8).is_err());
+
+        *sizes.last_mut().unwrap() += 1;
+        let over = tempfile::TempDir::new().unwrap();
+        declared_size_archive(over.path(), &sizes);
+        let error = Bundle::open(over.path()).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("expanded contents exceed 32 GiB"),
+            "{error}"
+        );
+    }
+
+    // A sparse file costs no disk on Unix filesystems; NTFS would allocate it, so the
+    // Windows run relies on the same code path being exercised here.
+    #[cfg(unix)]
+    #[test]
+    fn compressed_limit_rejects_an_archive_larger_than_32_gib_before_reading_it() {
+        let temp = tempfile::TempDir::new().unwrap();
+        File::create(pack(temp.path()))
+            .unwrap()
+            .set_len(MAX_BYTES + 1)
+            .unwrap();
+        let error = Bundle::open(temp.path()).err().unwrap();
+        assert!(error.to_string().contains("32 GiB limit"), "{error}");
+    }
+}

@@ -321,3 +321,35 @@ fn play_preparation_reads_the_saved_agent_and_holds_the_lease() {
     drop(prepared);
     assert!(crate::lock::acquire_maintenance_lock(&workshop).is_ok());
 }
+
+// TG-2: with no saved preference the agent defaults off, so Play's argv omits both tokens.
+#[test]
+fn play_preparation_without_saved_settings_omits_the_agent_tokens() {
+    // Given: a pack with no preference entry
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let workshop = temp.path().join("workshop");
+    let config = temp.path().join("config");
+    fs::create_dir_all(&workshop).expect("workshop fixture should be created");
+    let pack = crate::paths::PackRoot::from_workshop(&workshop);
+
+    // When
+    let prepared = crate::launch::prepare_session(
+        &pack,
+        |root| crate::settings::read_at(&config, root),
+        || None,
+    )
+    .expect("Play should prepare");
+
+    // Then
+    assert_eq!(
+        prepared.settings,
+        crate::settings::LauncherSettings::default()
+    );
+    let arguments =
+        crate::steam::launch_args("108600", &prepared.cachedir, prepared.settings.use_agent);
+    assert_eq!(&arguments[..2], ["-applaunch", "108600"]);
+    assert!(arguments[2].starts_with("-cachedir="), "{arguments:?}");
+    assert!(!arguments
+        .iter()
+        .any(|argument| argument == "--" || argument == "-agentlib:zbNative"));
+}

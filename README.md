@@ -31,6 +31,26 @@
 
 > Windows only. Tested with Steam installs and Workshop ID 3487726294.
 
+## What's new in v0.4.2
+
+- **Installer:** v0.4.2 ships as an NSIS installer (`*-setup.exe`) only; the MSI and portable
+  exe are no longer produced. The NSIS installer does **not** upgrade an earlier install in
+  place: if you installed an earlier `.msi`, uninstall it first (Settings > Apps), then run the
+  setup; if you used the portable exe, delete it and use the installed launcher instead.
+  Preferences in `%APPDATA%\com.administrator.tauri-app` are kept either way.
+- **Waiting state:** if the game has not appeared two minutes after Play, the launcher shows
+  "Waiting for game..." instead of Ready and keeps Play and maintenance disabled until the
+  game starts and exits (see Safety and Maintenance).
+- **Visible errors:** failed Play, Download, Apply and Delete actions show one alert in the
+  main panel (or inside Settings while it is open). Cancelling a native Delete dialog is only
+  logged.
+- **Fail-closed recovery:** a pending optimization whose ownership file is missing no longer
+  deletes its backups. Status, Apply, Play, restore and both Delete actions refuse with a
+  message naming the kept backup folder and the manual recovery steps.
+- **Hardening:** a strict Content-Security-Policy, the unused opener plugin removed, Tauri 2.12,
+  "Project Zomboid is running" reported as its own error, and maintenance work moved off the
+  async runtime.
+
 ## Quick Start
 
 1) Subscribe to the 13th Pandemic Workshop mod (or click "Download" in the app).
@@ -44,7 +64,7 @@
 - Launches Project Zomboid through Steam with `-cachedir` pointing to the pseudo mod's Zomboid folder.
 - Provides an optional optimization step that syncs the workshop's performance files into the game install if needed.
 
-v0.4.1 is one configurable release. **Enable zbNative agent** is off by default and saved per Workshop installation. With it disabled, launch arguments are:
+v0.4.2 is one configurable release. **Enable zbNative agent** is off by default and saved per Workshop installation. With it disabled, launch arguments are:
 
 ```text
 -applaunch
@@ -137,9 +157,11 @@ rollback without pretending that Data was preserved or clearing it a second time
 Delete Data and Delete Everything require a native confirmation dialog;
 cancelling leaves the filesystem and native command state unchanged. Confirmation
 is enforced inside each native command, so direct IPC callers cannot bypass it and
-the React UI does not display a duplicate dialog. Unit tests exercise the extracted
-approve/cancel boundary; the platform dialog itself is covered by the installed
-Tauri plugin integration and requires interactive Windows QA.
+the React UI does not display a duplicate dialog. The dialog answer mints a
+`Confirmed` token that every destructive native entry point requires, so a command
+wrapper that skips the dialog does not compile. Unit tests cover the approve/cancel
+boundary and the token; the platform dialog itself is not exercised by automated
+tests and requires interactive Windows QA (see `docs/qa/windows-smoke-checklist.md`).
 
 Play holds the same OS maintenance lock from cachedir setup through process exit,
 and every native maintenance entry point also refuses while
@@ -191,8 +213,14 @@ The existing commands, payloads, and `pz-session-launched` /
 
 - Node.js (22.12+ when using Node/Vite) or [Bun](https://bun.sh/)
 - Rust 1.89+ (file-lock API), Cargo
-- Windows build tools (MSVC) and WebView2
+- Windows build tools (MSVC) and WebView2 to build and run the launcher
 - [Tauri CLI](https://tauri.app/) 2.x
+
+Linux is a supported **development and test** host: every automated gate below runs
+there (Windows-only code sits behind `cfg(windows)` with stubs). The launcher itself
+only targets Windows. For the Windows cross-check from Linux install
+[`cargo-xwin`](https://github.com/rust-cross/cargo-xwin), the
+`x86_64-pc-windows-msvc` Rust target, and LLVM 21 (`llvm-rc`, `lld`).
 
 ### Install dependencies
 
@@ -220,8 +248,9 @@ bun run tauri build  # or npm run tauri build
 ### Lint & Test
 
 ```bash
+export PATH=$HOME/.bun/bin:$PATH   # if Bun is installed per-user
 bun run lint         # or npm run lint
-bun x vitest run     # one-shot frontend tests
+bun run test:run     # one-shot frontend tests (same as bun x vitest run)
 bun run test         # Vitest watch mode; do not use Bun’s native test runner
 bun run build        # TypeScript and production frontend build
 bun install --frozen-lockfile # reproducible dependency verification
@@ -229,7 +258,17 @@ cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
 cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo check --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets   # expect 0 warnings
+
+# Windows cross-check from Linux (compiles cfg(windows) code; does not run it)
+PATH=/usr/lib/llvm-21/bin:$PATH cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
+PATH=/usr/lib/llvm-21/bin:$PATH cargo xwin clippy --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
 ```
+
+All of these run on Linux. Native tests use temporary fixtures only. Tests that need
+Windows (junctions/reparse points, drive-letter paths, the real-process guard) are
+compiled out on Linux and must be run with `cargo test` on a Windows machine; that and
+the GUI checks are listed in `docs/qa/windows-smoke-checklist.md`.
 
 The repository already includes the standard React/Vite/Vitest development
 tooling, so no React inspector package is added to `package.json` or `bun.lock`.
@@ -258,18 +297,20 @@ native files. It is not included in the production entry point.
 
 ## Release verification
 
-Commit both `bun.lock` and `src-tauri/Cargo.lock`. Before publishing, run the commands above plus `bun run tauri build`, browser layout/keyboard QA at 375/768/1280px, and Windows launcher/native-dialog smoke checks using temporary fixtures only. Run four independent read-only reviews (native safety, frontend integration, requirements/tests, release readiness) against the same source; reconcile findings and rebuild artifacts after fixes. Record commit, tag, artifact SHA-256 hashes, executed checks, and limitations. Do not claim browser or native-dialog QA from jsdom tests alone.
+Commit both `bun.lock` and `src-tauri/Cargo.lock`. Before publishing, run the commands above plus `bun run tauri build` (produces the NSIS installer), and work through `docs/qa/windows-smoke-checklist.md` (browser layout/keyboard QA at 375/768/1280px, WebView2/CSP, native dialogs, native Windows tests) using temporary fixtures only. Run four independent read-only reviews (native safety, frontend integration, requirements/tests, release readiness) against the same source; reconcile findings and rebuild artifacts after fixes. Record commit, tag, artifact SHA-256 hashes, executed checks, and limitations. Do not claim browser or native-dialog QA from jsdom tests alone.
 
 ## Troubleshooting
 
 - No RAM presets: check the exact archive path shown in Settings, update the Workshop item in Steam, then Refresh. The old loose ProjectZomboid folder and nested archive path are not Apply fallbacks. Native validation errors appear inline.
 - No extension rename or pre-extracted Launcher folder is required. Extraction uses private temporary staging. Launcher/maintenance.lock is concurrency bookkeeping, not proof of extraction.
 - Nested archives such as jre64.xml are not recursively unpacked; put expanded runtime files under Launcher/ProjectZomboid/jre64/. Do not include a common ProjectZomboid64.json alongside allocation presets: they collide at the Game destination.
-- v0.4.1 follows the distributor's folder screenshots. The actual new archive was unavailable during validation; tests use representative fixtures, not that payload.
+- The v0.4.x archive layout follows the distributor's folder screenshots. The actual new archive was unavailable during validation; tests use representative fixtures, not that payload.
 
 - "Mod not found" ? Click "Download" to open Steam; subscribe and wait for the download, then press "Refresh".
 - "Optimizations already applied" ? The optimization files in your game folder match the workshop versions. No action needed.
 - Steam not detected ? Make sure Steam is installed and has run at least once on this account.
+- Stuck on "Waiting for game..." ? Steam did not start the game. Fully exit Steam (tray icon > Exit), close and reopen the launcher, then press Play again.
+- Old version still listed after upgrading ? Uninstall the old MSI version from Settings > Apps; the NSIS installer does not replace it.
 
 ## Contributing
 

@@ -30,17 +30,6 @@
         "object-src": "'none'",
         "base-uri": "'self'",
         "form-action": "'none'"
-      },
-      "devCsp": {
-        "default-src": "'self'",
-        "script-src": "'self'",
-        "style-src": "'self' 'unsafe-inline'",
-        "img-src": "'self'",
-        "font-src": "'self'",
-        "connect-src": "'self' ipc: http://ipc.localhost ws://localhost:1420 ws://localhost:1421",
-        "object-src": "'none'",
-        "base-uri": "'self'",
-        "form-action": "'none'"
       }
     }
   },

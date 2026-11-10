@@ -536,24 +536,37 @@ fn pending_manifest_without_owner_keeps_backups_and_fails_closed() {
     convert_committed_to_pending(&workshop);
     fs::remove_file(launcher.join("optimizations.owner")).expect("owner sidecar should be removed");
     let backup = launcher.join("backup/ProjectZomboid/a.txt");
+    let data_file = workshop.join("mods/13thPandemic/Zomboid/Saves/x.bin");
+    write(&data_file, b"data");
 
-    // When
+    // When: every maintenance entry point that recovers pending state is tried
     let recovery = recover_pending_at_root(&workshop, &game);
     let status = optimization_status_at_root(&workshop, &game);
     let delete_data = delete_data_at_roots(&workshop, Some(&game));
+    let delete_everything = delete_everything_at_roots(&workshop, Some(&game));
+    let restore = crate::optimization::restore_to_root(&workshop, &game);
+    let apply = apply_to_root(&workshop, &game);
 
-    // Then
-    for result in [
-        recovery.map(|_| ()),
-        status.map(|_| ()),
-        delete_data.map(|_| ()),
+    // Then: all refuse with the same fail-closed error and nothing is mutated
+    for (name, result) in [
+        ("recover", recovery.map(|_| ())),
+        ("status", status.map(|_| ())),
+        ("delete data", delete_data.map(|_| ())),
+        ("delete everything", delete_everything.map(|_| ())),
+        ("restore", restore.map(|_| ())),
+        ("apply", apply.map(|_| ())),
     ] {
-        assert!(matches!(
-            result,
-            Err(crate::error::BackendError::InvalidManifest(ref message))
-                if message.contains("ownership sidecar is missing")
-        ));
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::BackendError::InvalidManifest(ref message))
+                    if message.contains("ownership sidecar is missing")
+            ),
+            "{name}: {result:?}"
+        );
     }
+    assert_eq!(fs::read(&data_file).expect("Data should survive"), b"data");
+    assert!(!launcher.join("delete-everything.json").exists());
     assert_eq!(
         fs::read(&backup).expect("backup should survive"),
         b"original"

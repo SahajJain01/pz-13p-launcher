@@ -162,6 +162,103 @@ fn source_hash_changes_require_cleanup_and_status_discovers_all_presets() {
     );
 }
 
+// TG-2: changing only the selected RAM allocation after Apply is a source change. Status
+// reports it, Apply refuses without touching Game, and reverting the choice is idempotent.
+#[test]
+fn allocation_change_after_apply_requires_restore_before_reapply() {
+    // Given: the archive applied with the 8 GB preset
+    let temp = TempDir::new().unwrap();
+    let workshop = temp.path().join("workshop");
+    let game = temp.path().join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("ProjectZomboid64.json"), b"vanilla").unwrap();
+    zip_fixture(&workshop, &[]);
+    let lock = lock::acquire_maintenance_lock(&workshop).unwrap();
+    optimization::apply_archive_locked(&lock, &game, Some(8)).unwrap();
+    let manifest = paths::PackRoot::from_workshop(&workshop)
+        .launcher_root()
+        .join("optimizations.json");
+    let manifest_bytes = fs::read(&manifest).unwrap();
+
+    // When: the user selects the 12 GB preset
+    let status = optimization::archive_status_locked(&lock, &game, Some(12)).unwrap();
+    let reapply = optimization::apply_archive_locked(&lock, &game, Some(12));
+
+    // Then
+    assert_eq!(status.state, optimization::StatusKind::SourceChanged);
+    assert!(matches!(
+        reapply,
+        Err(crate::error::BackendError::SourceChanged)
+    ));
+    assert_eq!(
+        fs::read(game.join("ProjectZomboid64.json")).unwrap(),
+        b"eight"
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+    assert_eq!(
+        optimization::archive_status_locked(&lock, &game, Some(8))
+            .unwrap()
+            .state,
+        optimization::StatusKind::Applied
+    );
+    assert!(
+        optimization::apply_archive_locked(&lock, &game, Some(8))
+            .unwrap()
+            .already
+    );
+}
+
+// TG-2: preferences live outside cleanup, so a corrupt preferences file neither blocks
+// Delete Data / Delete Everything nor is touched by them.
+#[test]
+fn cleanup_succeeds_and_leaves_corrupt_preferences_untouched() {
+    let temp = TempDir::new().unwrap();
+    let workshop = temp.path().join("workshop");
+    let config = temp.path().join("config");
+    let data = paths::PackRoot::from_workshop(&workshop).data_root();
+    fs::create_dir_all(&config).unwrap();
+    let preferences = config.join("launcher-settings.json");
+    fs::write(&preferences, b"broken").unwrap();
+    assert!(settings::read_at(&config, &workshop).is_err());
+    for delete_everything in [false, true] {
+        fs::create_dir_all(data.join("Saves")).unwrap();
+        fs::write(data.join("Saves/x.bin"), b"data").unwrap();
+        if delete_everything {
+            crate::maintenance::delete_everything_at_roots(&workshop, None).unwrap();
+        } else {
+            crate::maintenance::delete_data_at_root(&workshop).unwrap();
+        }
+        assert!(!data.join("Saves").exists());
+        assert_eq!(fs::read(&preferences).unwrap(), b"broken");
+    }
+}
+
+// TG-2: the settings key is case-insensitive on Windows, so differently cased spellings of
+// the same Workshop folder share one preference entry stored under the lower-case identity.
+#[cfg(windows)]
+#[test]
+fn preferences_identity_is_case_insensitive_on_windows() {
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    let workshop = temp.path().join("Workshop");
+    fs::create_dir_all(&workshop).unwrap();
+    let saved = settings::LauncherSettings {
+        use_agent: true,
+        allocation_gb: None,
+    };
+    settings::save_at(&config, &temp.path().join("WORKSHOP"), saved.clone(), &[]).unwrap();
+    assert_eq!(
+        settings::read_at(&config, &temp.path().join("workshop")).unwrap(),
+        saved
+    );
+    let stored = fs::read_to_string(config.join("launcher-settings.json")).unwrap();
+    let key = paths::root_identity(&workshop).unwrap().to_lowercase();
+    assert!(
+        stored.contains(&serde_json::to_string(&key).unwrap()),
+        "{stored}"
+    );
+}
+
 #[test]
 fn legacy_manifest_without_archive_metadata_remains_restorable() {
     let temp = TempDir::new().unwrap();
