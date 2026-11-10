@@ -25,6 +25,9 @@ mod sync;
 mod configuration_tests;
 #[cfg(test)]
 mod safety_tests;
+// Also compiled into build.rs (`#[path]`), which enforces it at build time.
+#[cfg(test)]
+mod updater_config;
 
 use cleanup::CleanupResult;
 use discovery::DetectResp;
@@ -414,6 +417,11 @@ async fn import_workshop(app_handle: tauri::AppHandle) -> CommandResult<ImportRe
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // Launcher self-update: the frontend checks, downloads and installs through the JS
+        // API (`updater:default`) and relaunches with `process:allow-restart`. Endpoint and
+        // public key come from tauri.conf.json (checked against distribution.json by build.rs).
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             auto_detect,
             open_workshop,

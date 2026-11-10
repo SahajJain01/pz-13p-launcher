@@ -16,6 +16,7 @@ export type NativeOperation =
   | "deleteData"
   | "deleteEverything"
   | "saveSettings"
+  | "launcherUpdate"
   | null;
 
 export type OptimizationStatus = {

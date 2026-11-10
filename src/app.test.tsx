@@ -21,6 +21,10 @@ const { listeners, listenMock } = vi.hoisted(() => {
 vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+// The launcher self-update plugins. By default no launcher update is published.
+const { checkMock, relaunchMock } = vi.hoisted(() => ({ checkMock: vi.fn(), relaunchMock: vi.fn() }));
+vi.mock("@tauri-apps/plugin-updater", () => ({ check: checkMock }));
+vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: relaunchMock }));
 
 const ROOT = "C:\\Users\\p\\AppData\\Local\\13thPandemic";
 const installedState = { installRoot: ROOT, defaultInstallRoot: ROOT, installedRelease: "r42", inProgress: false, legacyWorkshopPath: null } as const;
@@ -48,6 +52,10 @@ describe("App", () => {
       return Promise.resolve(() => { delete listeners[event]; });
     });
     for (const key of Object.keys(listeners)) delete listeners[key];
+    checkMock.mockReset();
+    checkMock.mockResolvedValue(null);
+    relaunchMock.mockReset();
+    relaunchMock.mockResolvedValue(undefined);
   });
 
   function mockReadyDetection(): void {
@@ -1893,5 +1901,191 @@ describe("App", () => {
     await openSettings();
     expect(logText()).toContain("Progress updates are unavailable: bridge down");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  describe("launcher self-update", () => {
+    type DownloadEvent = { event: "Started"; data: { contentLength?: number } } | { event: "Progress"; data: { chunkLength: number } } | { event: "Finished" };
+    function fakeUpdate(options: { download?: (onEvent: (event: DownloadEvent) => void) => Promise<void>; install?: () => Promise<void> } = {}) {
+      return {
+        version: "0.5.0",
+        currentVersion: "0.4.2",
+        download: vi.fn(options.download ?? (async (onEvent: (event: DownloadEvent) => void) => {
+          onEvent({ event: "Started", data: { contentLength: 4_000_000 } });
+          onEvent({ event: "Progress", data: { chunkLength: 4_000_000 } });
+          onEvent({ event: "Finished" });
+        })),
+        install: vi.fn(options.install ?? (() => Promise.resolve())),
+        close: vi.fn(() => Promise.resolve()),
+      };
+    }
+    const banner = () => screen.queryByRole("region", { name: "Launcher update" });
+
+    it("checks for a launcher update once, with a 10 s timeout, before any pack check", async () => {
+      const order: string[] = [];
+      checkMock.mockImplementation(() => { order.push("launcher-check"); return Promise.resolve(null); });
+      mockPack({ state: installedState, update: upToDate });
+      const pack = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation((command: string, payload: unknown) => { order.push(command); return pack(command, payload); });
+      render(<StrictMode><App /></StrictMode>);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      expect(checkMock).toHaveBeenCalledTimes(1);
+      expect(checkMock).toHaveBeenCalledWith({ timeout: 10_000 });
+      expect(order[0]).toBe("launcher-check");
+      expect(order.indexOf("get_install_state")).toBeGreaterThan(0);
+      expect(banner()).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTitle("Show Settings & Console"));
+      expect(logText()).toContain("The launcher is up to date.");
+    });
+
+    it("offers an available update without blocking the pack checks or Play", async () => {
+      checkMock.mockResolvedValue(fakeUpdate());
+      mockPack({ state: installedState, update: upToDate });
+      render(<App />);
+      const region = await screen.findByRole("region", { name: "Launcher update" });
+      expect(region).toHaveTextContent("Launcher update 0.5.0 available");
+      expect(within(region).getByRole("button", { name: "Update now" })).toBeEnabled();
+      expect(within(region).getByRole("button", { name: "Later" })).toBeEnabled();
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      expect(callsOf("check_pack_update")).toHaveLength(1);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("Update now shows download progress, installs, relaunches and locks Play meanwhile", async () => {
+      const download = deferred<void>();
+      let emit: (event: DownloadEvent) => void = () => undefined;
+      const update = fakeUpdate({ download: onEvent => { emit = onEvent; return download.promise; } });
+      checkMock.mockResolvedValue(update);
+      mockPack({ state: installedState, update: upToDate });
+      render(<App />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      const updateNow = within(banner()!).getByRole("button", { name: "Update now" });
+      updateNow.focus();
+      fireEvent.click(updateNow);
+      act(() => { emit({ event: "Started", data: { contentLength: 4_000_000 } }); emit({ event: "Progress", data: { chunkLength: 1_000_000 } }); });
+      const bar = within(banner()!).getByRole("progressbar", { name: "Launcher update 0.5.0" });
+      expect(bar).toHaveAttribute("aria-valuenow", "25");
+      expect(banner()).toHaveTextContent("Downloading 1.0 MB of 4.0 MB");
+      // The pressed button stays mounted and focused, announced busy.
+      const busy = within(banner()!).getByRole("button", { name: "Updating…" });
+      expectBusyLocked(busy);
+      expect(busy).toHaveFocus();
+      expect(within(banner()!).queryByRole("button", { name: "Later" })).not.toBeInTheDocument();
+      // No Play (or any pack operation) while the launcher updates.
+      expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
+      await act(async () => { download.resolve(); });
+      await waitFor(() => expect(relaunchMock).toHaveBeenCalledTimes(1));
+      expect(update.install).toHaveBeenCalledTimes(1);
+      expect(update.download.mock.invocationCallOrder[0]).toBeLessThan(update.install.mock.invocationCallOrder[0]);
+      expect(update.install.mock.invocationCallOrder[0]).toBeLessThan(relaunchMock.mock.invocationCallOrder[0]);
+      expect(callsOf("play")).toHaveLength(0);
+    });
+
+    it("a failed install alerts, keeps the offer and leaves Play available", async () => {
+      const update = fakeUpdate({ install: () => Promise.reject("signature mismatch") });
+      checkMock.mockResolvedValue(update);
+      mockPack({ state: installedState, update: upToDate });
+      render(<App />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      fireEvent.click(within(banner()!).getByRole("button", { name: "Update now" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Launcher update failed: signature mismatch");
+      expect(relaunchMock).not.toHaveBeenCalled();
+      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+      expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
+    });
+
+    it("Later dismisses the offer for this session and releases the update", async () => {
+      const update = fakeUpdate();
+      checkMock.mockResolvedValue(update);
+      mockPack({ state: installedState, update: upToDate });
+      render(<App />);
+      fireEvent.click(within(await screen.findByRole("region", { name: "Launcher update" })).getByRole("button", { name: "Later" }));
+      expect(banner()).not.toBeInTheDocument();
+      expect(update.close).toHaveBeenCalledTimes(1);
+      expect(update.download).not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    });
+
+    it("a failed check is a log line only: no alert, pack checks and Play continue", async () => {
+      checkMock.mockRejectedValue("Could not fetch a valid release JSON from the remote");
+      mockPack({ state: installedState, update: upToDate });
+      render(<App />);
+      await openSettings();
+      expect(logText()).toContain("Launcher update check failed (skipped): Could not fetch a valid release JSON from the remote");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(banner()).not.toBeInTheDocument();
+      expect(callsOf("check_pack_update")).toHaveLength(1);
+    });
+
+    it("offline: the check is skipped silently with a log line", async () => {
+      const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      try {
+        checkMock.mockRejectedValue(new Error("error sending request"));
+        mockPack({ state: installedState, update: offlineUpdate });
+        render(<App />);
+        await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+        fireEvent.click(screen.getByTitle("Show Settings & Console"));
+        expect(logText()).toContain("Launcher update check skipped: offline.");
+        expect(logText()).not.toContain("error sending request");
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      } finally {
+        online.mockRestore();
+      }
+    });
+
+    it("a check that never answers is abandoned after 10 s and the pack checks run", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const late = deferred<ReturnType<typeof fakeUpdate> | null>();
+        checkMock.mockReturnValue(late.promise);
+        mockPack({ state: installedState, update: upToDate });
+        render(<App />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+        expect(callsOf("get_install_state")).toHaveLength(0);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+        await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        // A late answer is released, never offered.
+        const update = fakeUpdate();
+        await act(async () => { late.resolve(update); });
+        await waitFor(() => expect(update.close).toHaveBeenCalledTimes(1));
+        expect(banner()).not.toBeInTheDocument();
+        fireEvent.click(screen.getByTitle("Show Settings & Console"));
+        expect(logText()).toContain("Launcher update check timed out; skipped.");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("refuses to self-update while a game session is active", async () => {
+      checkMock.mockResolvedValue(fakeUpdate());
+      mockPack({ state: installedState, update: upToDate });
+      render(<App />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Play" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Playing..." })).toBeInTheDocument());
+      expect(banner()).toHaveTextContent("Close Project Zomboid first: the launcher restarts to update.");
+      expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeDisabled();
+      act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: false } }));
+      expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeDisabled();
+      act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
+      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+    });
+
+    it("refuses to self-update while a pack operation runs", async () => {
+      const sync = deferred<unknown>();
+      const update = fakeUpdate();
+      checkMock.mockResolvedValue(update);
+      mockPack({ state: installedState, update: behind, overrides: { sync_pack: () => sync.promise } });
+      render(<App />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Update" }));
+      await waitFor(() => expect(banner()).toHaveTextContent("Available when the modpack operation finishes."));
+      const updateNow = within(banner()!).getByRole("button", { name: "Update now" });
+      expect(updateNow).toBeDisabled();
+      fireEvent.click(updateNow);
+      expect(update.download).not.toHaveBeenCalled();
+      await act(async () => { sync.resolve({ release: "r43", downloadedBytes: 1, files: 1 }); });
+      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+    });
   });
 });
