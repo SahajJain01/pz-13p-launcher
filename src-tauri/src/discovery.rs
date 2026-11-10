@@ -2,7 +2,6 @@ use std::{fs, path::PathBuf};
 
 use regex::Regex;
 use serde::Serialize;
-use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
 use crate::error::{BackendError, BackendResult};
 
@@ -34,10 +33,20 @@ pub(crate) struct DetectResp {
     pub(crate) workshop_path: String,
 }
 
+#[cfg(windows)]
 pub(crate) fn steam_root_from_registry() -> Option<String> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let steam = hkcu.open_subkey("Software\\Valve\\Steam").ok()?;
     steam.get_value::<String, _>("SteamPath").ok()
+}
+
+/// The Steam registry only exists on Windows, the sole production target. Other hosts (the Linux
+/// development shell) have no registry, so discovery falls back to the conventional default.
+#[cfg(not(windows))]
+pub(crate) fn steam_root_from_registry() -> Option<String> {
+    None
 }
 
 pub(crate) fn steam_root() -> String {

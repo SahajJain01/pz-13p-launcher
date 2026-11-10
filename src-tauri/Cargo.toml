@@ -28,11 +28,13 @@ sha2 = "0.10"
 
 # Added for mod launcher functionality
 regex = "1"
-winreg = "0.52"
 open = "5"
 
 tempfile = "3"
 zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
 
 [target.'cfg(windows)'.dev-dependencies]
 junction = { version = "=2.0.0", default-features = false }

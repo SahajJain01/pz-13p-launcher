@@ -4,10 +4,22 @@ use crate::paths::NormalizedRelativePath;
 fn manifest_relative_paths_reject_traversal_and_absolute_inputs() {
     // Given / When
     let traversal = NormalizedRelativePath::parse("../outside.txt");
-    let absolute = NormalizedRelativePath::parse(r"C:\outside.txt");
+    let rooted = NormalizedRelativePath::parse("/outside.txt");
 
     // Then
     assert!(traversal.is_err());
+    assert!(rooted.is_err());
+}
+
+// Drive-letter paths are only absolute under Windows path semantics; on other hosts
+// `C:\outside.txt` is a single relative file name, so this check is Windows-only.
+#[cfg(windows)]
+#[test]
+fn manifest_relative_paths_reject_windows_drive_absolute_inputs() {
+    // Given / When
+    let absolute = NormalizedRelativePath::parse(r"C:\outside.txt");
+
+    // Then
     assert!(absolute.is_err());
 }
 
