@@ -6,13 +6,17 @@
 //! into place; the index is written; `installed.json` is rewritten last without
 //! `in_progress`. Every step goes to `journal.log`.
 //!
-//! An interrupted commit resumes by planning again from disk against the same target: done
-//! deletes are gone, placed files already match, so replaying is idempotent. Staged blobs are
+//! An interrupted commit resumes by planning again from disk against the same target (or a
+//! newer one, planned against every interrupted target's manifest as well): done deletes are
+//! gone, placed files already match, so replaying is idempotent. Folders emptied by deletes
+//! that ran before the crash are pruned on the resumed run. Every file, including an empty
+//! one, is moved into place by an atomic rename, so a crash never leaves a half-written or
+//! truncated file and an existing hard link is never written through. Staged blobs are
 //! renamed into their last destination only after every other path sharing that content has
 //! been copied, so a blob never disappears while a path still needs it.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -20,7 +24,7 @@ use std::{
 use pack_core::{fold_case, Mode, SyncPlan, EMPTY_SHA256};
 
 use super::{
-    fetch::Staging,
+    fetch::{flush_files, Staging},
     progress::{SyncPhase, Tracker},
     scan::{LocalScan, Stamp},
     state::{IndexEntry, InstalledState, LocalIndex, ReleaseRef, StateDir},
@@ -115,21 +119,46 @@ pub(super) struct Commit<'a> {
     pub(super) tracker: &'a Tracker<'a>,
     #[cfg(test)]
     pub(super) fail_after_placements: Option<u64>,
+    #[cfg(test)]
+    pub(super) fail_after_deletes: Option<u64>,
+}
+
+/// Everything one commit needs.
+pub(super) struct CommitJob<'a> {
+    pub(super) installed: &'a InstalledState,
+    pub(super) target: &'a ReleaseRef,
+    /// Interrupted earlier targets (other than `target`) still on disk; recorded so a crash
+    /// in this commit does not forget them.
+    pub(super) interrupted: Vec<ReleaseRef>,
+    pub(super) plan: &'a SyncPlan,
+    pub(super) scan: &'a LocalScan,
+    /// The scan's fresh index (moved in, updated with placements, written at the end).
+    pub(super) index: LocalIndex,
+    pub(super) conflicts: &'a Conflicts,
+    /// Manifest paths whose emptied ancestor folders are pruned after the deletes.
+    pub(super) prune_dirs: &'a [String],
 }
 
 impl Commit<'_> {
-    pub(super) fn run(
-        &self,
-        installed: &InstalledState,
-        target: &ReleaseRef,
-        plan: &SyncPlan,
-        scan: &LocalScan,
-        conflicts: &Conflicts,
-    ) -> BackendResult<(CommitStats, LocalIndex)> {
+    pub(super) fn run(&self, job: CommitJob<'_>) -> BackendResult<CommitStats> {
+        let CommitJob {
+            installed,
+            target,
+            interrupted,
+            plan,
+            scan,
+            mut index,
+            conflicts,
+            prune_dirs,
+        } = job;
         let root = self.pack.root();
         let mut stats = CommitStats::default();
-        let mut journalled = installed.clone();
-        journalled.in_progress = Some(target.clone());
+        let journalled = InstalledState {
+            format: installed.format,
+            release: installed.release.clone(),
+            in_progress: Some(target.clone()),
+            interrupted,
+        };
         self.state.write_installed(&journalled)?;
         let mut journal = self.state.open_journal()?;
         journal.record("begin", &target.release)?;
@@ -141,7 +170,6 @@ impl Commit<'_> {
             .start(SyncPhase::Installing, plan.write_bytes(), total_files);
 
         // 1. Deletes (and directories blocking new files) before anything moves in.
-        let mut index = scan.index.clone();
         for path in &plan.deletes {
             let location = self.pack.manifest_file(path)?;
             let unchanged = fs::symlink_metadata(&location)
@@ -157,8 +185,15 @@ impl Commit<'_> {
             }
             index.files.remove(path);
             self.tracker.advance(0, 1);
+            #[cfg(test)]
+            if self.fail_after_deletes == Some(stats.deleted_files + stats.kept_files) {
+                journal.sync()?;
+                return Err(BackendError::InvalidPath(
+                    "injected commit failure during deletes".to_owned(),
+                ));
+            }
         }
-        prune_emptied_dirs(self.pack, &plan.deletes);
+        prune_emptied_dirs(self.pack, prune_dirs);
         for directory in &conflicts.blocking_dirs {
             remove_empty_tree(root, &self.pack.manifest_file(directory)?)?;
             journal.record("remove-dir", directory)?;
@@ -168,6 +203,11 @@ impl Commit<'_> {
         // 2. Move staged content into place.
         #[cfg(test)]
         let mut placed_count = 0_u64;
+        // Parent folders already created and checked in this commit; the rename itself still
+        // re-checks every component of its destination.
+        let mut ensured: HashSet<PathBuf> = HashSet::new();
+        // Copies of shared content (not flushed one by one; see below).
+        let mut copied: Vec<PathBuf> = Vec::new();
         for placement in &placements {
             let targets: Vec<&(String, Mode)> = placement
                 .paths
@@ -188,19 +228,20 @@ impl Commit<'_> {
                 }
                 let destination = self.pack.manifest_file(path)?;
                 if let Some(parent) = destination.parent() {
-                    create_dir_all_no_reparse(root, parent)?;
+                    if !ensured.contains(parent) {
+                        create_dir_all_no_reparse(root, parent)?;
+                        ensured.insert(parent.to_path_buf());
+                    }
                 }
                 if placement.size == 0 {
-                    let file = open_write_no_reparse(root, &destination, false)?;
-                    file.sync_all().map_err(|error| {
-                        BackendError::io("create empty file", &destination, error)
-                    })?;
+                    self.place_empty(&destination)?;
                 } else {
                     let staged = self.staging.blob(&placement.sha256);
                     if at + 1 == targets.len() {
                         rename_file_no_reparse(root, &staged, &destination)?;
                     } else {
                         self.copy_into_place(&staged, &destination, &placement.sha256)?;
+                        copied.push(destination.clone());
                     }
                 }
                 journal.record("place", path)?;
@@ -223,6 +264,9 @@ impl Commit<'_> {
         }
         journal.record("placed", &target.release)?;
         journal.sync()?;
+        // Staged blobs were flushed before the commit; copies are flushed here, in parallel,
+        // before the index vouches for them.
+        flush_files(root, &copied, &std::sync::atomic::AtomicBool::new(false))?;
 
         // 3. Index, then installed.json last.
         self.state.write_index(&index)?;
@@ -230,11 +274,25 @@ impl Commit<'_> {
             format: 1,
             release: Some(target.clone()),
             in_progress: None,
+            interrupted: Vec::new(),
         };
         self.state.write_installed(&finished)?;
         drop(journal);
         self.state.remove_journal()?;
-        Ok((stats, index))
+        Ok(stats)
+    }
+
+    /// Creates an empty file in staging and renames it into place (atomic, and never
+    /// truncates through a hard link the way an in-place truncate would). There is no data
+    /// to flush.
+    fn place_empty(&self, destination: &Path) -> BackendResult<()> {
+        let root = self.pack.root();
+        let temp = self
+            .staging
+            .dir
+            .join(format!("{EMPTY_SHA256}.empty.{}.part", std::process::id()));
+        drop(open_write_no_reparse(root, &temp, false)?);
+        rename_file_no_reparse(root, &temp, destination)
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -258,7 +316,6 @@ impl Commit<'_> {
         let mut source = open_read_no_reparse_for(root, staged, "read staged file")?;
         let mut target = open_write_no_reparse(root, &temp, false)?;
         io::copy(&mut source, &mut target)
-            .and_then(|_| target.sync_all())
             .map_err(|error| BackendError::io("copy staged file", &temp, error))?;
         drop(target);
         rename_file_no_reparse(root, &temp, destination)

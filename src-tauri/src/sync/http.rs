@@ -3,7 +3,7 @@
 
 use std::{
     io::{self, Read},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ureq::{
@@ -16,12 +16,17 @@ use crate::error::{BackendError, BackendResult};
 const MAX_REDIRECTS: usize = 5;
 
 /// Request timeouts. `read` is per socket read, so a large range keeps going as long as bytes
-/// keep arriving; there is deliberately no whole-body deadline.
+/// keep arriving; there is deliberately no whole-body deadline. Instead a throughput watchdog
+/// aborts a body that delivers fewer than `stall_min_bytes` in any `stall_window` (a server
+/// dripping one byte just inside the read timeout would otherwise hold a worker forever); the
+/// abort is transient, so the range is retried and resumes at the first unstaged blob.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct HttpTimeouts {
     pub(crate) connect: Duration,
     pub(crate) response: Duration,
     pub(crate) read: Duration,
+    pub(crate) stall_window: Duration,
+    pub(crate) stall_min_bytes: u64,
 }
 
 impl Default for HttpTimeouts {
@@ -30,7 +35,53 @@ impl Default for HttpTimeouts {
             connect: Duration::from_secs(15),
             response: Duration::from_secs(30),
             read: Duration::from_secs(30),
+            stall_window: Duration::from_secs(60),
+            stall_min_bytes: 16 * 1024,
         }
+    }
+}
+
+/// The minimum-throughput watchdog (see [`HttpTimeouts`]) around a response body.
+struct Watchdog<R> {
+    inner: R,
+    window: Duration,
+    min_bytes: u64,
+    window_start: Instant,
+    window_bytes: u64,
+}
+
+impl<R: Read> Watchdog<R> {
+    fn new(inner: R, timeouts: &HttpTimeouts) -> Self {
+        Self {
+            inner,
+            window: timeouts.stall_window,
+            min_bytes: timeouts.stall_min_bytes,
+            window_start: Instant::now(),
+            window_bytes: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for Watchdog<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.window_bytes = self.window_bytes.saturating_add(read as u64);
+        if self.window_start.elapsed() >= self.window {
+            if self.window_bytes < self.min_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "download stalled: {} bytes in {} s (minimum {})",
+                        self.window_bytes,
+                        self.window.as_secs_f64(),
+                        self.min_bytes
+                    ),
+                ));
+            }
+            self.window_start = Instant::now();
+            self.window_bytes = 0;
+        }
+        Ok(read)
     }
 }
 
@@ -127,11 +178,12 @@ impl BaseUrl {
 pub(super) struct HttpClient {
     agent: Agent,
     base: BaseUrl,
+    timeouts: HttpTimeouts,
 }
 
 /// An open `206`/`200` response body of exactly the requested length.
 pub(super) struct RangeBody {
-    reader: ureq::BodyReader<'static>,
+    reader: Watchdog<ureq::BodyReader<'static>>,
     remaining: u64,
 }
 
@@ -156,27 +208,58 @@ impl Read for RangeBody {
 }
 
 impl RangeBody {
-    /// After all requested bytes were consumed, the server must not send more.
-    pub(super) fn finish(mut self) -> BackendResult<()> {
+    /// After all requested bytes were consumed, the server must not send more. Extra bytes
+    /// are a protocol violation (not retried); a transport error here is transient.
+    pub(super) fn finish(mut self) -> Result<(), FetchError> {
         if self.remaining != 0 {
-            return Err(BackendError::Network(format!(
+            return Err(FetchError::Transient(BackendError::Network(format!(
                 "range body has {} unread bytes",
                 self.remaining
-            )));
+            ))));
         }
         let mut extra = [0_u8; 1];
-        match self.reader.read(&mut extra) {
+        match self.reader.inner.read(&mut extra) {
             Ok(0) => Ok(()),
-            Ok(_) => Err(BackendError::Network(
+            Ok(_) => Err(FetchError::Fatal(BackendError::Network(
                 "server sent more bytes than requested".to_owned(),
-            )),
-            Err(error) => Err(network(error)),
+            ))),
+            Err(error) => Err(FetchError::Transient(network(error))),
         }
     }
 }
 
 fn network(error: impl std::fmt::Display) -> BackendError {
     BackendError::Network(error.to_string())
+}
+
+/// Request errors retrying cannot fix: TLS/certificate failures and malformed requests.
+/// Connection, DNS and timeout failures stay transient.
+fn classify_call_error(url: &str, error: ureq::Error) -> FetchError {
+    let fatal = match &error {
+        ureq::Error::Tls(_)
+        | ureq::Error::Rustls(_)
+        | ureq::Error::Pem(_)
+        | ureq::Error::TlsRequired
+        | ureq::Error::BadUri(_)
+        | ureq::Error::Http(_)
+        | ureq::Error::RequireHttpsOnly(_)
+        | ureq::Error::LargeResponseHeader(..)
+        | ureq::Error::TooManyRedirects
+        | ureq::Error::RedirectFailed
+        | ureq::Error::BodyExceedsLimit(_) => true,
+        // A rustls handshake failure (for example an untrusted certificate) arrives wrapped in
+        // an I/O error.
+        ureq::Error::Io(io_error) => io_error
+            .get_ref()
+            .is_some_and(|inner| inner.downcast_ref::<rustls::Error>().is_some()),
+        _ => false,
+    };
+    let error = network(format!("{url}: {error}"));
+    if fatal {
+        FetchError::Fatal(error)
+    } else {
+        FetchError::Transient(error)
+    }
 }
 
 impl HttpClient {
@@ -192,6 +275,7 @@ impl HttpClient {
         Self {
             agent: config.into(),
             base,
+            timeouts,
         }
     }
 
@@ -209,7 +293,7 @@ impl HttpClient {
             }
             let response = request
                 .call()
-                .map_err(|error| FetchError::Transient(network(format!("{url}: {error}"))))?;
+                .map_err(|error| classify_call_error(&url, error))?;
             let status = response.status();
             if status.is_redirection() {
                 let location = response
@@ -267,12 +351,16 @@ impl HttpClient {
                 "{object_path} is larger than {limit} bytes"
             ))));
         }
+        // The limit is enforced here (over-limit is fatal); ureq's own limit would surface as
+        // an I/O error indistinguishable from a dropped connection.
         let mut bytes = Vec::new();
-        response
+        let reader = response
             .into_body()
             .into_with_config()
-            .limit(limit.saturating_add(1))
-            .reader()
+            .limit(u64::MAX)
+            .reader();
+        Watchdog::new(reader, &self.timeouts)
+            .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|error| FetchError::Transient(network(format!("{object_path}: {error}"))))?;
         if bytes.len() as u64 > limit {
@@ -341,7 +429,14 @@ impl HttpClient {
             ))));
         }
         Ok(RangeBody {
-            reader: response.into_body().into_with_config().reader(),
+            reader: Watchdog::new(
+                response
+                    .into_body()
+                    .into_with_config()
+                    .limit(u64::MAX)
+                    .reader(),
+                &self.timeouts,
+            ),
             remaining: wanted,
         })
     }
@@ -357,7 +452,35 @@ fn content_length(response: &ureq::http::Response<Body>) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::BaseUrl;
+    use super::{classify_call_error, BaseUrl, FetchError};
+
+    #[test]
+    fn tls_and_certificate_errors_are_not_retried() {
+        let certificate = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        for error in [
+            ureq::Error::Io(certificate),
+            ureq::Error::Tls("handshake"),
+            ureq::Error::BodyExceedsLimit(10),
+        ] {
+            assert!(matches!(
+                classify_call_error("u", error),
+                FetchError::Fatal(_)
+            ));
+        }
+        for error in [
+            ureq::Error::ConnectionFailed,
+            ureq::Error::HostNotFound,
+            ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            assert!(matches!(
+                classify_call_error("u", error),
+                FetchError::Transient(_)
+            ));
+        }
+    }
 
     #[test]
     fn base_url_requires_https_except_loopback() {

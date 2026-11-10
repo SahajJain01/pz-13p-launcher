@@ -1,13 +1,21 @@
 //! Downloads planned ranges into `<root>/.pack/staging/<sha256>`.
 //!
 //! Each range is streamed: gap bytes are skipped, each blob is decompressed (bounded by its
-//! manifest size) straight into a `.part` file while being hashed, verified, fsynced and
-//! renamed to its content hash. Nothing is held in memory beyond I/O buffers, so the real
+//! manifest size) straight into a `.part` file while being hashed, verified and renamed to its
+//! content hash. Staged blobs are not fsynced one by one (a serial flush per blob made a
+//! 180k-file install take tens of minutes): staging is only trusted after re-hashing, and
+//! [`Staging::flush`] makes every blob a commit will place durable, in parallel, right before
+//! the commit. Nothing is held in memory beyond I/O buffers, so the real
 //! pack's 350 MB file costs no more RAM than a 1 KB one (review M-5).
 //!
 //! Up to `concurrency` ranges download at once. A failed range is retried with exponential
-//! backoff and resumes at the first blob not yet staged. Staged blobs survive restarts; one
-//! left by an earlier run is re-hashed before it is trusted.
+//! backoff (cancellable) and resumes at the first blob not yet staged; the retry budget resets
+//! whenever an attempt staged at least one blob, so a long range that keeps making progress
+//! through intermittent drops is not abandoned. Staged blobs survive restarts; one left by an
+//! earlier run is re-hashed before it is trusted.
+//!
+//! Cancellation and a failed peer worker are noticed on every read of a response body, so a
+//! large blob stops within one socket read instead of streaming to the end.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -27,16 +35,39 @@ use pack_core::{
 
 use super::{
     http::{FetchError, HttpClient, RangeBody},
-    progress::{check_cancel, SyncPhase, Tracker},
+    progress::{check_cancel, sleep_cancellable, SyncPhase, Tracker},
     state::read_dir_names,
 };
 use crate::{
     error::{BackendError, BackendResult},
     paths::{
-        open_read_no_reparse_for, open_write_no_reparse, remove_file_no_reparse,
-        rename_file_no_reparse,
+        ensure_existing_components_safe, open_read_no_reparse_for, open_write_no_reparse,
+        reject_open_handle_reparse, reject_reparse, remove_file_no_reparse, rename_file_no_reparse,
+        set_open_reparse_point,
     },
 };
+
+/// Parallel flushes in [`Staging::flush`]. Journaling file systems batch concurrent flushes
+/// into shared commits, so throughput scales with the number in flight (measured on ext4:
+/// 16 threads ~2,000 files/s, 64 threads ~7,700 files/s). The threads only wait on I/O, so
+/// they get small stacks.
+const FLUSH_THREADS: usize = 64;
+const FLUSH_STACK_BYTES: usize = 256 * 1024;
+
+/// Largest zstd window the decoder accepts (2^25 = 32 MiB). The publisher's level 19 uses a
+/// 2^23 window; the cap bounds what an unverified response can make each worker allocate
+/// before the hash check (zstd's default limit is 2^27 = 128 MiB). A frame needing more is
+/// rejected as a pack-integrity failure.
+pub(super) const ZSTD_WINDOW_LOG_MAX: u32 = 25;
+
+/// A streaming zstd decoder with the window cap applied.
+pub(super) fn blob_decoder<R: Read>(
+    reader: R,
+) -> io::Result<zstd::stream::read::Decoder<'static, io::BufReader<R>>> {
+    let mut decoder = zstd::stream::read::Decoder::new(reader)?;
+    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
+    Ok(decoder)
+}
 
 /// Retry policy for one range: `max_retries` retries after the first attempt, waiting
 /// `base_delay * 2^n` (capped at `max_delay`) in between.
@@ -80,18 +111,43 @@ impl Staging<'_> {
     pub(super) fn remove_partials(&self) -> BackendResult<()> {
         for name in read_dir_names(&self.dir)? {
             if name.ends_with(".part") {
-                remove_file_no_reparse(self.root, &self.dir.join(name))?;
+                self.remove_entry(&self.dir.join(name))?;
             }
         }
         Ok(())
     }
 
-    /// Removes everything staged (after a successful commit).
+    /// Removes everything staged (after a successful commit, or when already up to date).
     pub(super) fn purge(&self) -> BackendResult<()> {
         for name in read_dir_names(&self.dir)? {
-            remove_file_no_reparse(self.root, &self.dir.join(name))?;
+            self.remove_entry(&self.dir.join(name))?;
         }
         Ok(())
+    }
+
+    /// Flushes the staged blobs `sha256s` to disk (in parallel) so that renaming them into the
+    /// install tree can never leave a file whose data was lost in a power failure while the
+    /// index vouches for it.
+    pub(super) fn flush(&self, sha256s: &[&str], cancel: &AtomicBool) -> BackendResult<()> {
+        let paths: Vec<PathBuf> = sha256s.iter().map(|sha256| self.blob(sha256)).collect();
+        flush_files(self.root, &paths, cancel)
+    }
+
+    /// Removes one staging entry. Staging is launcher-owned, so a folder found where a blob
+    /// belongs (only possible through outside interference) is removed with its contents
+    /// rather than wedging every later sync; links and reparse points are still refused.
+    pub(super) fn remove_entry(&self, path: &Path) -> BackendResult<()> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {
+                reject_reparse(path)?;
+                crate::paths::reject_reparse_tree(path)?;
+                fs::remove_dir_all(path)
+                    .map_err(|error| BackendError::io("remove staging folder", path, error))
+            }
+            Ok(_) => remove_file_no_reparse(self.root, path).map(|_| ()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(BackendError::io("inspect", path, error)),
+        }
     }
 }
 
@@ -188,7 +244,7 @@ impl Fetcher<'_> {
                     let Some(range) = pending.get(at) else {
                         return;
                     };
-                    if let Err(error) = self.fetch_range(range, &shared) {
+                    if let Err(error) = self.fetch_range(range, &shared, &stop) {
                         failure
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner())
@@ -217,7 +273,7 @@ impl Fetcher<'_> {
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() && metadata.len() == fetch.size => {}
             Ok(_) => {
-                remove_file_no_reparse(self.staging.root, &path)?;
+                self.staging.remove_entry(&path)?;
                 return Ok(false);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -234,7 +290,12 @@ impl Fetcher<'_> {
         }
     }
 
-    fn fetch_range(&self, range: &FetchRange, shared: &Shared) -> BackendResult<()> {
+    fn fetch_range(
+        &self,
+        range: &FetchRange,
+        shared: &Shared,
+        stop: &AtomicBool,
+    ) -> BackendResult<()> {
         let pack_size = *self.pack_sizes.get(&range.pack).ok_or_else(|| {
             BackendError::PackIntegrity(format!(
                 "pack {} is not listed in the manifest",
@@ -252,30 +313,22 @@ impl Fetcher<'_> {
             let Some(span) = next_span(&remaining) else {
                 return Ok(());
             };
-            match self.fetch_span(&range.pack, pack_size, &span, shared) {
+            match self.fetch_span(&range.pack, pack_size, &span, shared, stop) {
                 Ok(()) => {}
                 Err(FetchError::Transient(error)) => {
+                    // Progress (a blob staged by this attempt) earns a fresh retry budget.
+                    if span.iter().any(|fetch| shared.is_staged(&fetch.sha256)) {
+                        retries = 0;
+                    }
                     retries += 1;
                     if retries > self.retry.max_retries {
                         return Err(error);
                     }
-                    self.sleep(self.retry.delay(retries))?;
+                    sleep_cancellable(self.retry.delay(retries), &[self.cancel, stop])?;
                 }
                 Err(FetchError::Fatal(error)) => return Err(error),
             }
         }
-    }
-
-    fn sleep(&self, delay: Duration) -> BackendResult<()> {
-        let step = Duration::from_millis(50);
-        let mut slept = Duration::ZERO;
-        while slept < delay {
-            check_cancel(self.cancel)?;
-            let chunk = step.min(delay - slept);
-            std::thread::sleep(chunk);
-            slept += chunk;
-        }
-        Ok(())
     }
 
     /// One HTTP request covering `span` (non-overlapping blobs sorted by offset).
@@ -285,6 +338,7 @@ impl Fetcher<'_> {
         pack_size: u64,
         span: &[&BlobFetch],
         shared: &Shared,
+        stop: &AtomicBool,
     ) -> Result<(), FetchError> {
         let (Some(first), Some(last)) = (span.first(), span.last()) else {
             return Ok(());
@@ -293,31 +347,36 @@ impl Fetcher<'_> {
         let end = last.blob.end();
         let object = pack_object_path(pack);
         let mut body = self.client.get_range(&object, start, end, pack_size)?;
+        let mut guarded = Guarded {
+            inner: &mut body,
+            flags: [self.cancel, stop],
+            failure: None,
+        };
         let mut position = start;
         for fetch in span {
             check_cancel(self.cancel)?;
             let gap = fetch.blob.offset - position;
-            let skipped = io::copy(&mut (&mut body).take(gap), &mut io::sink())
-                .map_err(|error| transient(&object, error))?;
+            let skipped = io::copy(&mut (&mut guarded).take(gap), &mut io::sink())
+                .map_err(|error| guarded.classify(&object, error))?;
             shared.downloaded.fetch_add(skipped, Ordering::SeqCst);
             if skipped != gap {
                 return Err(FetchError::Transient(BackendError::Network(format!(
                     "{object}: range body ended early"
                 ))));
             }
-            self.stage_blob(&object, &mut body, fetch, shared)?;
+            self.stage_blob(&object, &mut guarded, fetch, shared)?;
             shared
                 .downloaded
                 .fetch_add(fetch.blob.length, Ordering::SeqCst);
             position = fetch.blob.end();
         }
-        body.finish().map_err(FetchError::Transient)
+        body.finish()
     }
 
     fn stage_blob(
         &self,
         object: &str,
-        body: &mut RangeBody,
+        body: &mut Guarded<'_, &mut RangeBody>,
         fetch: &BlobFetch,
         shared: &Shared,
     ) -> Result<(), FetchError> {
@@ -345,29 +404,37 @@ impl Fetcher<'_> {
     fn decode_to(
         &self,
         object: &str,
-        body: &mut RangeBody,
+        body: &mut Guarded<'_, &mut RangeBody>,
         fetch: &BlobFetch,
         part: &Path,
     ) -> Result<(), FetchError> {
         let file = open_write_no_reparse(self.staging.root, part, false)?;
         let mut sink = HashingWriter {
-            inner: BufWriter::with_capacity(1 << 20, file),
+            // Sized to the blob: a 1 MiB buffer per tiny file costs an mmap/munmap each.
+            inner: BufWriter::with_capacity(
+                usize::try_from(fetch.size).map_or(1 << 20, |size| size.clamp(4096, 1 << 20)),
+                file,
+            ),
             hash: Sha256Stream::new(),
             failed: false,
         };
-        let mut source = TrackedReader {
-            inner: body.take(fetch.blob.length),
-            failed: false,
-        };
+        let mut source = (&mut *body).take(fetch.blob.length);
         let copied = match fetch.blob.codec {
             Codec::Raw => io::copy(&mut source, &mut sink),
-            Codec::Zstd => zstd::stream::read::Decoder::new(&mut source).and_then(|decoder| {
+            Codec::Zstd => blob_decoder(&mut source).and_then(|decoder| {
                 io::copy(&mut decoder.take(fetch.size.saturating_add(1)), &mut sink)
             }),
         };
-        let classify = |error: io::Error, source_failed: bool, sink_failed: bool| {
-            if source_failed {
-                transient(object, error)
+        // Stay aligned with the range even if a zstd frame ended before the stored length.
+        let drained = copied.map_err(|error| (error, sink.failed)).and_then(|_| {
+            io::copy(&mut source, &mut io::sink())
+                .map(|_| ())
+                .map_err(|error| (error, false))
+        });
+        let unread = source.limit();
+        if let Err((error, sink_failed)) = drained {
+            return Err(if body.failure.is_some() {
+                body.classify(object, error)
             } else if sink_failed {
                 FetchError::Fatal(BackendError::io("write staged file", part, error))
             } else {
@@ -375,22 +442,15 @@ impl Fetcher<'_> {
                     "{object}: blob {} cannot be decoded: {error}",
                     fetch.sha256
                 )))
-            }
-        };
-        if let Err(error) = copied {
-            return Err(classify(error, source.failed, sink.failed));
+            });
         }
-        // Stay aligned with the range even if a zstd frame ended before the stored length.
-        if let Err(error) = io::copy(&mut source, &mut io::sink()) {
-            return Err(classify(error, source.failed, false));
-        }
-        if source.inner.limit() != 0 {
+        if unread != 0 {
             return Err(FetchError::Transient(BackendError::Network(format!(
                 "{object}: range body ended early"
             ))));
         }
         let HashingWriter { inner, hash, .. } = sink;
-        let file = inner.into_inner().map_err(|error| {
+        let _file = inner.into_inner().map_err(|error| {
             FetchError::Fatal(BackendError::io(
                 "write staged file",
                 part,
@@ -404,13 +464,117 @@ impl Fetcher<'_> {
                 fetch.size, fetch.sha256
             ))));
         }
-        file.sync_all()
-            .map_err(|error| FetchError::Fatal(BackendError::io("flush staged file", part, error)))
+        Ok(())
     }
+}
+
+/// Flushes the regular files `paths` (below `root`) to disk, [`FLUSH_THREADS`] at a time.
+pub(super) fn flush_files(
+    root: &Path,
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> BackendResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let failure: Mutex<Option<BackendError>> = Mutex::new(None);
+    let stop = AtomicBool::new(false);
+    let spawned = std::thread::scope(|scope| {
+        for _ in 0..FLUSH_THREADS.min(paths.len()) {
+            std::thread::Builder::new()
+                .stack_size(FLUSH_STACK_BYTES)
+                .spawn_scoped(scope, || loop {
+                    if stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Some(path) = paths.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                        return;
+                    };
+                    if let Err(error) = flush_one(root, path) {
+                        failure
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .get_or_insert(error);
+                        stop.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                })?;
+        }
+        Ok::<(), io::Error>(())
+    });
+    // If a thread could not be spawned, the ones that did have finished: flush whatever is
+    // left on this thread.
+    if spawned.is_err() && !stop.load(Ordering::SeqCst) {
+        while let Some(path) = paths.get(next.fetch_add(1, Ordering::SeqCst)) {
+            check_cancel(cancel)?;
+            flush_one(root, path)?;
+        }
+    }
+    if let Some(error) = failure
+        .into_inner()
+        .unwrap_or_else(|poison| poison.into_inner())
+    {
+        return Err(error);
+    }
+    check_cancel(cancel)
+}
+
+fn flush_one(root: &Path, path: &Path) -> BackendResult<()> {
+    // Write access (no create, no truncate): Windows' FlushFileBuffers requires it.
+    ensure_existing_components_safe(root, path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    set_open_reparse_point(&mut options);
+    let file = options
+        .open(path)
+        .map_err(|error| BackendError::io("open file to flush", path, error))?;
+    reject_open_handle_reparse(&file, path)?;
+    file.sync_all()
+        .map_err(|error| BackendError::io("flush file", path, error))
 }
 
 fn transient(object: &str, error: io::Error) -> FetchError {
     FetchError::Transient(BackendError::Network(format!("{object}: {error}")))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadFailure {
+    /// The network side failed (connection, timeout, stall watchdog, short body).
+    Network,
+    /// The user cancelled or another worker failed; stop without retrying.
+    Aborted,
+}
+
+/// A response body that checks the cancel and stop flags before every read and remembers
+/// whether an error came from the network side (as opposed to decoding or writing).
+struct Guarded<'a, R: Read> {
+    inner: R,
+    flags: [&'a AtomicBool; 2],
+    failure: Option<ReadFailure>,
+}
+
+impl<R: Read> Guarded<'_, R> {
+    fn classify(&self, object: &str, error: io::Error) -> FetchError {
+        match self.failure {
+            // `Cancelled` from a stopped peer never wins: the peer's own error is recorded
+            // first (see `fetch_all`).
+            Some(ReadFailure::Aborted) => FetchError::Fatal(BackendError::Cancelled),
+            _ => transient(object, error),
+        }
+    }
+}
+
+impl<R: Read> Read for Guarded<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.flags.iter().any(|flag| flag.load(Ordering::SeqCst)) {
+            self.failure = Some(ReadFailure::Aborted);
+            return Err(io::Error::other("download aborted"));
+        }
+        self.inner
+            .read(buffer)
+            .inspect_err(|_| self.failure = Some(ReadFailure::Network))
+    }
 }
 
 /// The leading run of `remaining` blobs one request should cover: non-overlapping, sorted by
@@ -459,25 +623,36 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-/// Remembers whether an error came from the network side.
-struct TrackedReader<R: Read> {
-    inner: R,
-    failed: bool,
-}
-
-impl<R: Read> Read for TrackedReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buffer).inspect_err(|_| self.failed = true)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use pack_core::{BlobFetch, BlobRef, Codec};
 
-    use super::{next_span, RetrySettings};
+    use std::io::{Read, Write};
+
+    use super::{blob_decoder, next_span, RetrySettings, ZSTD_WINDOW_LOG_MAX};
+
+    fn decode(frame: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        blob_decoder(frame)?.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn zstd_windows_above_the_cap_are_refused() {
+        let data: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
+        // The publisher's codec (level 19, size known) stays within the cap.
+        let published = zstd::bulk::compress(&data, 19).unwrap();
+        assert_eq!(decode(&published).unwrap(), data);
+        // A frame declaring a larger window (no content size) is rejected before allocation.
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.include_contentsize(false).unwrap();
+        encoder.window_log(ZSTD_WINDOW_LOG_MAX + 1).unwrap();
+        encoder.write_all(&data).unwrap();
+        let oversized = encoder.finish().unwrap();
+        assert!(decode(&oversized).is_err());
+    }
 
     fn blob(offset: u64, length: u64) -> BlobFetch {
         BlobFetch {

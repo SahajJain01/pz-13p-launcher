@@ -121,3 +121,24 @@ pub(super) fn check_cancel(cancel: &AtomicBool) -> BackendResult<()> {
         Ok(())
     }
 }
+
+/// Sleeps `delay` (a retry backoff) in short steps, returning `Cancelled` as soon as any of
+/// `flags` is set (the user's cancel, or a peer worker's stop).
+pub(super) fn sleep_cancellable(
+    delay: std::time::Duration,
+    flags: &[&AtomicBool],
+) -> BackendResult<()> {
+    let step = std::time::Duration::from_millis(50);
+    let mut slept = std::time::Duration::ZERO;
+    loop {
+        if flags.iter().any(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(BackendError::Cancelled);
+        }
+        if slept >= delay {
+            return Ok(());
+        }
+        let chunk = step.min(delay - slept);
+        std::thread::sleep(chunk);
+        slept += chunk;
+    }
+}

@@ -48,6 +48,9 @@ pack-core = { path = "crates/pack-core" }
 # sent and range bodies arrive byte-exact (the sync engine also rejects any Content-Encoding).
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 zstd = { version = "0.13", default-features = false }
+# Only to recognise rustls handshake/certificate errors (not retried); the same version ureq
+# already pulls in, no features of its own.
+rustls = { version = "0.23", default-features = false }
 
 [dev-dependencies]
 # Range-serving HTTP server for the sync engine tests.

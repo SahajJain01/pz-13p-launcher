@@ -2,10 +2,11 @@
 //! commit journal.
 //!
 //! - `installed.json` names the fully installed release (with its `published_at`, for
-//!   downgrade protection) and, during a commit, the `in_progress` target. It is written
-//!   before the first mutation of a commit and rewritten last when the commit finishes.
+//!   downgrade protection) and, during a commit, the `in_progress` target plus any earlier
+//!   `interrupted` targets that commit superseded. It is written before the first mutation
+//!   of a commit and rewritten last (with neither) when the commit finishes.
 //! - `manifests/<manifest_sha256>.json.zst` holds the verified manifest bytes of the
-//!   installed and in-progress releases. They are re-verified on every load
+//!   installed, in-progress and interrupted releases. They are re-verified on every load
 //!   (`decode_manifest` hashes, bounds and validates them).
 //! - `index.json` caches `path -> (size, mtime, sha256)` so unchanged files are not re-hashed
 //!   on every start. It is only a cache: unreadable means empty.
@@ -60,6 +61,11 @@ pub(crate) struct InstalledState {
     pub(crate) release: Option<ReleaseRef>,
     /// The release a commit is moving to; set before the first mutation, cleared last.
     pub(crate) in_progress: Option<ReleaseRef>,
+    /// Earlier targets whose commits were interrupted and then superseded by a newer channel
+    /// release before finishing. Their files may be on disk, so the next commit plans
+    /// against their manifests too (they are never downloaded again). Usually empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) interrupted: Vec<ReleaseRef>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -196,11 +202,17 @@ impl StateDir {
     }
 
     pub(super) fn write_index(&self, index: &LocalIndex) -> BackendResult<()> {
-        let mut index = index.clone();
-        index.format = STATE_FORMAT;
-        let bytes = serde_json::to_vec(&index).map_err(|error| {
-            BackendError::PackIntegrity(format!("cannot serialize index: {error}"))
-        })?;
+        // Serialized by reference: the index can hold 180k entries.
+        #[derive(Serialize)]
+        struct IndexRef<'a> {
+            format: u32,
+            files: &'a BTreeMap<String, IndexEntry>,
+        }
+        let bytes = serde_json::to_vec(&IndexRef {
+            format: STATE_FORMAT,
+            files: &index.files,
+        })
+        .map_err(|error| BackendError::PackIntegrity(format!("cannot serialize index: {error}")))?;
         self.write_atomic(INDEX_FILE, &bytes)
     }
 

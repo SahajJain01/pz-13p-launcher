@@ -3774,6 +3774,7 @@ dependencies = [
  "open",
  "pack-core",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",

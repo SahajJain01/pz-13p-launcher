@@ -15,6 +15,18 @@
 //! at lock time and again right before the commit) and refuses after an interrupted Delete
 //! Everything.
 //!
+//! Root contract (for Task 4): `sync` never creates the install root. The caller validates the
+//! folder against the configured `installRoot` (absolute, not inside the Workshop/Game roots,
+//! no links) and creates it before calling `sync`; a missing root is `InvalidPath`.
+//!
+//! Interrupted commits: `installed.json` keeps the last complete release plus the targets
+//! whose commits were interrupted (`in_progress`, and `interrupted` for earlier ones that
+//! were superseded by a newer channel release). The next run plans the channel release
+//! against all of them at once: a file is deleted when it is unmodified relative to *any* of
+//! those manifests and absent from the target. Nothing from an abandoned release is ever
+//! downloaded again (its packs may have been pruned), so a half-applied update can never
+//! wedge the install.
+//!
 //! Tauri commands and the `pack-sync-progress` event are wired in Task 4; this module only
 //! exposes the Rust API below.
 
@@ -36,8 +48,9 @@ use std::{
 };
 
 use pack_core::{
-    channel_object_path, decode_manifest, limits::MAX_CHANNEL_JSON_BYTES,
-    limits::MAX_MANIFEST_JSON_BYTES, parse_channel, plan, Channel, ValidatedManifest, VerifyingKey,
+    channel_object_path, decode_manifest, fold_case, limits::MAX_CHANNEL_JSON_BYTES,
+    limits::MAX_MANIFEST_JSON_BYTES, parse_channel, plan, Channel, Mode, ValidatedManifest,
+    VerifyingKey,
 };
 
 pub(crate) use fetch::RetrySettings;
@@ -48,7 +61,7 @@ pub(crate) use progress::{NoProgress, SyncPhase, SyncProgress, SyncProgressRepor
 pub(crate) use state::{InstalledState, ReleaseRef};
 
 use self::{
-    commit::{precheck, Commit},
+    commit::{precheck, Commit, CommitJob},
     fetch::{Fetcher, Staging},
     http::{BaseUrl, HttpClient},
     progress::Tracker,
@@ -92,6 +105,13 @@ pub(crate) struct SyncConfig {
     /// Test hook: fail the commit after this many placements.
     #[cfg(test)]
     pub(crate) fail_after_placements: Option<u64>,
+    /// Test hook: fail the commit after this many deletes.
+    #[cfg(test)]
+    pub(crate) fail_after_deletes: Option<u64>,
+    /// Test hook: process names seen by the pre-commit GameRunning re-check (in addition to
+    /// the real process table), through the lock module's name check.
+    #[cfg(test)]
+    pub(crate) processes_before_commit: Option<Vec<String>>,
 }
 
 impl SyncConfig {
@@ -107,6 +127,10 @@ impl SyncConfig {
             timeouts: HttpTimeouts::default(),
             #[cfg(test)]
             fail_after_placements: None,
+            #[cfg(test)]
+            fail_after_deletes: None,
+            #[cfg(test)]
+            processes_before_commit: None,
         }
     }
 }
@@ -155,7 +179,7 @@ pub(crate) fn installed_release(root: &Path) -> BackendResult<Option<InstalledSt
 /// Fetches and verifies the channel only (no install-root access).
 pub(crate) fn fetch_channel(config: &SyncConfig) -> BackendResult<ChannelInfo> {
     let client = HttpClient::new(BaseUrl::parse(&config.base_url)?, config.timeouts);
-    let channel = fetch_channel_with(&client, config)?;
+    let channel = fetch_channel_with(&client, config, &AtomicBool::new(false))?;
     Ok(ChannelInfo {
         release: channel.release,
         published_at: channel.published_at,
@@ -163,7 +187,11 @@ pub(crate) fn fetch_channel(config: &SyncConfig) -> BackendResult<ChannelInfo> {
     })
 }
 
-fn fetch_channel_with(client: &HttpClient, config: &SyncConfig) -> BackendResult<Channel> {
+fn fetch_channel_with(
+    client: &HttpClient,
+    config: &SyncConfig,
+    cancel: &AtomicBool,
+) -> BackendResult<Channel> {
     let name = &config.channel;
     if name.is_empty()
         || !name
@@ -174,26 +202,33 @@ fn fetch_channel_with(client: &HttpClient, config: &SyncConfig) -> BackendResult
             "invalid channel name {name:?}"
         )));
     }
-    let bytes = with_retries(config, || {
+    let bytes = with_retries(config, cancel, || {
         client.get_small(&channel_object_path(name), MAX_CHANNEL_JSON_BYTES)
-    })?;
+    })
+    .map_err(http::FetchError::into_inner)?;
     parse_channel(&bytes, &config.public_key)
         .map_err(|error| BackendError::PackIntegrity(format!("channel {name} rejected: {error}")))
 }
 
+/// Retries transient failures with cancellable backoff. Keeps the classification, so callers
+/// can tell "still failing after retries" (transient) from "cannot succeed" (fatal);
+/// cancellation is `Fatal(Cancelled)`.
 fn with_retries<T>(
     config: &SyncConfig,
+    cancel: &AtomicBool,
     mut action: impl FnMut() -> Result<T, http::FetchError>,
-) -> BackendResult<T> {
+) -> Result<T, http::FetchError> {
     let mut retries = 0;
     loop {
+        progress::check_cancel(cancel).map_err(http::FetchError::Fatal)?;
         match action() {
             Ok(value) => return Ok(value),
             Err(http::FetchError::Transient(_)) if retries < config.retry.max_retries => {
                 retries += 1;
-                std::thread::sleep(config.retry.delay(retries));
+                progress::sleep_cancellable(config.retry.delay(retries), &[cancel])
+                    .map_err(http::FetchError::Fatal)?;
             }
-            Err(error) => return Err(error.into_inner()),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -252,7 +287,12 @@ fn check_downgrade(
             channel.published_at
         ))
     })?;
-    for local in installed.release.iter().chain(&installed.in_progress) {
+    for local in installed
+        .release
+        .iter()
+        .chain(&installed.in_progress)
+        .chain(&installed.interrupted)
+    {
         // An unreadable local time cannot prove a downgrade; the signed channel wins.
         if let Some(local_key) = published_key(&local.published_at) {
             if channel_key < local_key {
@@ -288,7 +328,7 @@ pub(crate) fn sync(
     cancel: &AtomicBool,
 ) -> BackendResult<SyncOutcome> {
     let base = BaseUrl::parse(&config.base_url)?;
-    prepare_root(root)?;
+    check_root(root)?;
     let lock = MaintenanceLock::acquire(root)?;
     ensure_no_interrupted_delete_locked(&lock)?;
     let pack = PackRoot::from_workshop(&long_path(lock.pack().root()));
@@ -307,9 +347,10 @@ pub(crate) fn sync(
     outcome
 }
 
-/// Creates the install root on first install (the folder the player chose, or the default
-/// under `%LOCALAPPDATA%`). Links on the way are refused by the lock's canonicalization.
-fn prepare_root(root: &Path) -> BackendResult<()> {
+/// The install root must be an existing absolute folder that is not itself a link (see the
+/// root contract in the module docs: the caller validates and creates it). Links further up
+/// are refused by the lock's canonicalization.
+fn check_root(root: &Path) -> BackendResult<()> {
     if !root.is_absolute() {
         return Err(BackendError::InvalidPath(format!(
             "{} is not an absolute install folder",
@@ -318,18 +359,25 @@ fn prepare_root(root: &Path) -> BackendResult<()> {
     }
     match fs::symlink_metadata(root) {
         Ok(_) => reject_reparse(root),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(root)
-            .map_err(|error| BackendError::io("create install folder", root, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
+            BackendError::InvalidPath(format!("install folder {} does not exist", root.display())),
+        ),
         Err(error) => Err(BackendError::io("inspect", root, error)),
     }
+}
+
+/// A release whose commit was interrupted, with its verified manifest.
+struct Partial {
+    release: ReleaseRef,
+    manifest: ValidatedManifest,
 }
 
 impl Engine<'_> {
     fn run(&self) -> BackendResult<SyncOutcome> {
         self.tracker.start(SyncPhase::Checking, 0, 0);
         progress::check_cancel(self.cancel)?;
-        let mut installed = self.state.load_installed()?.unwrap_or_default();
-        let channel = fetch_channel_with(&self.client, self.config)?;
+        let installed = self.state.load_installed()?.unwrap_or_default();
+        let channel = fetch_channel_with(&self.client, self.config, self.cancel)?;
         check_downgrade(&installed, &channel, self.config.allow_downgrade)?;
         let target = ReleaseRef {
             release: channel.release.clone(),
@@ -337,38 +385,40 @@ impl Engine<'_> {
             manifest_sha256: channel.manifest_sha256.clone(),
         };
 
-        let mut resumed = false;
-        if let Some(pending) = installed.in_progress.clone() {
-            resumed = true;
-            if pending.manifest_sha256 != target.manifest_sha256 {
-                // Finish the interrupted target first so files it already placed are owned by
-                // an installed manifest (and can be updated or deleted by the next release).
-                if let Ok(manifest) = self.manifest(&pending) {
-                    self.install(&installed, &pending, &manifest)?;
-                    installed = self.state.load_installed()?.unwrap_or_default();
-                }
+        // Interrupted targets other than the channel release (and the installed one).
+        let resumed = installed.in_progress.is_some() || !installed.interrupted.is_empty();
+        let mut partials: Vec<Partial> = Vec::new();
+        for release in installed.interrupted.iter().chain(&installed.in_progress) {
+            let duplicate = release.manifest_sha256 == target.manifest_sha256
+                || installed.release.as_ref().map(|r| &r.manifest_sha256)
+                    == Some(&release.manifest_sha256)
+                || partials
+                    .iter()
+                    .any(|p| p.release.manifest_sha256 == release.manifest_sha256);
+            if duplicate {
+                continue;
+            }
+            if let Some(manifest) = self.partial_manifest(release)? {
+                partials.push(Partial {
+                    release: release.clone(),
+                    manifest,
+                });
             }
         }
 
         let manifest = self.manifest(&target)?;
-        let mut outcome = self.install(&installed, &target, &manifest)?;
+        let mut outcome = self.install(&installed, &target, &manifest, &partials)?;
         outcome.resumed = resumed;
         self.tracker.start(SyncPhase::Done, 0, 0);
         Ok(outcome)
     }
 
-    /// The verified manifest for `release`, from `.pack/manifests` or the server.
-    fn manifest(&self, release: &ReleaseRef) -> BackendResult<ValidatedManifest> {
-        let bytes = match self.state.stored_manifest_bytes(&release.manifest_sha256)? {
-            Some(bytes) => bytes,
-            None => with_retries(self.config, || {
-                self.client.get_small(
-                    &pack_core::manifest_object_path(&release.release),
-                    MAX_MANIFEST_JSON_BYTES,
-                )
-            })?,
-        };
-        let manifest = decode_manifest(&bytes, &release.manifest_sha256).map_err(|error| {
+    fn decode_release(
+        &self,
+        bytes: &[u8],
+        release: &ReleaseRef,
+    ) -> BackendResult<ValidatedManifest> {
+        let manifest = decode_manifest(bytes, &release.manifest_sha256).map_err(|error| {
             BackendError::PackIntegrity(format!("manifest {} rejected: {error}", release.release))
         })?;
         if manifest.release != release.release {
@@ -377,9 +427,59 @@ impl Engine<'_> {
                 manifest.release, release.release
             )));
         }
+        Ok(manifest)
+    }
+
+    fn download_manifest(&self, release: &ReleaseRef) -> Result<Vec<u8>, http::FetchError> {
+        with_retries(self.config, self.cancel, || {
+            self.client.get_small(
+                &pack_core::manifest_object_path(&release.release),
+                MAX_MANIFEST_JSON_BYTES,
+            )
+        })
+    }
+
+    /// The verified manifest for `release`, from `.pack/manifests` (if it still verifies) or
+    /// the server; stored for later runs.
+    fn manifest(&self, release: &ReleaseRef) -> BackendResult<ValidatedManifest> {
+        if let Some(bytes) = self.state.stored_manifest_bytes(&release.manifest_sha256)? {
+            if let Ok(manifest) = self.decode_release(&bytes, release) {
+                return Ok(manifest);
+            }
+        }
+        let bytes = self
+            .download_manifest(release)
+            .map_err(http::FetchError::into_inner)?;
+        let manifest = self.decode_release(&bytes, release)?;
         self.state
             .store_manifest(&release.manifest_sha256, &bytes)?;
         Ok(manifest)
+    }
+
+    /// The manifest of an interrupted (abandoned) target: normally stored locally. If it is
+    /// gone and the server no longer has it (pruned, or it fails verification), the release
+    /// is dropped: its leftover files are then simply not deleted (the safe direction). A
+    /// transient network error fails the run instead, so a later retry still sees it.
+    fn partial_manifest(&self, release: &ReleaseRef) -> BackendResult<Option<ValidatedManifest>> {
+        if let Some(manifest) = self.state.load_manifest(release)? {
+            return Ok(Some(manifest));
+        }
+        let bytes = match self.download_manifest(release) {
+            Ok(bytes) => bytes,
+            Err(http::FetchError::Transient(error)) => return Err(error),
+            Err(http::FetchError::Fatal(BackendError::Cancelled)) => {
+                return Err(BackendError::Cancelled)
+            }
+            Err(http::FetchError::Fatal(_)) => return Ok(None),
+        };
+        match self.decode_release(&bytes, release) {
+            Ok(manifest) => {
+                self.state
+                    .store_manifest(&release.manifest_sha256, &bytes)?;
+                Ok(Some(manifest))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     fn install(
@@ -387,32 +487,65 @@ impl Engine<'_> {
         installed: &InstalledState,
         target: &ReleaseRef,
         new: &ValidatedManifest,
+        partials: &[Partial],
     ) -> BackendResult<SyncOutcome> {
         // The installed manifest steers deletes, so it must re-verify; if it cannot, nothing
         // is deleted (the safe direction).
-        let old = match &installed.release {
-            Some(release) => self.state.load_manifest(release)?,
+        // When the target is the installed release, its manifest was just verified: reuse it
+        // instead of decoding the same 180k entries twice.
+        let loaded;
+        let old: Option<&ValidatedManifest> = match &installed.release {
+            Some(release) if release.manifest_sha256 == target.manifest_sha256 => Some(new),
+            Some(release) => {
+                loaded = self.state.load_manifest(release)?;
+                loaded.as_ref()
+            }
             None => None,
         };
+        let olds: Vec<&ValidatedManifest> = old
+            .into_iter()
+            .chain(partials.iter().map(|partial| &partial.manifest))
+            .collect();
+        let kept: BTreeSet<String> = new.files.iter().map(|file| fold_case(&file.path)).collect();
         let paths: BTreeSet<&str> = new
             .files
             .iter()
-            .chain(old.iter().flat_map(|old| old.files.iter()))
+            .chain(olds.iter().flat_map(|old| old.files.iter()))
+            .map(|file| file.path.as_str())
+            .collect();
+        // Delete candidates are always re-hashed: an index hit is good enough to skip a
+        // download, never to destroy a file (a same-size edit with a preserved mtime).
+        let dropped: BTreeSet<&str> = olds
+            .iter()
+            .flat_map(|old| old.files.iter())
+            .filter(|file| file.mode == Mode::Managed && !kept.contains(&fold_case(&file.path)))
             .map(|file| file.path.as_str())
             .collect();
         let index = self.state.load_index();
         let use_index = self.config.mode == SyncMode::Normal;
-        let local = scan(
+        let mut local = scan(
             &self.pack,
             &paths,
+            &dropped,
             &index,
             use_index,
             &self.tracker,
             self.cancel,
         )?;
+        drop(index);
         // Saved now so a failed or cancelled download does not re-hash everything next time.
         self.state.write_index(&local.index)?;
-        let plan = plan(&local.state, old.as_ref(), new);
+        let mut plan = plan(&local.state, old, new);
+        if !partials.is_empty() {
+            // A file is deletable when it is unmodified relative to any manifest that may have
+            // placed it (the installed release or an interrupted target).
+            for partial in partials {
+                plan.deletes
+                    .extend(pack_core::plan(&local.state, Some(&partial.manifest), new).deletes);
+            }
+            plan.deletes.sort();
+            plan.deletes.dedup();
+        }
         let conflicts = precheck(&self.pack, &plan, &local)?;
 
         let staging = Staging {
@@ -438,6 +571,7 @@ impl Engine<'_> {
 
         let up_to_date = plan.is_noop()
             && installed.in_progress.is_none()
+            && installed.interrupted.is_empty()
             && installed.release.as_ref() == Some(target);
         let mut outcome = SyncOutcome {
             release: target.release.clone(),
@@ -449,11 +583,38 @@ impl Engine<'_> {
             ..SyncOutcome::default()
         };
         if up_to_date {
+            // Blobs left by a cancelled run are no longer needed.
+            staging.purge()?;
             return Ok(outcome);
         }
 
+        // Make every staged blob the commit will place durable before anything moves.
+        let staged: Vec<&str> = plan
+            .fetch
+            .iter()
+            .flat_map(|range| &range.blobs)
+            .map(|fetch| fetch.sha256.as_str())
+            .collect();
+        staging.flush(&staged, self.cancel)?;
+
         // The download may have taken a long time: re-check the game before mutating.
+        #[cfg(test)]
+        if let Some(names) = &self.config.processes_before_commit {
+            crate::lock::ensure_process_names_allow_maintenance(names.iter().map(String::as_str))?;
+        }
         ensure_project_zomboid_not_running()?;
+
+        // Folders a crashed earlier commit emptied are pruned too: their deletes are done, so
+        // they are no longer in this plan (dropped paths that are now missing).
+        let mut prune_dirs = plan.deletes.clone();
+        if installed.in_progress.is_some() || !installed.interrupted.is_empty() {
+            prune_dirs.extend(
+                dropped
+                    .iter()
+                    .filter(|path| !local.state.contains_key(**path))
+                    .map(|path| (*path).to_owned()),
+            );
+        }
         let commit = Commit {
             pack: &self.pack,
             state: &self.state,
@@ -461,8 +622,23 @@ impl Engine<'_> {
             tracker: &self.tracker,
             #[cfg(test)]
             fail_after_placements: self.config.fail_after_placements,
+            #[cfg(test)]
+            fail_after_deletes: self.config.fail_after_deletes,
         };
-        let (stats, _index) = commit.run(installed, target, &plan, &local, &conflicts)?;
+        let index = std::mem::take(&mut local.index);
+        let stats = commit.run(CommitJob {
+            installed,
+            target,
+            interrupted: partials
+                .iter()
+                .map(|partial| partial.release.clone())
+                .collect(),
+            plan: &plan,
+            scan: &local,
+            index,
+            conflicts: &conflicts,
+            prune_dirs: &prune_dirs,
+        })?;
         staging.purge()?;
         self.state.prune_manifests(&[&target.manifest_sha256])?;
         outcome.placed_files = stats.placed_files;

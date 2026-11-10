@@ -1,7 +1,9 @@
 //! Local state for planning: which manifest paths exist on disk and with what content.
 //!
 //! The index (`path -> size, mtime, sha256`) answers for files whose size and mtime are
-//! unchanged; anything else is re-hashed. Verify mode ignores the index. Every directory on
+//! unchanged; anything else is re-hashed. Verify mode ignores the index, and delete
+//! candidates (`must_hash`) are always re-hashed: an index hit may skip a download, never
+//! justify destroying a file. Every directory on
 //! the way to a manifest path is checked: links/junctions/reparse points abort the sync, and
 //! files where the release needs a directory (or directories where it needs a file) are
 //! reported so the commit can resolve or refuse them before any change.
@@ -71,6 +73,7 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
 pub(super) fn scan(
     pack: &PackRoot,
     paths: &BTreeSet<&str>,
+    must_hash: &BTreeSet<&str>,
     index: &LocalIndex,
     use_index: bool,
     tracker: &Tracker<'_>,
@@ -127,7 +130,10 @@ pub(super) fn scan(
         }
         let stamp = Stamp::of(&metadata);
         let cached = index.files.get(*path).filter(|entry| {
-            use_index && Some(entry.mtime_ns) == stamp.mtime_ns && entry.size == stamp.size
+            use_index
+                && Some(entry.mtime_ns) == stamp.mtime_ns
+                && entry.size == stamp.size
+                && !must_hash.contains(path)
         });
         if let Some(entry) = cached {
             record(&mut scan, path, stamp, entry.sha256.clone());

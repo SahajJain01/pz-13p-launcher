@@ -15,9 +15,9 @@ use std::{
 };
 
 use pack_core::{
-    channel_to_json, encode_manifest, generate_signing_key, manifest_object_path, pack_object_path,
-    sha256_hex, BlobRef, Channel, Codec, EncodedBlob, FileEntry, Manifest, Mode, PackRef,
-    PackWriter, SealedPack, SigningKey,
+    channel_to_json, encode_manifest, generate_signing_key, limits::MAX_CHANNEL_JSON_BYTES,
+    manifest_object_path, pack_object_path, sha256_hex, BlobRef, Channel, Codec, EncodedBlob,
+    FileEntry, Manifest, Mode, PackRef, PackWriter, SealedPack, SigningKey,
 };
 use tempfile::TempDir;
 
@@ -41,17 +41,51 @@ struct Served {
     bytes: u64,
 }
 
+/// How the server misbehaves for requests matching the fault prefix (packs by default).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ServeMode {
     Normal,
     /// Ignore `Range` and always answer 200 with the whole file.
     IgnoreRange,
+    /// 206 whose `Content-Range` names another start.
+    WrongContentRange,
+    /// 206 with one byte more than requested, declared in `Content-Length`.
+    WrongContentLength,
+    /// 206 without `Content-Length` (chunked) carrying extra bytes after the range.
+    TrailingBytes,
+    /// Chunked 206 that ends after this many bytes of the requested range.
+    Truncate(u64),
+    /// `Content-Encoding: gzip` on an otherwise correct response.
+    ContentEncoding,
+    /// Chunked body (no `Content-Length`), otherwise correct.
+    Chunked,
+    /// Correct response, delivered `chunk` bytes at a time with a pause before each.
+    Drip {
+        chunk: usize,
+        interval_ms: u64,
+    },
+}
+
+struct Fault {
+    prefix: String,
+    mode: ServeMode,
+    /// Matching requests left to apply `mode` to.
+    budget: usize,
+}
+
+#[derive(Default)]
+struct Knobs {
+    fault: Option<Fault>,
+    /// Upcoming requests under this prefix answered with 503.
+    fail: Option<(String, usize)>,
+    /// `Location` template (`{path}` is replaced) for a 302 on every request not under `alt/`.
+    redirect: Option<String>,
 }
 
 struct RangeServer {
     url: String,
     log: Arc<Mutex<Vec<Served>>>,
-    mode: Arc<Mutex<ServeMode>>,
+    knobs: Arc<Mutex<Knobs>>,
     /// Upcoming pack requests to answer with 503.
     fail_packs: Arc<AtomicUsize>,
     server: Arc<tiny_http::Server>,
@@ -63,35 +97,59 @@ impl RangeServer {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind test server"));
         let port = server.server_addr().to_ip().expect("ip address").port();
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mode = Arc::new(Mutex::new(ServeMode::Normal));
+        let knobs = Arc::new(Mutex::new(Knobs::default()));
         let fail_packs = Arc::new(AtomicUsize::new(0));
         let thread = {
-            let (server, log, mode, fail_packs) = (
+            let (server, log, knobs, fail_packs) = (
                 Arc::clone(&server),
                 Arc::clone(&log),
-                Arc::clone(&mode),
+                Arc::clone(&knobs),
                 Arc::clone(&fail_packs),
             );
             let site = site.to_path_buf();
             std::thread::spawn(move || {
                 for request in server.incoming_requests() {
-                    let mode = *mode.lock().unwrap();
-                    serve(&site, request, mode, &log, &fail_packs);
+                    // One thread per request, so slow (dripping) bodies do not serialize the
+                    // concurrent range workers.
+                    let (site, log, knobs, fail_packs) = (
+                        site.clone(),
+                        Arc::clone(&log),
+                        Arc::clone(&knobs),
+                        Arc::clone(&fail_packs),
+                    );
+                    std::thread::spawn(move || serve(&site, request, &knobs, &log, &fail_packs));
                 }
             })
         };
         Self {
             url: format!("http://127.0.0.1:{port}"),
             log,
-            mode,
+            knobs,
             fail_packs,
             server,
             thread: Some(thread),
         }
     }
 
+    /// Applies `mode` to every pack request until changed.
     fn set_mode(&self, mode: ServeMode) {
-        *self.mode.lock().unwrap() = mode;
+        self.set_fault("packs/", mode, usize::MAX);
+    }
+
+    fn set_fault(&self, prefix: &str, mode: ServeMode, budget: usize) {
+        self.knobs.lock().unwrap().fault = Some(Fault {
+            prefix: prefix.to_owned(),
+            mode,
+            budget,
+        });
+    }
+
+    fn fail(&self, prefix: &str, count: usize) {
+        self.knobs.lock().unwrap().fail = Some((prefix.to_owned(), count));
+    }
+
+    fn redirect(&self, template: Option<&str>) {
+        self.knobs.lock().unwrap().redirect = template.map(str::to_owned);
     }
 
     fn take_log(&self) -> Vec<Served> {
@@ -115,14 +173,33 @@ fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
     (start <= end && end < total).then_some((start, end + 1))
 }
 
+/// A body delivered in small pieces with a pause before each.
+struct Drip {
+    data: Cursor<Vec<u8>>,
+    chunk: usize,
+    interval: Duration,
+}
+
+impl std::io::Read for Drip {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        std::thread::sleep(self.interval);
+        let limit = buffer.len().min(self.chunk);
+        self.data.read(&mut buffer[..limit])
+    }
+}
+
+fn header(name: &str, value: impl AsRef<str>) -> tiny_http::Header {
+    tiny_http::Header::from_bytes(name, value.as_ref()).unwrap()
+}
+
 fn serve(
     site: &Path,
     request: tiny_http::Request,
-    mode: ServeMode,
+    knobs: &Mutex<Knobs>,
     log: &Mutex<Vec<Served>>,
     fail_packs: &AtomicUsize,
 ) {
-    let path = request.url().trim_start_matches('/').to_owned();
+    let mut path = request.url().trim_start_matches('/').to_owned();
     let range_header = request
         .headers()
         .iter()
@@ -135,14 +212,43 @@ fn serve(
         bytes: 0,
     };
     let is_pack = path.starts_with("packs/");
-    if is_pack
-        && fail_packs
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-    {
+    let (mode, fail, redirect) = {
+        let mut knobs = knobs.lock().unwrap();
+        let mut mode = ServeMode::Normal;
+        if let Some(fault) = knobs.fault.as_mut() {
+            if path.starts_with(&fault.prefix) && fault.budget > 0 {
+                fault.budget -= 1;
+                mode = fault.mode;
+            }
+        }
+        let mut fail = false;
+        if let Some((prefix, count)) = knobs.fail.as_mut() {
+            if path.starts_with(prefix.as_str()) && *count > 0 {
+                *count -= 1;
+                fail = true;
+            }
+        }
+        (mode, fail, knobs.redirect.clone())
+    };
+    let fail = fail
+        || (is_pack
+            && fail_packs
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok());
+    if fail {
         entry.status = 503;
         log.lock().unwrap().push(entry);
         let _ = request.respond(tiny_http::Response::empty(503));
+        return;
+    }
+    if let Some(alt) = path.strip_prefix("alt/") {
+        path = alt.to_owned();
+    } else if let Some(template) = redirect {
+        entry.status = 302;
+        log.lock().unwrap().push(entry);
+        let response = tiny_http::Response::empty(302)
+            .with_header(header("Location", template.replace("{path}", &path)));
+        let _ = request.respond(response);
         return;
     }
     let Ok(bytes) = fs::read(site.join(&path)) else {
@@ -152,37 +258,65 @@ fn serve(
         return;
     };
     let total = bytes.len() as u64;
-    let range = match (&range_header, mode) {
-        (Some(value), ServeMode::Normal) => parse_range(value, total),
+    let range = match &range_header {
+        Some(value) if mode != ServeMode::IgnoreRange => parse_range(value, total),
         _ => None,
     };
-    let response = if let Some((start, end)) = range {
+    let mut headers = Vec::new();
+    let (status, mut body) = if let Some((start, end)) = range {
         entry.range = Some((start, end));
-        entry.status = 206;
-        let body = bytes[start as usize..end as usize].to_vec();
-        entry.bytes = body.len() as u64;
-        let content_range = format!("bytes {start}-{}/{total}", end - 1);
-        let length = body.len();
-        tiny_http::Response::new(
-            tiny_http::StatusCode(206),
-            vec![tiny_http::Header::from_bytes("Content-Range", content_range).unwrap()],
-            Cursor::new(body),
-            Some(length),
-            None,
-        )
+        let first = if mode == ServeMode::WrongContentRange {
+            start + 1
+        } else {
+            start
+        };
+        headers.push(header(
+            "Content-Range",
+            format!("bytes {first}-{}/{total}", end - 1),
+        ));
+        (206, bytes[start as usize..end as usize].to_vec())
     } else {
-        entry.bytes = total;
-        let length = bytes.len();
-        tiny_http::Response::new(
-            tiny_http::StatusCode(200),
-            vec![],
-            Cursor::new(bytes),
-            Some(length),
-            None,
-        )
+        (200, bytes)
     };
+    let mut length = Some(body.len());
+    match mode {
+        ServeMode::WrongContentLength => {
+            body.push(b'!');
+            length = Some(body.len());
+        }
+        ServeMode::TrailingBytes => {
+            body.extend_from_slice(b"trailing");
+            length = None;
+        }
+        ServeMode::Truncate(keep) => {
+            body.truncate(keep as usize);
+            length = None;
+        }
+        ServeMode::ContentEncoding => headers.push(header("Content-Encoding", "gzip")),
+        ServeMode::Chunked => length = None,
+        _ => {}
+    }
+    entry.status = status;
+    entry.bytes = body.len() as u64;
     log.lock().unwrap().push(entry);
-    let _ = request.respond(response);
+    let status = tiny_http::StatusCode(status);
+    // tiny_http switches to chunked encoding above 32 KiB unless told otherwise; a declared
+    // length is always sent as `Content-Length`, like a static file server does.
+    let threshold = if length.is_some() { usize::MAX } else { 0 };
+    if let ServeMode::Drip { chunk, interval_ms } = mode {
+        let drip = Drip {
+            data: Cursor::new(body),
+            chunk,
+            interval: Duration::from_millis(interval_ms),
+        };
+        let response = tiny_http::Response::new(status, headers, drip, length, None)
+            .with_chunked_threshold(threshold);
+        let _ = request.respond(response);
+    } else {
+        let response = tiny_http::Response::new(status, headers, Cursor::new(body), length, None)
+            .with_chunked_threshold(threshold);
+        let _ = request.respond(response);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -384,6 +518,8 @@ impl Fixture {
         let site_dir = temp.path().join("site");
         fs::create_dir_all(&site_dir).unwrap();
         let root = temp.path().join("install root");
+        // The caller (Task 4) creates the validated root; sync never does.
+        fs::create_dir_all(&root).unwrap();
         let server = RangeServer::start(&site_dir);
         Self {
             site: Site::new(site_dir),
@@ -404,6 +540,7 @@ impl Fixture {
             connect: Duration::from_secs(5),
             response: Duration::from_secs(10),
             read: Duration::from_secs(10),
+            ..HttpTimeouts::default()
         };
         config
     }
@@ -1219,6 +1356,743 @@ fn installed_release_and_channel_can_be_read_without_the_lock() {
     let _lock = MaintenanceLock::acquire(&fixture.root).expect("lock");
     let installed = super::installed_release(&fixture.root).unwrap().unwrap();
     assert_eq!(installed.release.unwrap().release, "r1");
+}
+
+// ---------------------------------------------------------------------------------------
+// Review round 1: interrupted updates, cancellation, HTTP contract, commit edge cases
+// ---------------------------------------------------------------------------------------
+
+const T10: &str = "2026-11-10T10:00:00Z";
+const T11: &str = "2026-11-10T11:00:00Z";
+const T12: &str = "2026-11-10T12:00:00Z";
+const T13: &str = "2026-11-10T13:00:00Z";
+
+fn manifest_sha(published: &Published) -> String {
+    encode_manifest(&published.manifest).unwrap().1
+}
+
+fn staging_names(fixture: &Fixture) -> Vec<String> {
+    fs::read_dir(fixture.root.join(".pack/staging"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn clear_staging(fixture: &Fixture) {
+    for entry in fs::read_dir(fixture.root.join(".pack/staging")).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+}
+
+/// Runs `sync` with `cancel` set from another thread after `after`.
+fn sync_cancelled_after(
+    fixture: &Fixture,
+    config: &SyncConfig,
+    after: Duration,
+) -> (Result<SyncOutcome, BackendError>, Duration) {
+    let cancel = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(after);
+            cancel.store(true, Ordering::SeqCst);
+        });
+        sync(&fixture.root, config, &NoProgress, &cancel)
+    });
+    (result, started.elapsed())
+}
+
+#[test]
+fn interrupted_update_superseded_by_a_newer_release_never_needs_the_abandoned_packs() {
+    let mut fixture = Fixture::new();
+    let r1 = release_one();
+    fixture.site.publish("r1", T10, &r1);
+    fixture.sync().expect("install r1");
+    let r2_only = [
+        "Zomboid/Mods/E/one.txt",
+        "Zomboid/Mods/E/two.txt",
+        "Zomboid/Mods/E/three.txt",
+        "Zomboid/Mods/E/four.txt",
+    ];
+    let r2 = with(&r1, |files| {
+        replace(files, managed("Zomboid/Mods/B/info.txt", text("b r2", 9)));
+        for (n, path) in r2_only.iter().enumerate() {
+            replace(files, managed(path, text(&format!("r2 file {n}"), 3)));
+        }
+    });
+    let p2 = fixture.site.publish("r2", T11, &r2);
+    // Five placements; the commit dies after four.
+    let mut failing = fixture.config();
+    failing.fail_after_placements = Some(4);
+    fixture.sync_with(&failing).expect_err("injected failure");
+    let placed: Vec<&str> = r2_only
+        .iter()
+        .copied()
+        .filter(|path| fixture.read(path).is_some())
+        .collect();
+    assert!(placed.len() >= 3, "{placed:?}");
+    // The player deletes one file r2 placed and edits another.
+    fs::remove_file(fixture.file(placed[0])).unwrap();
+    fixture.write(placed[1], b"player edit of an r2 file");
+    // The publisher prunes r2 and nothing of it is left in staging.
+    for id in &p2.new_packs {
+        fs::remove_file(fixture.site.dir.join(pack_object_path(id))).unwrap();
+    }
+    clear_staging(&fixture);
+    let r3 = with(&r1, |files| {
+        replace(files, managed("Zomboid/Mods/N/new.txt", text("r3 new", 4)));
+    });
+    fixture.site.publish("r3", T12, &r3);
+    fixture.server.take_log();
+
+    let outcome = fixture.sync().expect("r3 despite the abandoned, pruned r2");
+
+    assert!(outcome.resumed);
+    assert_eq!(outcome.release, "r3");
+    let requests = fixture.pack_requests();
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.status == 206
+                && !p2.new_packs.iter().any(|id| r.path == pack_object_path(id))),
+        "{requests:?}"
+    );
+    fixture.assert_matches(&r3);
+    for path in r2_only.iter().filter(|path| **path != placed[1]) {
+        assert_eq!(fixture.read(path), None, "{path}");
+    }
+    assert_eq!(
+        fixture.read(placed[1]),
+        Some(b"player edit of an r2 file".to_vec())
+    );
+    let installed = fixture.installed();
+    assert_eq!(installed.release.unwrap().release, "r3");
+    assert!(installed.in_progress.is_none());
+    assert!(installed.interrupted.is_empty());
+    assert_eq!(
+        fs::read_dir(fixture.root.join(".pack/manifests"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_chain_of_interrupted_updates_is_remembered_until_a_commit_finishes() {
+    let mut fixture = Fixture::new();
+    let r1 = release_one();
+    fixture.site.publish("r1", T10, &r1);
+    fixture.sync().expect("install r1");
+    let r2 = with(&r1, |files| {
+        replace(files, managed("Zomboid/Mods/E/a.txt", text("e a", 3)));
+        replace(files, managed("Zomboid/Mods/E/b.txt", text("e b", 3)));
+    });
+    let p2 = fixture.site.publish("r2", T11, &r2);
+    let mut failing = fixture.config();
+    failing.fail_after_placements = Some(1);
+    fixture.sync_with(&failing).expect_err("r2 interrupted");
+
+    let r3 = with(&r1, |files| {
+        replace(files, managed("Zomboid/Mods/F/a.txt", text("f a", 3)));
+        replace(files, managed("Zomboid/Mods/F/b.txt", text("f b", 3)));
+    });
+    fixture.site.publish("r3", T12, &r3);
+    fixture.sync_with(&failing).expect_err("r3 interrupted");
+    let installed = fixture.installed();
+    assert_eq!(installed.release.as_ref().unwrap().release, "r1");
+    assert_eq!(installed.in_progress.as_ref().unwrap().release, "r3");
+    assert_eq!(installed.interrupted.len(), 1);
+    assert_eq!(installed.interrupted[0].manifest_sha256, manifest_sha(&p2));
+    // The pending r2 files were unmodified, so r3's commit already removed them.
+    assert!(!fixture.file("Zomboid/Mods/E").exists());
+    assert!(fixture.file("Zomboid/Mods/F").is_dir());
+
+    fixture.site.publish("r4", T13, &r1);
+    let outcome = fixture.sync().expect("r4");
+    assert!(outcome.resumed);
+    fixture.assert_matches(&r1);
+    assert!(!fixture.file("Zomboid/Mods/E").exists());
+    assert!(!fixture.file("Zomboid/Mods/F").exists());
+    let installed = fixture.installed();
+    assert_eq!(installed.release.unwrap().release, "r4");
+    assert!(installed.in_progress.is_none() && installed.interrupted.is_empty());
+}
+
+#[test]
+fn transient_failure_loading_an_interrupted_manifest_fails_the_sync() {
+    let mut fixture = Fixture::new();
+    let r1 = release_one();
+    fixture.site.publish("r1", T10, &r1);
+    fixture.sync().expect("install r1");
+    let r2 = with(&r1, |files| {
+        replace(files, managed("Zomboid/Mods/E/one.txt", text("e one", 3)));
+        replace(files, managed("Zomboid/Mods/E/two.txt", text("e two", 3)));
+    });
+    let p2 = fixture.site.publish("r2", T11, &r2);
+    let mut failing = fixture.config();
+    failing.fail_after_placements = Some(1);
+    fixture.sync_with(&failing).expect_err("r2 interrupted");
+    let leftover = ["Zomboid/Mods/E/one.txt", "Zomboid/Mods/E/two.txt"]
+        .into_iter()
+        .find(|path| fixture.read(path).is_some())
+        .unwrap();
+    // The stored r2 manifest is lost and the server is briefly failing.
+    fs::remove_file(
+        fixture
+            .root
+            .join(format!(".pack/manifests/{}.json.zst", manifest_sha(&p2))),
+    )
+    .unwrap();
+    fixture.site.publish("r3", T12, &r1);
+    fixture.server.fail("manifests/", usize::MAX);
+    let before = fixture.snapshot();
+    let installed_before = fixture.installed();
+
+    let error = fixture.sync().expect_err("transient manifest failure");
+    assert!(matches!(error, BackendError::Network(_)), "{error}");
+    assert_eq!(fixture.snapshot(), before);
+    assert_eq!(fixture.installed(), installed_before);
+
+    // Once the server answers that r2 is gone (404), r3 installs; the file r2 left behind
+    // cannot be proven unmodified any more, so it is kept rather than deleted.
+    fixture.server.fail("manifests/", 0);
+    fs::remove_file(fixture.site.dir.join(manifest_object_path("r2"))).unwrap();
+    let outcome = fixture.sync().expect("r3");
+    assert_eq!(outcome.release, "r3");
+    fixture.assert_matches(&r1);
+    assert!(fixture.read(leftover).is_some());
+    assert!(fixture.installed().interrupted.is_empty());
+}
+
+#[test]
+fn removed_files_edited_with_a_preserved_mtime_are_kept() {
+    let mut fixture = Fixture::new();
+    let r1 = release_one();
+    fixture.site.publish("r1", T10, &r1);
+    fixture.sync().expect("install r1");
+    // Same size, mtime restored: the index would vouch for the old hash.
+    let location = fixture.file("Zomboid/Mods/C/old.txt");
+    let mtime = fs::metadata(&location).unwrap().modified().unwrap();
+    let mut edited = text("old", 3);
+    edited[0] ^= 0x20;
+    fs::write(&location, &edited).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&location)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let r2 = with(&r1, |files| remove(files, "Zomboid/Mods/C/old.txt"));
+    fixture.site.publish("r2", T11, &r2);
+
+    let outcome = fixture.sync().expect("update");
+
+    assert_eq!(outcome.deleted_files, 0);
+    assert_eq!(fixture.read("Zomboid/Mods/C/old.txt"), Some(edited));
+    fixture.assert_matches(&r2);
+}
+
+fn big_release() -> Vec<Spec> {
+    vec![
+        managed("Zomboid/Mods/L/big.bin", noise(41, 4 * 1024 * 1024)),
+        managed("Zomboid/Mods/L/small.txt", text("small", 3)),
+    ]
+}
+
+#[test]
+fn cancel_interrupts_a_blob_mid_stream() {
+    let mut fixture = Fixture::new();
+    fixture.site.pack_target = 64 * 1024 * 1024;
+    let files = big_release();
+    fixture.site.publish("r1", T10, &files);
+    // About 2.6 s for the whole 4 MiB blob.
+    fixture.server.set_mode(ServeMode::Drip {
+        chunk: 16 * 1024,
+        interval_ms: 10,
+    });
+
+    let (result, elapsed) =
+        sync_cancelled_after(&fixture, &fixture.config(), Duration::from_millis(400));
+
+    let error = result.expect_err("cancelled");
+    assert!(matches!(error, BackendError::Cancelled), "{error}");
+    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+    assert!(no_zomboid_files(&fixture));
+    fixture.server.set_mode(ServeMode::Normal);
+    fixture.sync().expect("after cancel");
+    fixture.assert_matches(&files);
+}
+
+#[test]
+fn a_failing_worker_stops_the_others_mid_blob() {
+    let mut fixture = Fixture::new();
+    fixture.site.pack_target = 64 * 1024 * 1024;
+    let big = fixture.site.publish("r0", T10, &big_release());
+    let mut files = big_release();
+    files.push(managed("Zomboid/Mods/M/other.bin", noise(42, 5000)));
+    let published = fixture.site.publish("r1", T11, &files);
+    let (big_pack, missing_pack) = (&big.new_packs[0], &published.new_packs[0]);
+    fs::remove_file(fixture.site.dir.join(pack_object_path(missing_pack))).unwrap();
+    fixture.server.set_fault(
+        &pack_object_path(big_pack),
+        ServeMode::Drip {
+            chunk: 16 * 1024,
+            interval_ms: 10,
+        },
+        usize::MAX,
+    );
+
+    let started = std::time::Instant::now();
+    let error = fixture.sync().expect_err("missing pack");
+
+    assert!(matches!(error, BackendError::Network(_)), "{error}");
+    assert!(error.to_string().contains("404"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(no_zomboid_files(&fixture));
+}
+
+#[test]
+fn retry_backoff_is_cancellable() {
+    let mut fixture = Fixture::new();
+    fixture.site.publish("r1", T10, &release_one());
+    fixture.server.fail("channel/", usize::MAX);
+    let mut config = fixture.config();
+    config.retry = RetrySettings {
+        max_retries: 5,
+        base_delay: Duration::from_secs(10),
+        max_delay: Duration::from_secs(10),
+    };
+
+    let (result, elapsed) = sync_cancelled_after(&fixture, &config, Duration::from_millis(200));
+
+    let error = result.expect_err("cancelled");
+    assert!(matches!(error, BackendError::Cancelled), "{error}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
+fn stalled_downloads_are_aborted_and_retried() {
+    let mut fixture = Fixture::new();
+    fixture.site.pack_target = 64 * 1024 * 1024;
+    let files = big_release();
+    fixture.site.publish("r1", T10, &files);
+    // About 200 KB/s, under the 256 KiB per 300 ms floor configured below.
+    fixture.server.set_mode(ServeMode::Drip {
+        chunk: 4096,
+        interval_ms: 20,
+    });
+    let mut config = fixture.config();
+    config.retry.max_retries = 2;
+    config.timeouts.stall_window = Duration::from_millis(300);
+    config.timeouts.stall_min_bytes = 256 * 1024;
+
+    let error = fixture.sync_with(&config).expect_err("stalled");
+
+    assert!(matches!(error, BackendError::Network(_)), "{error}");
+    assert!(error.to_string().contains("stalled"), "{error}");
+    assert_eq!(fixture.pack_requests().len(), 3);
+    assert!(no_zomboid_files(&fixture));
+    fixture.server.set_mode(ServeMode::Normal);
+    fixture.sync_with(&config).expect("normal speed");
+    fixture.assert_matches(&files);
+}
+
+#[test]
+fn http_contract_violations_are_refused_without_retry() {
+    for (mode, message) in [
+        (ServeMode::WrongContentRange, "Content-Range"),
+        (ServeMode::WrongContentLength, "Content-Length"),
+        (ServeMode::TrailingBytes, "more bytes than requested"),
+        (ServeMode::ContentEncoding, "Content-Encoding"),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.site.publish("r1", T10, &release_one());
+        fixture.server.set_mode(mode);
+        // One worker, so "not retried" is exactly one pack request.
+        let mut config = fixture.config();
+        config.concurrency = 1;
+        let error = fixture.sync_with(&config).expect_err("contract violation");
+        assert!(
+            matches!(error, BackendError::Network(_)),
+            "{mode:?}: {error}"
+        );
+        assert!(error.to_string().contains(message), "{mode:?}: {error}");
+        let requests = fixture.pack_requests();
+        assert_eq!(requests.len(), 1, "{mode:?}: {requests:?}");
+        assert!(no_zomboid_files(&fixture), "{mode:?}");
+        assert!(!fixture.root.join(".pack/installed.json").exists());
+    }
+
+    // A chunked body without Content-Length is fine when it is exact.
+    let mut fixture = Fixture::new();
+    let files = release_one();
+    fixture.site.publish("r1", T10, &files);
+    fixture.server.set_fault("", ServeMode::Chunked, usize::MAX);
+    fixture.sync().expect("chunked responses");
+    fixture.assert_matches(&files);
+}
+
+#[test]
+fn cross_host_redirects_are_refused_and_same_host_ones_followed() {
+    let mut fixture = Fixture::new();
+    let files = release_one();
+    fixture.site.publish("r1", T10, &files);
+    let port = fixture.server.url.rsplit(':').next().unwrap().to_owned();
+    for target in [
+        "http://evil.example/{path}".to_owned(),
+        format!("http://localhost:{port}/alt/{{path}}"),
+        format!("https://127.0.0.1:{port}/alt/{{path}}"),
+    ] {
+        fixture.server.redirect(Some(&target));
+        let error = fixture.sync().expect_err("cross-origin redirect");
+        assert!(
+            matches!(error, BackendError::Network(_)),
+            "{target}: {error}"
+        );
+        assert!(error.to_string().contains("another host"), "{error}");
+        assert_eq!(fixture.server.take_log().len(), 1, "{target}");
+        assert!(no_zomboid_files(&fixture));
+    }
+
+    fixture.server.redirect(Some("/alt/{path}"));
+    fixture.sync().expect("same-origin redirects");
+    fixture.assert_matches(&files);
+    assert!(fixture
+        .server
+        .take_log()
+        .iter()
+        .any(|served| served.path.starts_with("alt/packs/")));
+}
+
+fn three_blob_release() -> Vec<Spec> {
+    (0..3)
+        .map(|n| managed(&format!("Zomboid/Mods/T/{n}.bin"), noise(50 + n, 3000)))
+        .collect()
+}
+
+#[test]
+fn a_truncated_range_is_retried_from_the_first_unstaged_blob() {
+    let mut fixture = Fixture::new();
+    fixture.site.pack_target = 1 << 20;
+    let files = three_blob_release();
+    fixture.site.publish("r1", T10, &files);
+    let mut blobs: Vec<BlobRef> = files
+        .iter()
+        .map(|file| fixture.site.blobs[&sha256_hex(&file.content)].clone())
+        .collect();
+    blobs.sort_by_key(|blob| blob.offset);
+    let (first, second, last) = (&blobs[0], &blobs[1], &blobs[2]);
+    fixture.server.set_fault(
+        "packs/",
+        ServeMode::Truncate(first.length + second.length / 2),
+        1,
+    );
+
+    let outcome = fixture.sync().expect("retried");
+
+    let requests = fixture.pack_requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0].range, Some((first.offset, last.end())));
+    assert_eq!(requests[0].bytes, first.length + second.length / 2);
+    assert_eq!(requests[1].range, Some((second.offset, last.end())));
+    assert_eq!(outcome.fetched_blobs, 3);
+    fixture.assert_matches(&files);
+}
+
+#[test]
+fn progress_resets_the_retry_budget() {
+    let mut fixture = Fixture::new();
+    fixture.site.pack_target = 1 << 20;
+    let files: Vec<Spec> = (0..8)
+        .map(|n| managed(&format!("Zomboid/Mods/T/{n}.bin"), noise(60 + n, 3000)))
+        .collect();
+    fixture.site.publish("r1", T10, &files);
+    // Every response breaks just after its first blob: each attempt stages exactly one.
+    fixture
+        .server
+        .set_fault("packs/", ServeMode::Truncate(3100), usize::MAX);
+    let mut config = fixture.config();
+    config.retry.max_retries = 1;
+
+    fixture.sync_with(&config).expect("progressing range");
+
+    assert_eq!(fixture.pack_requests().len(), 8);
+    fixture.assert_matches(&files);
+}
+
+#[test]
+fn oversized_small_objects_are_refused_without_retry() {
+    let mut fixture = Fixture::new();
+    fixture.site.publish("r1", T10, &release_one());
+    let channel = fixture.site.dir.join("channel/stable.json");
+    let mut bytes = fs::read(&channel).unwrap();
+    bytes.resize(MAX_CHANNEL_JSON_BYTES as usize + 10, b' ');
+    fs::write(&channel, bytes).unwrap();
+
+    for chunked in [false, true] {
+        if chunked {
+            fixture
+                .server
+                .set_fault("channel/", ServeMode::Chunked, usize::MAX);
+        }
+        let error = fixture.sync().expect_err("oversized channel");
+        assert!(
+            matches!(error, BackendError::PackIntegrity(_)),
+            "chunked {chunked}: {error}"
+        );
+        assert!(error.to_string().contains("larger than"), "{error}");
+        assert_eq!(fixture.server.take_log().len(), 1, "chunked {chunked}");
+    }
+    assert!(no_zomboid_files(&fixture));
+}
+
+#[test]
+fn game_started_during_the_download_blocks_the_commit() {
+    let mut fixture = Fixture::new();
+    let r1 = release_one();
+    fixture.site.publish("r1", T10, &r1);
+    fixture.sync().expect("install r1");
+    let r2 = with(&r1, |files| {
+        replace(files, managed("Zomboid/Mods/B/info.txt", text("b2", 8)));
+        remove(files, "Zomboid/Mods/C/old.txt");
+    });
+    fixture.site.publish("r2", T11, &r2);
+    let before = fixture.snapshot();
+    let installed_before = fixture.installed();
+    let mut config = fixture.config();
+    config.processes_before_commit = Some(vec!["ProjectZomboid64.exe".to_owned()]);
+
+    let error = fixture.sync_with(&config).expect_err("game running");
+
+    assert!(matches!(error, BackendError::GameRunning), "{error}");
+    assert_eq!(fixture.snapshot(), before);
+    assert_eq!(fixture.installed(), installed_before);
+    assert!(!staging_names(&fixture).is_empty());
+    fixture.server.take_log();
+    let outcome = fixture.sync().expect("after the game closed");
+    assert_eq!(outcome.downloaded_bytes, 0);
+    assert!(outcome.reused_blobs >= 1);
+    fixture.assert_matches(&r2);
+}
+
+#[test]
+fn crash_during_deletes_resumes_and_prunes_emptied_folders() {
+    let mut fixture = Fixture::new();
+    let r1 = release_one();
+    fixture.site.publish("r1", T10, &r1);
+    fixture.sync().expect("install r1");
+    // Dropping mod A: two deletes (a.lua, b.bin), nothing to download.
+    let r2 = with(&r1, |files| {
+        files.retain(|file| !file.path.contains("/Mods/A/"))
+    });
+    fixture.site.publish("r2", T11, &r2);
+    let mut failing = fixture.config();
+    failing.fail_after_deletes = Some(1);
+
+    fixture
+        .sync_with(&failing)
+        .expect_err("crash after the first delete");
+    assert_eq!(fixture.read("Zomboid/Mods/A/media/a.lua"), None);
+    assert!(fixture.read("Zomboid/Mods/A/media/b.bin").is_some());
+    assert_eq!(fixture.installed().in_progress.unwrap().release, "r2");
+
+    // The resumed run deletes the second file and crashes again before pruning folders.
+    fixture
+        .sync_with(&failing)
+        .expect_err("crash after the last delete");
+    assert_eq!(fixture.read("Zomboid/Mods/A/media/b.bin"), None);
+    assert!(fixture.file("Zomboid/Mods/A/media").is_dir());
+
+    let outcome = fixture.sync().expect("resume");
+    assert!(outcome.resumed);
+    assert_eq!(outcome.deleted_files, 0);
+    assert!(!fixture.file("Zomboid/Mods/A").exists());
+    fixture.assert_matches(&r2);
+    let installed = fixture.installed();
+    assert_eq!(installed.release.unwrap().release, "r2");
+    assert!(installed.in_progress.is_none());
+}
+
+#[test]
+fn staging_junk_is_cleaned_and_purged_when_up_to_date() {
+    let mut fixture = Fixture::new();
+    let r1 = release_one();
+    fixture.site.publish("r1", T10, &r1);
+    fixture.sync().expect("install r1");
+    let new_content = text("b changed", 6);
+    let r2 = with(&r1, |files| {
+        replace(
+            files,
+            managed("Zomboid/Mods/B/info.txt", new_content.clone()),
+        );
+    });
+    fixture.site.publish("r2", T11, &r2);
+    // A folder (with content) where the needed blob would be staged.
+    let staging = fixture.root.join(".pack/staging");
+    fs::create_dir_all(staging.join(sha256_hex(&new_content)).join("inner")).unwrap();
+    fs::write(staging.join(sha256_hex(&new_content)).join("inner/x"), b"x").unwrap();
+    fixture.sync().expect("folder in staging is replaced");
+    fixture.assert_matches(&r2);
+
+    // Leftovers of a cancelled run are purged even when nothing needs installing.
+    fs::write(staging.join("leftover"), b"x").unwrap();
+    fs::create_dir_all(staging.join("dir")).unwrap();
+    let outcome = fixture.sync().expect("no-op");
+    assert_eq!(outcome.placed_files, 0);
+    assert!(staging_names(&fixture).is_empty());
+}
+
+#[test]
+fn empty_files_replace_hard_links_without_writing_through() {
+    let mut fixture = Fixture::new();
+    let shared = fixture.root.join("shared.txt");
+    fs::write(&shared, b"shared content").unwrap();
+    let flag = fixture.file("Zomboid/Mods/C/empty.flag");
+    fs::create_dir_all(flag.parent().unwrap()).unwrap();
+    fs::hard_link(&shared, &flag).unwrap();
+    fixture.site.publish("r1", T10, &release_one());
+
+    fixture.sync().expect("install");
+
+    assert_eq!(fixture.read("Zomboid/Mods/C/empty.flag"), Some(Vec::new()));
+    assert_eq!(fs::read(&shared).unwrap(), b"shared content");
+}
+
+#[test]
+fn a_missing_install_root_is_refused_and_not_created() {
+    let mut fixture = Fixture::new();
+    fixture.site.publish("r1", T10, &release_one());
+    let missing = fixture.root.join("not created");
+    let error = sync(
+        &missing,
+        &fixture.config(),
+        &NoProgress,
+        &AtomicBool::new(false),
+    )
+    .expect_err("missing root");
+    assert!(matches!(error, BackendError::InvalidPath(_)), "{error}");
+    assert!(!missing.exists());
+}
+
+/// Synthetic scale check (review M2), not run by default:
+/// `cargo test --release -p tauri-app sync_benchmark_180k_small_files -- --ignored --nocapture`
+/// (run it under `/usr/bin/time -v` for peak RSS; the fixture's own memory, including every
+/// file's content and the published packs, is included). `PZ13P_BENCH_FILES` overrides the
+/// file count.
+#[test]
+#[ignore = "benchmark: 180,000 files; run in release mode"]
+fn sync_benchmark_180k_small_files() {
+    fn status_kib(field: &str) -> u64 {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with(field))
+                    .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+    fn vm_hwm_kib() -> u64 {
+        status_kib("VmHWM:")
+    }
+    fn timed_sync(fixture: &Fixture, label: &str) -> SyncOutcome {
+        let phases = Mutex::new(Vec::<(SyncPhase, std::time::Instant)>::new());
+        let progress = |report: SyncProgressReport| {
+            let mut phases = phases.lock().unwrap();
+            if phases.last().map(|(phase, _)| *phase) != Some(report.phase) {
+                phases.push((report.phase, std::time::Instant::now()));
+            }
+        };
+        // Reset the peak-RSS counter (Linux), so VmHWM below is this sync's peak; the fixture's
+        // resident memory (VmRSS before) is part of it.
+        let _ = fs::write("/proc/self/clear_refs", "5");
+        let rss_before = status_kib("VmRSS:");
+        let started = std::time::Instant::now();
+        let outcome = sync(
+            &fixture.root,
+            &fixture.config(),
+            &progress,
+            &AtomicBool::new(false),
+        )
+        .expect(label);
+        let end = std::time::Instant::now();
+        let phases = phases.into_inner().unwrap();
+        let breakdown: Vec<String> = phases
+            .iter()
+            .enumerate()
+            .map(|(at, (phase, when))| {
+                let next = phases.get(at + 1).map_or(end, |(_, next)| *next);
+                format!("{phase:?} {:.2}s", (next - *when).as_secs_f64())
+            })
+            .collect();
+        println!(
+            "{label}: {:.2}s [{}], placed {}, deleted {}, unchanged {}, {} bytes, \
+             VmRSS before {} KiB, peak during {} KiB",
+            (end - started).as_secs_f64(),
+            breakdown.join(", "),
+            outcome.placed_files,
+            outcome.deleted_files,
+            outcome.unchanged_files,
+            outcome.downloaded_bytes,
+            rss_before,
+            vm_hwm_kib()
+        );
+        outcome
+    }
+    let count: u64 = std::env::var("PZ13P_BENCH_FILES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(180_000);
+    let mut fixture = Fixture::new();
+    fixture.site.pack_target = 32 * 1024 * 1024;
+    let files: Vec<Spec> = (0..count)
+        .map(|n| {
+            let path = format!(
+                "Zomboid/Mods/M{:03}/media/lua/d{:02}/f{n:06}.lua",
+                n % 400,
+                n % 37
+            );
+            managed(
+                &path,
+                format!("-- file {n}\nlocal value = {}\n", n * 7919).into_bytes(),
+            )
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    fixture.site.publish("r1", T10, &files);
+    println!(
+        "publish (fixture): {:.2}s, VmHWM {} KiB",
+        started.elapsed().as_secs_f64(),
+        vm_hwm_kib()
+    );
+
+    let outcome = timed_sync(&fixture, "fresh sync");
+    assert_eq!(outcome.placed_files, count);
+    timed_sync(&fixture, "no-op sync (index)");
+
+    let r2: Vec<Spec> = files
+        .iter()
+        .enumerate()
+        .filter(|(n, _)| n % 100 != 0)
+        .map(|(n, file)| {
+            if n % 100 == 1 {
+                Spec {
+                    content: format!("-- changed {n}\n").into_bytes(),
+                    ..file.clone()
+                }
+            } else {
+                file.clone()
+            }
+        })
+        .collect();
+    fixture.site.publish("r2", T11, &r2);
+    let outcome = timed_sync(&fixture, "delta sync (1% changed, 1% removed)");
+    assert_eq!(outcome.deleted_files, count.div_ceil(100));
 }
 
 /// Manual real-data check, not run by default. Serve a published site (e.g. with Caddy), then:

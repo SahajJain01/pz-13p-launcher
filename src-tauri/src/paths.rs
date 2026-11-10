@@ -279,8 +279,6 @@ pub(crate) fn ensure_existing_components_safe(root: &Path, target: &Path) -> Bac
             Err(error) => return Err(BackendError::io("inspect", &current, error)),
         }
     }
-    let canonical_root = fs::canonicalize(root)
-        .map_err(|error| BackendError::io("canonicalize trusted root", root, error))?;
     let mut existing = target;
     loop {
         match fs::symlink_metadata(existing) {
@@ -298,6 +296,15 @@ pub(crate) fn ensure_existing_components_safe(root: &Path, target: &Path) -> Bac
     }
     let canonical_existing = fs::canonicalize(existing)
         .map_err(|error| BackendError::io("canonicalize mutation ancestor", existing, error))?;
+    // A canonical path contains no links, so when it lies textually below `root` it lies
+    // below `root`'s real location. Callers holding an already canonical root (the sync
+    // engine, under the maintenance lock) thereby skip one canonicalize per mutation; any
+    // other root is canonicalized as before.
+    if canonical_existing.starts_with(root) {
+        return Ok(());
+    }
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|error| BackendError::io("canonicalize trusted root", root, error))?;
     if !canonical_existing.starts_with(&canonical_root) {
         return Err(BackendError::InvalidPath(format!(
             "{} resolves outside {}",
@@ -383,25 +390,37 @@ pub(crate) fn rename_file_no_reparse(root: &Path, from: &Path, to: &Path) -> Bac
     require_regular_file(to)
 }
 
-/// Windows reports a file briefly held open by another process (antivirus scanning a file
-/// that was just written, the search indexer) as `PermissionDenied`; retry for up to ~2 s.
+/// Windows fails a rename/remove of a file briefly held open by another process (antivirus
+/// scanning a file that was just written, the search indexer) with `ERROR_ACCESS_DENIED` (5),
+/// `ERROR_SHARING_VIOLATION` (32) or `ERROR_LOCK_VIOLATION` (33). Only 5 maps to
+/// `PermissionDenied`; std reports 32 and 33 as an uncategorized kind, so the raw codes are
+/// matched. Retries for up to ~2 s.
 fn retry_sharing_violation(
     mut operation: impl FnMut() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut attempts = 0;
     loop {
         match operation() {
-            Err(error)
-                if cfg!(windows)
-                    && error.kind() == std::io::ErrorKind::PermissionDenied
-                    && attempts < 20 =>
-            {
+            Err(error) if cfg!(windows) && is_sharing_violation(&error) && attempts < 20 => {
                 attempts += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             other => return other,
         }
     }
+}
+
+/// Windows error codes worth retrying (see [`retry_sharing_violation`]). Pure, so it is
+/// tested on every platform; only Windows acts on it.
+fn is_sharing_violation(error: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
 }
 
 /// Removes the regular file `path` below `root`. A missing file is not an error (idempotent
@@ -562,7 +581,23 @@ const fn has_windows_reparse_attribute(_metadata: &fs::Metadata) -> bool {
 mod long_path_tests {
     use std::path::Path;
 
-    use super::{verbatim_path_string, PackRoot};
+    use super::{is_sharing_violation, verbatim_path_string, PackRoot};
+
+    #[test]
+    fn sharing_violation_codes_are_retryable() {
+        for code in [5, 32, 33] {
+            assert!(is_sharing_violation(&std::io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        assert!(is_sharing_violation(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_sharing_violation(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!is_sharing_violation(&std::io::Error::from_raw_os_error(2)));
+    }
 
     #[test]
     fn verbatim_form_covers_drive_unc_and_existing_prefixes() {
