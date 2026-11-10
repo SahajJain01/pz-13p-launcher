@@ -136,12 +136,20 @@ fn apply_from_source_locked(
     })
 }
 
-pub(crate) fn has_applied_state_locked(maintenance: &MaintenanceLock) -> BackendResult<bool> {
-    store::has_state(maintenance.workshop())
+/// Whether a committed, pending or half-cleaned optimization exists. Not a pure read: it
+/// first repairs interrupted manifest/owner publication (NS-9, see `store::repair_publication`).
+pub(crate) fn recover_and_check_applied_locked(
+    maintenance: &MaintenanceLock,
+) -> BackendResult<bool> {
+    Ok(store::recover_active_state(maintenance.workshop())?.has_state())
 }
 
-pub(crate) fn has_pending_state_locked(maintenance: &MaintenanceLock) -> BackendResult<bool> {
-    store::has_pending(maintenance.workshop())
+/// Whether a pending (uncommitted) Apply needs rollback. Repairs publication like
+/// [`recover_and_check_applied_locked`].
+pub(crate) fn recover_and_check_pending_locked(
+    maintenance: &MaintenanceLock,
+) -> BackendResult<bool> {
+    Ok(store::recover_active_state(maintenance.workshop())?.has_pending())
 }
 
 #[cfg(test)]

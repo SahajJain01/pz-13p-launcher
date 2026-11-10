@@ -9,6 +9,7 @@ use crate::{
 pub(super) const MANIFEST_VERSION: u32 = 1;
 pub(super) const MANIFEST_FILE: &str = "optimizations.json";
 pub(super) const PENDING_FILE: &str = "optimizations.pending.json";
+pub(super) const PENDING_TEMP_FILE: &str = "optimizations.pending.tmp";
 pub(super) const CLEANUP_FILE: &str = "optimizations.cleanup.json";
 pub(super) const OWNER_FILE: &str = "optimizations.owner";
 

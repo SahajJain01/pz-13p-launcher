@@ -188,7 +188,9 @@ pub(crate) fn play(
     let config = crate::settings::config_root(&app_handle).map_err(|error| error.to_string())?;
     let preferences =
         crate::settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
-    if optimization::has_pending_state_locked(&maintenance).map_err(|error| error.to_string())? {
+    if optimization::recover_and_check_pending_locked(&maintenance)
+        .map_err(|error| error.to_string())?
+    {
         let destination = roots::discovered_game_root()?;
         optimization::recover_pending_at_root_locked(&maintenance, &destination)
             .map_err(|error| error.to_string())?;
@@ -237,7 +239,7 @@ pub(crate) fn prepare_session_lease_at_root(
 ) -> BackendResult<MaintenanceLock> {
     let maintenance = lock::acquire_maintenance_lock(workshop)?;
     lock::ensure_no_interrupted_delete_locked(&maintenance)?;
-    if optimization::has_pending_state_locked(&maintenance)? {
+    if optimization::recover_and_check_pending_locked(&maintenance)? {
         let destination = pending_destination.ok_or_else(|| {
             BackendError::NotFound(
                 "Game root is required to recover pending optimizations before Play".to_owned(),

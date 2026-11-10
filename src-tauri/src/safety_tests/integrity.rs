@@ -4,7 +4,7 @@ use sha2::Digest;
 use tempfile::TempDir;
 
 use crate::{
-    delete_everything_at_roots,
+    maintenance::delete_everything_at_roots,
     optimization::{apply_to_root, recover_pending_at_root, restore_to_root},
 };
 

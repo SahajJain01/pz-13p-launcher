@@ -1,0 +1,214 @@
+//! Delete Data, Delete Everything and full-restore orchestration (AR-1).
+//!
+//! `main.rs` only shows the native confirmation dialog and hands the resulting
+//! [`Confirmed`] token to the `*_at_path` entry points here. Everything after confirmation —
+//! root trust, the maintenance lock, pending recovery, the Delete Everything phase marker,
+//! Data clearing and the Game-folder restore — lives in this module.
+use std::path::{Path, PathBuf};
+
+use crate::{
+    cleanup::{self, CleanupMode, CleanupResult},
+    error::{BackendError, BackendResult},
+    lock::{self, DeleteEverythingPhase, DeleteEverythingState, MaintenanceLock},
+    optimization::{self, RestoreResult},
+    paths, roots,
+};
+
+const GAME_ROOT_MISSING: &str = "Could not locate ProjectZomboid install directory";
+
+/// Proof that the user approved a destructive action in the native dialog (AR-4).
+///
+/// Only [`confirm`] can mint one outside tests, and every destructive entry point requires
+/// it, so a wrapper that forgets to await the dialog no longer compiles.
+pub(crate) struct Confirmed(());
+
+impl Confirmed {
+    #[cfg(test)]
+    pub(crate) const fn for_test() -> Self {
+        Self(())
+    }
+}
+
+/// Turns the native dialog answer into a [`Confirmed`] token, or `Cancelled`.
+pub(crate) fn confirm(answer: bool) -> BackendResult<Confirmed> {
+    execute_if_confirmed(answer, || Ok(Confirmed(())))
+}
+
+pub(crate) fn execute_if_confirmed<T>(
+    confirmed: bool,
+    operation: impl FnOnce() -> BackendResult<T>,
+) -> BackendResult<T> {
+    if confirmed {
+        operation()
+    } else {
+        Err(BackendError::Cancelled)
+    }
+}
+
+pub(crate) fn restore_optimizations_at_path(
+    _confirmed: &Confirmed,
+    workshop_path: &str,
+) -> Result<RestoreResult, String> {
+    let workshop = roots::trusted_workshop(workshop_path)?;
+    let maintenance =
+        lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+    lock::ensure_no_interrupted_delete_locked(&maintenance).map_err(|error| error.to_string())?;
+    if !optimization::recover_and_check_applied_locked(&maintenance)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(RestoreResult {
+            restored: false,
+            files: 0,
+        });
+    }
+    let game_root = roots::discovered_game_root()?;
+    let plan = optimization::prepare_restore_at_root_locked(&maintenance, &game_root)
+        .map_err(|error| error.to_string())?;
+    optimization::execute_restore_plan_locked(&maintenance, plan).map_err(|error| error.to_string())
+}
+
+pub(crate) fn delete_data_at_path(
+    _confirmed: &Confirmed,
+    workshop_path: &str,
+) -> Result<CleanupResult, String> {
+    let workshop = roots::trusted_workshop(workshop_path)?;
+    delete_data_resolving_game_root(&workshop, roots::game_root).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn delete_data_at_root(workshop: &Path) -> BackendResult<CleanupResult> {
+    delete_data_at_roots(workshop, None)
+}
+
+#[cfg(test)]
+pub(crate) fn delete_data_at_roots(
+    workshop: &Path,
+    game_root: Option<&Path>,
+) -> BackendResult<CleanupResult> {
+    delete_data_resolving_game_root(workshop, || game_root.map(Path::to_path_buf))
+}
+
+/// Delete Data needs the Game root only to recover a pending optimization transaction, so
+/// it is discovered lazily and a missing PZ install does not block clearing Data (NS-4).
+pub(crate) fn delete_data_resolving_game_root(
+    workshop: &Path,
+    resolve_game_root: impl FnOnce() -> Option<PathBuf>,
+) -> BackendResult<CleanupResult> {
+    let maintenance = lock::acquire_maintenance_lock(workshop)?;
+    lock::ensure_no_interrupted_delete_locked(&maintenance)?;
+    if optimization::recover_and_check_pending_locked(&maintenance)? {
+        let destination = resolve_game_root().ok_or_else(|| {
+            BackendError::NotFound(
+                "Game root is required to recover pending optimizations before deleting Data"
+                    .to_owned(),
+            )
+        })?;
+        optimization::recover_pending_at_root_locked(&maintenance, &destination)?;
+    }
+    cleanup::clear_data_root(
+        &paths::workshop_zomboid_root(maintenance.workshop()),
+        CleanupMode::PreserveUserConfig,
+    )
+}
+
+pub(crate) fn delete_everything_at_path(
+    _confirmed: &Confirmed,
+    workshop_path: &str,
+) -> Result<CleanupResult, String> {
+    let workshop = roots::trusted_workshop(workshop_path)?;
+    let maintenance =
+        lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+    delete_everything_locked_with_hook(&maintenance, roots::game_root, || Ok(()))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn delete_everything_at_roots(
+    workshop: &Path,
+    game_root: Option<&Path>,
+) -> BackendResult<CleanupResult> {
+    let maintenance = lock::acquire_maintenance_lock(workshop)?;
+    delete_everything_locked_with_hook(&maintenance, || game_root.map(Path::to_path_buf), || Ok(()))
+}
+
+#[cfg(test)]
+pub(crate) fn delete_everything_at_roots_with_post_clear_failure(
+    workshop: &Path,
+    game_root: Option<&Path>,
+) -> BackendResult<CleanupResult> {
+    let maintenance = lock::acquire_maintenance_lock(workshop)?;
+    delete_everything_locked_with_hook(
+        &maintenance,
+        || game_root.map(Path::to_path_buf),
+        || {
+            Err(BackendError::InvalidManifest(
+                "injected post-clear restore failure".to_owned(),
+            ))
+        },
+    )
+}
+
+/// Clears all Data contents, then undoes every manifest-owned Game-folder change.
+///
+/// The phase marker and optimization state are each loaded (and, where needed, recovered)
+/// exactly once (NS-9). The Game root is resolved only when there is something to restore
+/// or an interrupted run recorded one, so a missing PZ install does not block clearing Data.
+fn delete_everything_locked_with_hook(
+    maintenance: &MaintenanceLock,
+    resolve_game_root: impl FnOnce() -> Option<PathBuf>,
+    after_data_clear: impl FnOnce() -> BackendResult<()>,
+) -> BackendResult<CleanupResult> {
+    let existing_state = lock::load_or_recover_delete_everything_state(maintenance.workshop())?;
+    let applied = optimization::recover_and_check_applied_locked(maintenance)?;
+    let interrupted_destination = existing_state
+        .as_ref()
+        .is_some_and(|state| state.destination_root.is_some());
+    let game_root = if applied || interrupted_destination {
+        Some(
+            resolve_game_root()
+                .ok_or_else(|| BackendError::NotFound(GAME_ROOT_MISSING.to_owned()))?,
+        )
+    } else {
+        None
+    };
+    let restore_plan = match (&game_root, applied) {
+        (Some(destination), true) => Some(optimization::prepare_restore_at_root_locked(
+            maintenance,
+            destination,
+        )?),
+        _ => None,
+    };
+    let destination_identity = game_root.as_deref().map(paths::root_identity).transpose()?;
+    let state = match existing_state {
+        Some(state) if state.destination_root == destination_identity => state,
+        Some(_) => {
+            return Err(BackendError::InvalidManifest(
+                "Delete Everything recovery belongs to a different Game root".to_owned(),
+            ))
+        }
+        None => {
+            let planned_removed = cleanup::preflight_clear_data_root(
+                &paths::workshop_zomboid_root(maintenance.workshop()),
+                CleanupMode::Everything,
+            )?;
+            let state = DeleteEverythingState::clearing(destination_identity, planned_removed);
+            lock::write_delete_everything_state(maintenance.workshop(), &state)?;
+            state
+        }
+    };
+    if matches!(state.phase, DeleteEverythingPhase::ClearingData) {
+        cleanup::clear_data_root(
+            &paths::workshop_zomboid_root(maintenance.workshop()),
+            CleanupMode::Everything,
+        )?;
+        lock::write_delete_everything_state(maintenance.workshop(), &state.cleared())?;
+    }
+    after_data_clear()?;
+    if let Some(plan) = restore_plan {
+        optimization::execute_restore_plan_locked(maintenance, plan)?;
+    }
+    lock::finish_delete_everything(maintenance.workshop())?;
+    Ok(CleanupResult {
+        removed: state.removed(),
+    })
+}

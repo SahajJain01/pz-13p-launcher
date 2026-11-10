@@ -4,7 +4,7 @@ use tempfile::TempDir;
 
 use crate::{
     cleanup::{clear_data_root, CleanupMode},
-    delete_everything_at_roots,
+    maintenance::delete_everything_at_roots,
     optimization::apply_to_root,
 };
 
@@ -14,7 +14,7 @@ use super::helpers::{fixture_roots, write};
 fn destructive_command_boundary_does_not_run_mutation_when_cancelled() {
     let mutated = std::cell::Cell::new(false);
 
-    let result = crate::execute_if_confirmed(false, || {
+    let result = crate::maintenance::execute_if_confirmed(false, || {
         mutated.set(true);
         Ok(())
     });
@@ -27,7 +27,7 @@ fn destructive_command_boundary_does_not_run_mutation_when_cancelled() {
 fn destructive_command_boundary_runs_mutation_only_after_confirmation() {
     let mutated = std::cell::Cell::new(false);
 
-    let result = crate::execute_if_confirmed(true, || {
+    let result = crate::maintenance::execute_if_confirmed(true, || {
         mutated.set(true);
         Ok(())
     });
@@ -168,4 +168,58 @@ fn cleanup_rejects_dangling_data_root_instead_of_treating_it_as_missing() {
     // Then
     assert!(result.is_err());
     assert!(fs::symlink_metadata(&data).is_ok());
+}
+
+#[test]
+fn confirmation_token_is_issued_only_for_an_approved_dialog() {
+    // The destructive `*_at_path` entry points require a `Confirmed`; only `confirm(true)`
+    // can mint one outside tests (AR-4).
+    assert!(matches!(
+        crate::maintenance::confirm(false),
+        Err(crate::error::BackendError::Cancelled)
+    ));
+    assert!(crate::maintenance::confirm(true).is_ok());
+}
+
+#[test]
+fn confirmed_entry_points_still_validate_the_workshop_path_first() {
+    let confirmed = crate::maintenance::Confirmed::for_test();
+
+    assert_eq!(
+        crate::maintenance::delete_data_at_path(&confirmed, "").err(),
+        Some("Workshop path is empty".to_owned())
+    );
+    assert_eq!(
+        crate::maintenance::delete_everything_at_path(&confirmed, "").err(),
+        Some("Workshop path is empty".to_owned())
+    );
+    assert_eq!(
+        crate::maintenance::restore_optimizations_at_path(&confirmed, "").err(),
+        Some("Workshop path is empty".to_owned())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn clear_data_root_rejects_special_entries_before_removing_anything() {
+    // Given: a regular file beside a socket (neither a regular file nor a directory)
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let data = temp.path().join("Zomboid");
+    for index in 0..8 {
+        write(
+            &data.join(format!("file-{index}.txt")),
+            b"keep until planned",
+        );
+    }
+    let _socket = std::os::unix::net::UnixListener::bind(data.join("socket"))
+        .expect("socket fixture should be created");
+
+    // When
+    let result = clear_data_root(&data, CleanupMode::Everything);
+
+    // Then: the shared plan (NS-16) fails closed before the first removal
+    assert!(result.is_err());
+    for index in 0..8 {
+        assert!(data.join(format!("file-{index}.txt")).exists());
+    }
 }

@@ -10,7 +10,7 @@ use crate::{
 
 use super::{
     integrity,
-    model::{Manifest, CLEANUP_FILE, MANIFEST_FILE, PENDING_FILE},
+    model::{Manifest, CLEANUP_FILE, MANIFEST_FILE, PENDING_FILE, PENDING_TEMP_FILE},
 };
 
 pub(super) fn manifest_path(workshop: &Path) -> PathBuf {
@@ -19,6 +19,10 @@ pub(super) fn manifest_path(workshop: &Path) -> PathBuf {
 
 pub(super) fn pending_path(workshop: &Path) -> PathBuf {
     launcher_root(workshop).join(PENDING_FILE)
+}
+
+fn pending_temp_path(workshop: &Path) -> PathBuf {
+    launcher_root(workshop).join(PENDING_TEMP_FILE)
 }
 
 fn cleanup_path(workshop: &Path) -> PathBuf {
@@ -33,27 +37,36 @@ pub(super) fn read_pending(workshop: &Path) -> BackendResult<Option<Manifest>> {
     read_at(workshop, &pending_path(workshop))
 }
 
-pub(super) fn has_state(workshop: &Path) -> BackendResult<bool> {
-    if cleanup_exists(workshop)? {
-        reject_active_markers_during_cleanup(workshop)?;
-        return Ok(true);
+/// Which optimization state files are active, after repairing interrupted publication.
+pub(super) struct ActiveState {
+    cleanup: bool,
+    pending: bool,
+    committed: bool,
+}
+
+impl ActiveState {
+    /// A half-finished cleanup still counts as applied state, so restore finishes it.
+    pub(super) const fn has_state(&self) -> bool {
+        self.cleanup || self.pending || self.committed
     }
-    repair_publication(workshop)?;
-    let pending = read_pending(workshop)?.is_some();
-    let committed = read_manifest(workshop)?.is_some();
-    if pending && committed {
-        Err(BackendError::InvalidManifest(
-            "committed and pending manifests cannot coexist".to_owned(),
-        ))
-    } else {
-        Ok(pending || committed)
+
+    /// A half-finished cleanup has nothing left to roll back.
+    pub(super) const fn has_pending(&self) -> bool {
+        !self.cleanup && self.pending
     }
 }
 
-pub(super) fn has_pending(workshop: &Path) -> BackendResult<bool> {
+/// Inspects the manifest state files (NS-15). Not a pure read: unless a cleanup marker is
+/// present it first runs [`repair_publication`], which can finish or discard an interrupted
+/// publication (NS-9).
+pub(super) fn recover_active_state(workshop: &Path) -> BackendResult<ActiveState> {
     if cleanup_exists(workshop)? {
         reject_active_markers_during_cleanup(workshop)?;
-        return Ok(false);
+        return Ok(ActiveState {
+            cleanup: true,
+            pending: false,
+            committed: false,
+        });
     }
     repair_publication(workshop)?;
     let pending = read_pending(workshop)?.is_some();
@@ -63,7 +76,11 @@ pub(super) fn has_pending(workshop: &Path) -> BackendResult<bool> {
             "committed and pending manifests cannot coexist".to_owned(),
         ))
     } else {
-        Ok(pending)
+        Ok(ActiveState {
+            cleanup: false,
+            pending,
+            committed,
+        })
     }
 }
 
@@ -99,11 +116,10 @@ fn read_absent_state(workshop: &Path, requested: &Path) -> BackendResult<Option<
     if fs::symlink_metadata(&alternate).is_ok() {
         return Ok(None);
     }
-    let launcher = launcher_root(workshop);
     for partial in [
         integrity::path(workshop),
         integrity::temporary_path(workshop),
-        launcher.join("optimizations.pending.tmp"),
+        pending_temp_path(workshop),
     ] {
         match fs::symlink_metadata(&partial) {
             Ok(_) => {
@@ -123,7 +139,7 @@ pub(super) fn write_pending(workshop: &Path, manifest: &Manifest) -> BackendResu
     ensure_existing_components_safe(workshop, &launcher)?;
     fs::create_dir_all(&launcher)
         .map_err(|error| BackendError::io("create launcher directory", &launcher, error))?;
-    let temporary = launcher.join("optimizations.pending.tmp");
+    let temporary = pending_temp_path(workshop);
     let owner_temporary = integrity::temporary_path(workshop);
     remove_file_if_exists(workshop, &temporary, "remove stale pending manifest")?;
     remove_file_if_exists(workshop, &owner_temporary, "remove stale ownership sidecar")?;
@@ -151,7 +167,7 @@ pub(super) fn write_pending(workshop: &Path, manifest: &Manifest) -> BackendResu
 pub(super) fn repair_publication(workshop: &Path) -> BackendResult<()> {
     let committed = manifest_path(workshop);
     let pending = pending_path(workshop);
-    let manifest_temporary = launcher_root(workshop).join("optimizations.pending.tmp");
+    let manifest_temporary = pending_temp_path(workshop);
     let owner = integrity::path(workshop);
     let owner_temporary = integrity::temporary_path(workshop);
     let committed_exists = path_exists(&committed)?;
@@ -332,7 +348,7 @@ pub(super) fn remove_pending_state(workshop: &Path) -> BackendResult<()> {
     )?;
     remove_file_if_exists(
         workshop,
-        &launcher_root(workshop).join("optimizations.pending.tmp"),
+        &pending_temp_path(workshop),
         "remove temporary pending manifest",
     )?;
     remove_file_if_exists(workshop, &pending_path(workshop), "remove pending manifest")

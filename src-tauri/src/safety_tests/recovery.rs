@@ -3,9 +3,11 @@ use std::fs;
 use tempfile::TempDir;
 
 use crate::{
-    delete_data_at_root, delete_data_at_roots, delete_everything_at_roots,
-    delete_everything_at_roots_with_post_clear_failure,
     launch::prepare_session_lease_at_root,
+    maintenance::{
+        delete_data_at_root, delete_data_at_roots, delete_everything_at_roots,
+        delete_everything_at_roots_with_post_clear_failure,
+    },
     optimization::{
         apply_to_root, optimization_status_at_root, recover_pending_at_root, StatusKind,
     },
@@ -592,7 +594,7 @@ fn delete_data_resolves_game_root_only_for_pending_recovery() {
     let resolved = std::cell::Cell::new(false);
 
     // When
-    let result = crate::delete_data_resolving_game_root(&workshop, || {
+    let result = crate::maintenance::delete_data_resolving_game_root(&workshop, || {
         resolved.set(true);
         None
     });
@@ -615,7 +617,7 @@ fn delete_data_resolves_game_root_when_pending_recovery_is_required() {
     let resolved = std::cell::Cell::new(false);
 
     // When
-    let result = crate::delete_data_resolving_game_root(&workshop, || {
+    let result = crate::maintenance::delete_data_resolving_game_root(&workshop, || {
         resolved.set(true);
         Some(game.clone())
     });
@@ -640,7 +642,7 @@ fn delete_data_without_game_root_refuses_pending_recovery() {
     );
 
     // When
-    let result = crate::delete_data_resolving_game_root(&workshop, || None);
+    let result = crate::maintenance::delete_data_resolving_game_root(&workshop, || None);
 
     // Then
     assert!(matches!(

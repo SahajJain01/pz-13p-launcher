@@ -28,7 +28,7 @@ pub(crate) struct DeleteEverythingState {
     version: u32,
     pub(crate) destination_root: Option<String>,
     pub(crate) phase: DeleteEverythingPhase,
-    pub(crate) removed: Option<u64>,
+    removed: Option<u64>,
 }
 
 impl DeleteEverythingState {
@@ -48,6 +48,15 @@ impl DeleteEverythingState {
             phase: DeleteEverythingPhase::DataCleared,
             removed: self.removed,
         }
+    }
+
+    /// The Data entry count planned before clearing started (NS-17).
+    ///
+    /// Delete Everything reports this planned count on purpose, not the count the clear
+    /// actually removed, so a retried run reports the same number as the interrupted one.
+    /// `validate` guarantees the value is present on every loaded or written state.
+    pub(crate) fn removed(&self) -> u64 {
+        self.removed.unwrap_or_default()
     }
 
     fn validate(&self) -> BackendResult<()> {

@@ -3,9 +3,9 @@ use std::fs;
 use tempfile::TempDir;
 
 use crate::{
-    delete_data_at_root, delete_everything_at_roots,
     error::BackendError,
     lock::{acquire_maintenance_lock, ensure_process_names_allow_maintenance},
+    maintenance::{delete_data_at_root, delete_everything_at_roots},
     optimization::{
         apply_to_root, optimization_status_at_root, recover_pending_at_root, restore_to_root,
     },

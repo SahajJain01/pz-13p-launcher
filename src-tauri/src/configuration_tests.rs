@@ -37,7 +37,7 @@ fn delete_data_preserves_top_level_archive_but_clears_nested_copy() {
     let data = paths::workshop_zomboid_root(temp.path());
     fs::create_dir_all(data.join("Workshop")).unwrap();
     fs::write(data.join("Workshop/Launcher.xml"), b"obsolete").unwrap();
-    crate::delete_data_at_root(temp.path()).unwrap();
+    crate::maintenance::delete_data_at_root(temp.path()).unwrap();
     assert_eq!(fs::read(&source).unwrap(), original);
     assert!(!data.join("Workshop").exists());
 }
@@ -172,7 +172,7 @@ fn legacy_manifest_without_archive_metadata_remains_restorable() {
         fs::read_to_string(paths::launcher_root(&workshop).join("optimizations.json")).unwrap();
     assert!(!manifest.contains("archive"));
     assert!(!archive::source_path(&workshop).exists());
-    crate::delete_everything_at_roots(&workshop, Some(&game)).unwrap();
+    crate::maintenance::delete_everything_at_roots(&workshop, Some(&game)).unwrap();
     assert_eq!(fs::read(game.join("old-file")).unwrap(), b"original");
 }
 
@@ -433,7 +433,7 @@ fn archive_apply_and_delete_everything_preserve_top_level_archive_for_reapply() 
     assert!(!paths::optimization_backup_root(&workshop)
         .join("media/new.txt")
         .exists());
-    crate::delete_everything_at_roots(&workshop, Some(&game)).unwrap();
+    crate::maintenance::delete_everything_at_roots(&workshop, Some(&game)).unwrap();
     assert_eq!(
         fs::read(game.join("zombie/original.txt")).unwrap(),
         b"vanilla"

@@ -7,6 +7,7 @@ mod discovery;
 mod error;
 mod launch;
 mod lock;
+mod maintenance;
 mod optimization;
 mod paths;
 mod roots;
@@ -17,9 +18,7 @@ mod configuration_tests;
 #[cfg(test)]
 mod safety_tests;
 
-use std::path::Path;
-
-use cleanup::{CleanupMode, CleanupResult};
+use cleanup::CleanupResult;
 use discovery::DetectResp;
 use optimization::{ApplyResult, OptimizationStatus, RestoreResult};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -147,30 +146,14 @@ async fn restore_optimizations(
     app_handle: tauri::AppHandle,
     workshop_path: String,
 ) -> Result<RestoreResult, String> {
-    require_confirmation(
+    let confirmed = require_confirmation(
         &app_handle,
         "Restore Original Files",
         "Restore every backed-up original file?",
     )
     .await?;
-    native_task(move || restore_optimizations_at_path(&workshop_path)).await
-}
-
-fn restore_optimizations_at_path(workshop_path: &str) -> Result<RestoreResult, String> {
-    let workshop = roots::trusted_workshop(workshop_path)?;
-    let maintenance =
-        lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
-    lock::ensure_no_interrupted_delete_locked(&maintenance).map_err(|error| error.to_string())?;
-    if !optimization::has_applied_state_locked(&maintenance).map_err(|error| error.to_string())? {
-        return Ok(RestoreResult {
-            restored: false,
-            files: 0,
-        });
-    }
-    let game_root = roots::discovered_game_root()?;
-    let plan = optimization::prepare_restore_at_root_locked(&maintenance, &game_root)
-        .map_err(|error| error.to_string())?;
-    optimization::execute_restore_plan_locked(&maintenance, plan).map_err(|error| error.to_string())
+    native_task(move || maintenance::restore_optimizations_at_path(&confirmed, &workshop_path))
+        .await
 }
 
 #[tauri::command]
@@ -178,54 +161,13 @@ async fn delete_data(
     app_handle: tauri::AppHandle,
     workshop_path: String,
 ) -> Result<CleanupResult, String> {
-    require_confirmation(
+    let confirmed = require_confirmation(
         &app_handle,
         "Delete Data",
         "Delete Data contents except Lua, Mods, and options.ini? The top-level Launcher.xml outside Data will be preserved. Anything inside Data/Workshop will be deleted. Data deletion cannot be undone.",
     )
     .await?;
-    native_task(move || delete_data_at_path(&workshop_path)).await
-}
-
-fn delete_data_at_path(workshop_path: &str) -> Result<CleanupResult, String> {
-    let workshop = roots::trusted_workshop(workshop_path)?;
-    delete_data_resolving_game_root(&workshop, roots::game_root).map_err(|error| error.to_string())
-}
-
-#[cfg(test)]
-pub(crate) fn delete_data_at_root(workshop: &Path) -> error::BackendResult<CleanupResult> {
-    delete_data_at_roots(workshop, None)
-}
-
-#[cfg(test)]
-pub(crate) fn delete_data_at_roots(
-    workshop: &Path,
-    game_root: Option<&Path>,
-) -> error::BackendResult<CleanupResult> {
-    delete_data_resolving_game_root(workshop, || game_root.map(Path::to_path_buf))
-}
-
-/// Delete Data needs the Game root only to recover a pending optimization transaction, so
-/// it is discovered lazily and a missing PZ install does not block clearing Data (NS-4).
-pub(crate) fn delete_data_resolving_game_root(
-    workshop: &Path,
-    resolve_game_root: impl FnOnce() -> Option<std::path::PathBuf>,
-) -> error::BackendResult<CleanupResult> {
-    let maintenance = lock::acquire_maintenance_lock(workshop)?;
-    lock::ensure_no_interrupted_delete_locked(&maintenance)?;
-    if optimization::has_pending_state_locked(&maintenance)? {
-        let destination = resolve_game_root().ok_or_else(|| {
-            error::BackendError::NotFound(
-                "Game root is required to recover pending optimizations before deleting Data"
-                    .to_owned(),
-            )
-        })?;
-        optimization::recover_pending_at_root_locked(&maintenance, &destination)?;
-    }
-    cleanup::clear_data_root(
-        &paths::workshop_zomboid_root(maintenance.workshop()),
-        CleanupMode::PreserveUserConfig,
-    )
+    native_task(move || maintenance::delete_data_at_path(&confirmed, &workshop_path)).await
 }
 
 #[tauri::command]
@@ -233,42 +175,25 @@ async fn delete_everything(
     app_handle: tauri::AppHandle,
     workshop_path: String,
 ) -> Result<CleanupResult, String> {
-    require_confirmation(
+    let confirmed = require_confirmation(
         &app_handle,
         "Delete Everything",
         "Delete all Data contents and automatically restore all Optimization-owned Game files? The top-level Launcher.xml outside Data, unrelated Game files, and saved launcher settings stay untouched. Data deletion cannot be undone.",
     )
     .await?;
-    native_task(move || delete_everything_at_path(&workshop_path)).await
+    native_task(move || maintenance::delete_everything_at_path(&confirmed, &workshop_path)).await
 }
 
-fn delete_everything_at_path(workshop_path: &str) -> Result<CleanupResult, String> {
-    let workshop = roots::trusted_workshop(workshop_path)?;
-    let maintenance =
-        lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
-    let interrupted_destination = lock::load_or_recover_delete_everything_state(&workshop)
-        .map_err(|error| error.to_string())?
-        .and_then(|state| state.destination_root);
-    let game_root = if optimization::has_applied_state_locked(&maintenance)
-        .map_err(|error| error.to_string())?
-        || interrupted_destination.is_some()
-    {
-        Some(roots::discovered_game_root()?)
-    } else {
-        None
-    };
-    delete_everything_locked(&maintenance, game_root.as_deref()).map_err(|error| error.to_string())
-}
-
+/// Shows the native warning dialog; only an explicit approval yields a [`maintenance::Confirmed`].
 async fn require_confirmation(
     app_handle: &tauri::AppHandle,
     title: &str,
     message: &str,
-) -> Result<(), String> {
+) -> Result<maintenance::Confirmed, String> {
     let app_handle = app_handle.clone();
     let title = title.to_owned();
     let message = message.to_owned();
-    let confirmed = tauri::async_runtime::spawn_blocking(move || {
+    let answer = tauri::async_runtime::spawn_blocking(move || {
         app_handle
             .dialog()
             .message(message)
@@ -282,107 +207,7 @@ async fn require_confirmation(
     })
     .await
     .map_err(|error| format!("Failed to show native confirmation: {error}"))?;
-    execute_if_confirmed(confirmed, || Ok(())).map_err(|error| error.to_string())
-}
-
-pub(crate) fn execute_if_confirmed<T>(
-    confirmed: bool,
-    operation: impl FnOnce() -> error::BackendResult<T>,
-) -> error::BackendResult<T> {
-    if confirmed {
-        operation()
-    } else {
-        Err(error::BackendError::Cancelled)
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn delete_everything_at_roots(
-    workshop: &Path,
-    game_root: Option<&Path>,
-) -> error::BackendResult<CleanupResult> {
-    let maintenance = lock::acquire_maintenance_lock(workshop)?;
-    delete_everything_locked(&maintenance, game_root)
-}
-
-fn delete_everything_locked(
-    maintenance: &lock::MaintenanceLock,
-    game_root: Option<&Path>,
-) -> error::BackendResult<CleanupResult> {
-    delete_everything_locked_with_hook(maintenance, game_root, || Ok(()))
-}
-
-fn delete_everything_locked_with_hook(
-    maintenance: &lock::MaintenanceLock,
-    game_root: Option<&Path>,
-    after_data_clear: impl FnOnce() -> error::BackendResult<()>,
-) -> error::BackendResult<CleanupResult> {
-    let existing_state = lock::load_or_recover_delete_everything_state(maintenance.workshop())?;
-    let restore_plan = if optimization::has_applied_state_locked(maintenance)? {
-        let destination = game_root.ok_or_else(|| {
-            error::BackendError::NotFound(
-                "Could not locate ProjectZomboid install directory".to_owned(),
-            )
-        })?;
-        Some(optimization::prepare_restore_at_root_locked(
-            maintenance,
-            destination,
-        )?)
-    } else {
-        None
-    };
-    let destination_identity = game_root.map(paths::root_identity).transpose()?;
-    let state = match existing_state {
-        Some(state) if state.destination_root == destination_identity => state,
-        Some(_) => {
-            return Err(error::BackendError::InvalidManifest(
-                "Delete Everything recovery belongs to a different Game root".to_owned(),
-            ))
-        }
-        None => {
-            let planned_removed = cleanup::preflight_clear_data_root(
-                &paths::workshop_zomboid_root(maintenance.workshop()),
-                CleanupMode::Everything,
-            )?;
-            let state =
-                lock::DeleteEverythingState::clearing(destination_identity, planned_removed);
-            lock::write_delete_everything_state(maintenance.workshop(), &state)?;
-            state
-        }
-    };
-    let cleanup_result = if matches!(state.phase, lock::DeleteEverythingPhase::ClearingData) {
-        let result = cleanup::clear_data_root(
-            &paths::workshop_zomboid_root(maintenance.workshop()),
-            CleanupMode::Everything,
-        )?;
-        lock::write_delete_everything_state(maintenance.workshop(), &state.cleared())?;
-        CleanupResult {
-            removed: state.removed.unwrap_or(result.removed),
-        }
-    } else {
-        CleanupResult {
-            removed: state.removed.unwrap_or(0),
-        }
-    };
-    after_data_clear()?;
-    if let Some(plan) = restore_plan {
-        optimization::execute_restore_plan_locked(maintenance, plan)?;
-    }
-    lock::finish_delete_everything(maintenance.workshop())?;
-    Ok(cleanup_result)
-}
-
-#[cfg(test)]
-pub(crate) fn delete_everything_at_roots_with_post_clear_failure(
-    workshop: &Path,
-    game_root: Option<&Path>,
-) -> error::BackendResult<CleanupResult> {
-    let maintenance = lock::acquire_maintenance_lock(workshop)?;
-    delete_everything_locked_with_hook(&maintenance, game_root, || {
-        Err(error::BackendError::InvalidManifest(
-            "injected post-clear restore failure".to_owned(),
-        ))
-    })
+    maintenance::confirm(answer).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
