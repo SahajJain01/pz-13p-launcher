@@ -124,6 +124,7 @@ pub fn prune(
     // printed the list the owner is accepting).
     let flag_was_saved = history.incomplete;
     let on_disk = site::manifests_on_disk(site_dir)?;
+    site::refuse_case_duplicate_manifests(&on_disk)?;
     // A live release missing from the history (publish died after its channel swap) is a real
     // release: put it back before ranking, or it would be taken for an orphan once it is no
     // longer live. A lost history keeps only the live release and is marked incomplete.

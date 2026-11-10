@@ -1543,3 +1543,27 @@ fn release_ids_compare_ignoring_case() {
     assert_eq!(history_releases(&fx.site), ["r2"]);
     reconstruct(&fx.site, &fx.verifying);
 }
+
+#[cfg(unix)]
+#[test]
+fn prune_refuses_two_manifests_that_differ_only_in_case() {
+    // Only possible on a case-sensitive file system: `r3.json.zst` and `R3.json.zst` side by
+    // side are the same release id to every other comparison, so prune cannot tell which one
+    // to keep. It must refuse before deleting anything.
+    let fx = fixture();
+    site_with_orphan(&fx);
+    fs::copy(
+        site::manifest_path(&fx.site, "r3"),
+        site::manifest_path(&fx.site, "R3"),
+    )
+    .unwrap();
+    let before = snapshot(&fx.site);
+    let error = prune(&fx.site, 1, false, false).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("R3.json.zst"), "{message}");
+    assert!(message.contains("r3.json.zst"), "{message}");
+    assert!(message.contains("differ only in case"), "{message}");
+    assert_eq!(snapshot(&fx.site), before);
+    let error = prune(&fx.site, 1, true, false).unwrap_err();
+    assert!(format!("{error:#}").contains("differ only in case"));
+}

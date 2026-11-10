@@ -15,7 +15,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use pack_core::limits::CHANNEL_NAME;
 use pack_core::{
     channel_object_path, decode_manifest, manifest_object_path, pack_object_path, parse_channel,
@@ -334,6 +334,24 @@ pub fn manifests_on_disk(site: &Path) -> Result<BTreeSet<String>> {
         out.insert(release.to_owned());
     }
     Ok(out)
+}
+
+/// Refuses when two manifests on disk name the same release id ignoring case (possible only on
+/// a case-sensitive file system, e.g. `r3.json.zst` next to `R3.json.zst`). Every other
+/// comparison treats them as one release, so prune could keep one spelling and delete the
+/// other's packs; the owner must remove one by hand first.
+pub fn refuse_case_duplicate_manifests(on_disk: &BTreeSet<String>) -> Result<()> {
+    let mut seen = std::collections::BTreeMap::<String, &str>::new();
+    for release in on_disk {
+        if let Some(other) = seen.insert(release_key(release), release) {
+            bail!(
+                "manifests/{other}.json.zst and manifests/{release}.json.zst differ only in case; \
+                 they are the same release id. Remove the one that is not live (the channel names \
+                 the live spelling) and run prune again; nothing was deleted"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// What [`reconcile_history`] changed.
