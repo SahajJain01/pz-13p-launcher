@@ -173,16 +173,20 @@ After you update the game server's mods:
 3. At the end it prints the release id, how many files were added/changed/removed and how much
    new data was written. If nothing changed it says so and publishes nothing.
 
-If it fails, read the `error:` line above the **PUBLISH FAILED** banner:
+`publish.bat` checks the program's exit code exactly and shows one of three endings:
 
-- If the error says **`release <id> IS LIVE; post-publish bookkeeping failed`**, the new release
-  *did* go live (players get it), but the last step (re-reading the channel or saving
+- **Publish finished** (code 0): done.
+- **THE NEW RELEASE IS LIVE, but the publisher could not finish its bookkeeping** (code 2): the
+  error line says `release <id> IS LIVE; post-publish bookkeeping failed`. Players already get
+  the new release, but the last step (re-reading the channel or saving
   `site\.publisher\history.json`) failed, for example because the disk is full or antivirus
-  locked the file. In this case the banner's "nothing they download changed" is wrong. The
-  program exits with code 2 instead of 1. Fix the cause and run `publish.bat` (or `prune`) again;
-  it puts the release back in the history ("note: the live release was missing from the publish
-  history ... added it back"), so a later prune still counts it.
-- Any other error: nothing changed for players; the previous release stays live.
+  locked the file. Fix the cause and run `publish.bat` (or `prune`) again; it puts the release
+  back in the history ("note: the live release was missing from the publish history ... added it
+  back"), so a later prune still counts it.
+- **PUBLISH FAILED - exit code N** (any other code). If an `error:` line is shown above it, nothing
+  changed for players; the previous release stays live. If there is no `error:` line, the
+  publisher crashed (for example code 101, or a large negative Windows crash code): run `verify`
+  (below) to see which release is live, then publish again.
 
 Fix what the message says and run it again. Common messages:
 
@@ -242,10 +246,35 @@ the middle of an update can finish.
 Only releases that actually went live count toward N (they are listed in
 `site\.publisher\history.json`). A manifest left behind by a publish that failed before its
 final switch was never seen by players; prune reports it as "never published" and deletes it
-without counting it. If `history.json` is missing (for example the site was copied without the
-`.publisher` folder), prune orders releases by file date instead and says so. If the live
-release is missing from `history.json` (a publish was interrupted right after its final switch),
-publish and prune add it back first, so it is never mistaken for a "never published" manifest.
+without counting it. If the live release is missing from `history.json` (a publish was
+interrupted right after its final switch), publish and prune add it back first, so it is never
+mistaken for a "never published" manifest.
+
+**If `history.json` is lost.** When `history.json` is missing (for example the site was copied
+without the `.publisher` folder) or unreadable, the publisher cannot tell older real releases
+from leftovers of failed publishes, and it never guesses from file dates. Publish and prune then
+record only the live release, mark the history incomplete (`"incomplete": true` in
+`history.json`) and print `warning: release history was missing` (or `... was unreadable`; an
+unreadable file is first saved as `.publisher\history.unreadable-<time>.json`). While the
+history is incomplete, prune deletes **no** release or pack, only leftover temp files. It lists
+the releases in the history and the manifests that are not in it, and prints:
+
+```text
+warning: the publish history is incomplete (release history was missing); no release or pack was deleted.
+```
+
+To resolve it, best restore `site\.publisher\history.json` from a backup. Otherwise, wait until
+players have moved to a release in the history (normally one or two publishes later), check the
+list, and run:
+
+```bat
+pz13p-publish.exe prune --site C:\pz13p\site --keep 3 --accept-history --dry-run
+pz13p-publish.exe prune --site C:\pz13p\site --keep 3 --accept-history
+```
+
+`--accept-history` clears the incomplete mark and treats only the releases listed in the history
+as real: every manifest not in it is deleted as "never published", together with the packs only
+it used. Keep `.publisher\` whenever you copy or move the site (section 11).
 
 If Caddy is in the middle of sending a pack, Windows may not let prune delete it. Prune then
 prints `warning: could not delete ...`, carries on with everything else, and exits with an
@@ -276,7 +305,8 @@ It copies the installer and signature to `site\launcher\<version>\` and replaces
 
 Back up `C:\pz13p\keys\` (most important), `C:\pz13p\publisher\publish.toml` and
 `C:\pz13p\caddy\Caddyfile`. The `site` folder can be rebuilt by publishing again, but copying it
-keeps players' downloads incremental. To move servers, copy `C:\pz13p` to the new machine,
+keeps players' downloads incremental; copy it whole, including the `site\.publisher\`
+folder (the publish history, see section 9). To move servers, copy `C:\pz13p` to the new machine,
 repeat steps 3–5 and point the DNS record at the new address. Keep `keys\` outside `site\` on
 the new machine too, and run `pz13p-publish.exe verify` (section 8) once the copy is done.
 

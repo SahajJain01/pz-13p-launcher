@@ -3,21 +3,24 @@
 //!
 //! Only real releases count toward N: those in the publish history (`.publisher/history.json`)
 //! or live in the channel. A manifest that is neither is an orphan left by a publish that failed
-//! before its channel swap; no player ever saw it, so it never counts and is deleted. Without
-//! any history (lost, or a site copied without `.publisher/`) the order falls back to manifest
-//! modification times. A live release missing from the history (a publish that died after its
-//! channel swap) is added back first; see [`site::reconcile_history`].
+//! before its channel swap; no player ever saw it, so it never counts and is deleted. A live
+//! release missing from the history (a publish that died after its channel swap) is added back
+//! first; see [`site::reconcile_history`].
+//!
+//! The order is never guessed from file times. When the history is incomplete (it was missing
+//! or unreadable while the site had releases), prune deletes no release or pack, only leftover
+//! temp files, until the owner checks the list and runs `prune --accept-history`. That clears
+//! the flag and treats the listed releases as the only real ones (the rest become orphans).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
 use pack_core::is_sha256_hex;
 
 use crate::fsutil::{is_temp_name, remove_file_retry, SiteLock};
-use crate::site::{self, HistoryEntry};
+use crate::site::{self, History, HistoryLoss, HISTORY_MISSING};
 
 #[derive(Clone, Debug, Default)]
 pub struct PruneSummary {
@@ -30,8 +33,16 @@ pub struct PruneSummary {
     pub deleted_packs: Vec<String>,
     pub freed_bytes: u64,
     pub deleted_temp_files: Vec<PathBuf>,
-    /// True when there was no publish history and releases were ordered by file time.
-    pub history_missing: bool,
+    /// Set (with the reason) when the history is incomplete and nothing but temp files was
+    /// deleted.
+    pub history_incomplete: Option<String>,
+    /// While the history is incomplete: manifests on disk that it does not list. Real releases
+    /// that the lost history held, or orphans of failed publishes; prune cannot tell them apart.
+    pub unlisted_releases: Vec<String>,
+    /// `--accept-history` cleared an incomplete history in this run.
+    pub accepted_history: bool,
+    /// The `--keep` value, for the message printed while the history is incomplete.
+    pub keep: usize,
     /// Files that could not be deleted (usually in use by the web server), with the error.
     /// They are left in place; the next prune removes them.
     pub failed: Vec<(PathBuf, String)>,
@@ -41,59 +52,83 @@ pub struct PruneSummary {
 struct Ranking {
     ranked: Vec<String>,
     orphans: Vec<String>,
-    history_missing: bool,
 }
 
-fn rank(
-    on_disk: &BTreeMap<String, SystemTime>,
-    history: &[HistoryEntry],
-    live: Option<&str>,
-) -> Ranking {
-    if history.is_empty() {
-        let mut by_time: Vec<(&SystemTime, &String)> = on_disk
-            .iter()
-            .map(|(release, time)| (time, release))
-            .collect();
-        by_time.sort();
-        let mut ranked: Vec<String> = by_time
-            .into_iter()
-            .map(|(_, release)| release.clone())
-            .filter(|release| Some(release.as_str()) != live)
-            .collect();
-        // The live release is the newest whatever its file time says.
-        if let Some(live) = live.filter(|live| on_disk.contains_key(*live)) {
-            ranked.push(live.to_owned());
-        }
-        return Ranking {
-            ranked,
-            orphans: Vec::new(),
-            history_missing: true,
-        };
-    }
+fn rank(on_disk: &BTreeSet<String>, history: &History, live: Option<&str>) -> Ranking {
     let mut seen = BTreeSet::new();
     let mut ranked: Vec<String> = history
+        .releases
         .iter()
         .map(|entry| entry.release.as_str())
-        .filter(|release| Some(*release) != live && on_disk.contains_key(*release))
+        .filter(|release| Some(*release) != live && on_disk.contains(*release))
         .filter(|release| seen.insert(*release))
         .map(str::to_owned)
         .collect();
-    if let Some(live) = live.filter(|live| on_disk.contains_key(*live)) {
+    if let Some(live) = live.filter(|live| on_disk.contains(*live)) {
         ranked.push(live.to_owned());
     }
     let orphans = on_disk
-        .keys()
+        .iter()
         .filter(|release| !ranked.contains(release))
         .cloned()
         .collect();
-    Ranking {
-        ranked,
-        orphans,
-        history_missing: false,
+    Ranking { ranked, orphans }
+}
+
+/// Leftover temp files of interrupted writes in the published folders.
+fn temp_files(site_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in ["packs", "manifests", "channel", "launcher"] {
+        if let Ok(entries) = fs::read_dir(site_dir.join(dir)) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_str().is_some_and(is_temp_name) {
+                    out.push(entry.path());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn delete_temp_files(temp: Vec<PathBuf>, dry_run: bool, summary: &mut PruneSummary) {
+    if dry_run {
+        summary.deleted_temp_files = temp;
+        return;
+    }
+    for path in temp {
+        match remove_file_retry(&path) {
+            Ok(()) => summary.deleted_temp_files.push(path),
+            Err(error) => summary.failed.push((path, error.to_string())),
+        }
     }
 }
 
-pub fn prune(site_dir: &Path, keep: usize, dry_run: bool) -> Result<PruneSummary> {
+/// Writes the history (not in a dry run), first saving an unreadable one aside.
+fn persist(
+    site_dir: &Path,
+    history: &History,
+    loss: Option<&HistoryLoss>,
+    dry_run: bool,
+) -> Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+    if let Some(HistoryLoss::Unreadable { bytes, .. }) = loss {
+        let kept = site::keep_unreadable_history(site_dir, bytes)?;
+        eprintln!(
+            "warning: the unreadable history was kept as {}",
+            kept.display()
+        );
+    }
+    site::write_history(site_dir, history)
+}
+
+pub fn prune(
+    site_dir: &Path,
+    keep: usize,
+    dry_run: bool,
+    accept_history: bool,
+) -> Result<PruneSummary> {
     if keep == 0 {
         bail!("--keep must be at least 1");
     }
@@ -107,15 +142,38 @@ pub fn prune(site_dir: &Path, keep: usize, dry_run: bool) -> Result<PruneSummary
     };
     let channel = site::read_channel_unverified(site_dir)?;
     let live = channel.as_ref().map(|c| c.release.as_str());
-    let mut history = site::read_history(site_dir)?;
-    let history_missing = history.is_empty();
+    let (mut history, loss) = site::load_history(site_dir)?;
     // A live release missing from the history (publish died after its channel swap) is a real
     // release: put it back before ranking, or it would be taken for an orphan once it is no
-    // longer live. Persisted with the history write below (not in a dry run).
-    site::reconcile_history(site_dir, &mut history, channel.as_ref())?;
+    // longer live. A lost history keeps only the live release and is marked incomplete.
+    site::reconcile_history(&mut history, loss.as_ref(), channel.as_ref());
     let on_disk = site::manifests_on_disk(site_dir)?;
-    let mut ranking = rank(&on_disk, &history, live);
-    ranking.history_missing |= history_missing;
+    // No history and no channel, but manifests on disk: nothing says which are real.
+    if matches!(loss, Some(HistoryLoss::Missing)) && !on_disk.is_empty() {
+        history.mark_incomplete(HISTORY_MISSING);
+    }
+    let ranking = rank(&on_disk, &history, live);
+    let temp = temp_files(site_dir);
+    let mut summary = PruneSummary {
+        keep,
+        ..PruneSummary::default()
+    };
+
+    if history.incomplete && !accept_history {
+        // Delete no release or pack: an unlisted manifest may be a real release whose history
+        // entry was lost. Only temp leftovers go. The reconciled history is persisted.
+        summary.history_incomplete = Some(history.reason().to_owned());
+        summary.kept_releases = ranking.ranked;
+        summary.unlisted_releases = ranking.orphans;
+        delete_temp_files(temp, dry_run, &mut summary);
+        persist(site_dir, &history, loss.as_ref(), dry_run)?;
+        return Ok(summary);
+    }
+    if history.incomplete {
+        history.incomplete = false;
+        history.incomplete_reason = None;
+        summary.accepted_history = true;
+    }
 
     let mut keep_set: BTreeSet<String> = ranking.ranked.iter().rev().take(keep).cloned().collect();
     if let Some(live) = live {
@@ -134,17 +192,13 @@ pub fn prune(site_dir: &Path, keep: usize, dry_run: bool) -> Result<PruneSummary
         needed_packs.extend(manifest.packs.into_iter().map(|p| p.id));
     }
 
-    let mut summary = PruneSummary {
-        kept_releases: ranking
-            .ranked
-            .iter()
-            .filter(|r| keep_set.contains(*r))
-            .cloned()
-            .collect(),
-        orphan_releases: ranking.orphans.clone(),
-        history_missing: ranking.history_missing,
-        ..PruneSummary::default()
-    };
+    summary.kept_releases = ranking
+        .ranked
+        .iter()
+        .filter(|r| keep_set.contains(*r))
+        .cloned()
+        .collect();
+    summary.orphan_releases = ranking.orphans.clone();
     summary.deleted_releases = ranking
         .ranked
         .iter()
@@ -176,21 +230,10 @@ pub fn prune(site_dir: &Path, keep: usize, dry_run: bool) -> Result<PruneSummary
     }
     doomed_packs.sort();
 
-    let mut temp_files = Vec::new();
-    for dir in ["packs", "manifests", "channel", "launcher"] {
-        if let Ok(entries) = fs::read_dir(site_dir.join(dir)) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_str().is_some_and(is_temp_name) {
-                    temp_files.push(entry.path());
-                }
-            }
-        }
-    }
-
     if dry_run {
         summary.deleted_packs = doomed_packs.iter().map(|(id, _, _)| id.clone()).collect();
         summary.freed_bytes = doomed_packs.iter().map(|(_, _, size)| size).sum();
-        summary.deleted_temp_files = temp_files;
+        delete_temp_files(temp, dry_run, &mut summary);
         return Ok(summary);
     }
 
@@ -229,17 +272,11 @@ pub fn prune(site_dir: &Path, keep: usize, dry_run: bool) -> Result<PruneSummary
             }
         }
     }
-    for path in temp_files {
-        match remove_file_retry(&path) {
-            Ok(()) => summary.deleted_temp_files.push(path),
-            Err(error) => summary.failed.push((path, error.to_string())),
-        }
-    }
-    let remaining: Vec<HistoryEntry> = history
-        .into_iter()
-        .filter(|h| !summary.deleted_releases.contains(&h.release))
-        .collect();
-    site::write_history(site_dir, &remaining)?;
+    delete_temp_files(temp, dry_run, &mut summary);
+    history
+        .releases
+        .retain(|h| !summary.deleted_releases.contains(&h.release));
+    persist(site_dir, &history, loss.as_ref(), dry_run)?;
     Ok(summary)
 }
 
@@ -268,9 +305,40 @@ impl PruneSummary {
             crate::fsutil::human_bytes(self.freed_bytes),
             self.kept_packs
         );
-        if self.history_missing {
+        if !self.unlisted_releases.is_empty() {
             println!(
-                "note: no publish history (.publisher/history.json); releases were ordered by file time"
+                "Not in the publish history (kept): {}",
+                self.unlisted_releases.join(", ")
+            );
+        }
+        if let Some(reason) = &self.history_incomplete {
+            eprintln!(
+                "warning: the publish history is incomplete ({reason}); no release or pack was {}.",
+                if dry_run {
+                    "considered for deletion"
+                } else {
+                    "deleted"
+                }
+            );
+            eprintln!(
+                "  Releases in the history: {}. Manifests not in it may be real older releases \
+                 or leftovers of failed publishes; prune cannot tell them apart.",
+                if self.kept_releases.is_empty() {
+                    "none".to_owned()
+                } else {
+                    self.kept_releases.join(", ")
+                }
+            );
+            eprintln!(
+                "  If none of them is a real release players may still need (or after restoring \
+                 history.json from a backup), run: prune --keep {} --accept-history",
+                self.keep
+            );
+        }
+        if self.accepted_history {
+            println!(
+                "{} the publish history as complete; releases not in it were treated as never published",
+                if dry_run { "would accept" } else { "accepted" }
             );
         }
         if !self.deleted_temp_files.is_empty() {

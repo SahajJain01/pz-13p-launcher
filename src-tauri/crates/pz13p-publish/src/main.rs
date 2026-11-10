@@ -99,6 +99,10 @@ enum Command {
         /// Report what would be deleted; delete nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Accept an incomplete publish history (lost or unreadable) as complete: releases it
+        /// does not list are treated as never published and deleted. Check the list first.
+        #[arg(long)]
+        accept_history: bool,
     },
 }
 
@@ -188,8 +192,9 @@ fn run(cli: Cli) -> Result<()> {
             site,
             keep,
             dry_run,
+            accept_history,
         } => {
-            let summary = prune::prune(&site, keep, dry_run)?;
+            let summary = prune::prune(&site, keep, dry_run, accept_history)?;
             summary.print(dry_run);
             if !summary.failed.is_empty() {
                 bail!(

@@ -9,9 +9,9 @@
 //! <site>/.publisher/                   lock + history (not needed by clients; hidden by Caddy)
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,7 +23,7 @@ use pack_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::fsutil::{rfc3339, write_atomic, PUBLISHER_DIR};
+use crate::fsutil::{write_atomic, PUBLISHER_DIR};
 
 pub const HISTORY_FILE: &str = "history.json";
 
@@ -113,20 +113,105 @@ pub struct HistoryEntry {
     pub published_at: String,
 }
 
-pub fn read_history(site: &Path) -> Result<Vec<HistoryEntry>> {
-    let path = history_path(site);
-    match read_optional(&path)? {
-        None => Ok(Vec::new()),
-        Some(bytes) => {
-            serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+/// `.publisher/history.json`: every real release (one that went live), oldest first.
+///
+/// `incomplete` is set when the history was missing or unreadable while the site had releases:
+/// only the live release could be recorded, so older real releases may be missing from the
+/// list. The history is never guessed from file times (a manifest left by a failed publish
+/// cannot be told apart from a real release). While it is set, prune deletes no release or
+/// pack; `prune --accept-history` clears it once the owner has checked the list.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct History {
+    #[serde(default)]
+    pub incomplete: bool,
+    /// Why the history became incomplete, for the warning printed on later runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+    pub releases: Vec<HistoryEntry>,
+}
+
+impl History {
+    pub fn contains(&self, release: &str) -> bool {
+        self.releases.iter().any(|entry| entry.release == release)
+    }
+
+    pub fn mark_incomplete(&mut self, reason: &str) {
+        if !self.incomplete {
+            self.incomplete = true;
+            self.incomplete_reason = Some(reason.to_owned());
         }
+    }
+
+    pub fn reason(&self) -> &str {
+        self.incomplete_reason
+            .as_deref()
+            .unwrap_or("release history was missing")
     }
 }
 
-/// Release ids with a manifest on disk, with the manifest's modification time.
-pub fn manifests_on_disk(site: &Path) -> Result<BTreeMap<String, SystemTime>> {
+/// Earlier releases of the publisher wrote the history as a bare array.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HistoryFile {
+    Current(History),
+    Legacy(Vec<HistoryEntry>),
+}
+
+pub const HISTORY_MISSING: &str = "release history was missing";
+pub const HISTORY_UNREADABLE: &str = "release history was unreadable";
+
+/// Why [`load_history`] returned an empty history.
+#[derive(Debug)]
+pub enum HistoryLoss {
+    /// No `history.json`.
+    Missing,
+    /// `history.json` exists but does not parse; its bytes are kept so they can be saved aside
+    /// before the file is replaced.
+    Unreadable { error: String, bytes: Vec<u8> },
+}
+
+fn parse_history(bytes: &[u8]) -> serde_json::Result<History> {
+    Ok(match serde_json::from_slice(bytes)? {
+        HistoryFile::Current(history) => history,
+        HistoryFile::Legacy(releases) => History {
+            releases,
+            ..History::default()
+        },
+    })
+}
+
+/// Reads the history strictly: an unparsable file is an error (tests and tools).
+pub fn read_history(site: &Path) -> Result<History> {
+    let path = history_path(site);
+    match read_optional(&path)? {
+        None => Ok(History::default()),
+        Some(bytes) => parse_history(&bytes).with_context(|| format!("parsing {}", path.display())),
+    }
+}
+
+/// Reads the history; a missing or unparsable file gives an empty history and the loss.
+/// Other I/O errors (permissions, a busy share) still fail: nothing is known to be lost.
+pub fn load_history(site: &Path) -> Result<(History, Option<HistoryLoss>)> {
+    let path = history_path(site);
+    match read_optional(&path)? {
+        None => Ok((History::default(), Some(HistoryLoss::Missing))),
+        Some(bytes) => match parse_history(&bytes) {
+            Ok(history) => Ok((history, None)),
+            Err(error) => Ok((
+                History::default(),
+                Some(HistoryLoss::Unreadable {
+                    error: error.to_string(),
+                    bytes,
+                }),
+            )),
+        },
+    }
+}
+
+/// Release ids with a manifest on disk.
+pub fn manifests_on_disk(site: &Path) -> Result<BTreeSet<String>> {
     let dir = site.join("manifests");
-    let mut out = BTreeMap::new();
+    let mut out = BTreeSet::new();
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(out),
@@ -144,68 +229,112 @@ pub fn manifests_on_disk(site: &Path) -> Result<BTreeMap<String, SystemTime>> {
         if validate_release_id(release).is_err() {
             continue;
         }
-        let modified = entry
-            .metadata()?
-            .modified()
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        out.insert(release.to_owned(), modified);
+        out.insert(release.to_owned());
     }
     Ok(out)
 }
 
-/// Brings the history in line with the live channel; returns true when it changed.
-///
-/// A publish that dies (crash, kill, disk full) after its channel swap but before its history
-/// write leaves a live release missing from the history. Without this, the next publish would
-/// push it out of the channel and prune would then treat it as a never-published orphan and
-/// delete it while players may still be updating from it. The missing live release is
-/// appended (it is the newest publish), with the channel's hash and publish time.
-///
-/// An empty history with a live channel (history lost, or a site copied without `.publisher/`)
-/// is not given just the live entry, which would turn every other release into an orphan.
-/// Instead it is rebuilt from the manifests on disk, oldest file time first, live last: the
-/// same order prune falls back to without a history.
-pub fn reconcile_history(
-    site: &Path,
-    history: &mut Vec<HistoryEntry>,
-    live: Option<&Channel>,
-) -> Result<bool> {
-    let Some(live) = live else {
-        return Ok(false);
-    };
-    if history.iter().any(|entry| entry.release == live.release) {
-        return Ok(false);
-    }
-    if history.is_empty() {
-        let mut by_time: Vec<(SystemTime, String)> = manifests_on_disk(site)?
-            .into_iter()
-            .filter(|(release, _)| *release != live.release)
-            .map(|(release, time)| (time, release))
-            .collect();
-        by_time.sort();
-        for (time, release) in by_time {
-            let path = manifest_path(site, &release);
-            // The hash is informational; an unreadable manifest is still a release to rank.
-            let manifest_sha256 = fs::read(&path).map(|b| sha256_hex(&b)).unwrap_or_default();
-            let secs = time
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_secs());
-            history.push(HistoryEntry {
-                release,
-                manifest_sha256,
-                published_at: rfc3339(secs),
-            });
-        }
-    }
-    history.push(HistoryEntry {
-        release: live.release.clone(),
-        manifest_sha256: live.manifest_sha256.clone(),
-        published_at: live.published_at.clone(),
-    });
-    Ok(true)
+/// What [`reconcile_history`] changed.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Reconciled {
+    Unchanged,
+    /// The live release was missing from an intact history (a publish died after its channel
+    /// swap) and was appended.
+    LiveAdded,
+    /// The history was lost (missing or unreadable); it now holds only the live release (if
+    /// any) and is marked incomplete with this reason.
+    Lost(String),
 }
 
-pub fn write_history(site: &Path, history: &[HistoryEntry]) -> Result<()> {
+/// Brings the history in line with the live channel.
+///
+/// A publish that dies after its channel swap but before its history write leaves a live
+/// release missing from the history. Without this, the next publish would push it out of the
+/// channel and prune would then delete it as a never-published orphan. The missing live release
+/// is appended (it is the newest publish) with the channel's hash and publish time.
+///
+/// A lost history (missing while a channel exists, or unreadable) is never rebuilt from the
+/// manifests on disk: only the live release is recorded and the history is marked incomplete,
+/// so prune deletes nothing until the owner runs `prune --accept-history`.
+pub fn reconcile_history(
+    history: &mut History,
+    loss: Option<&HistoryLoss>,
+    live: Option<&Channel>,
+) -> Reconciled {
+    let lost = match loss {
+        Some(HistoryLoss::Unreadable { error, .. }) => {
+            Some(format!("{HISTORY_UNREADABLE} ({error})"))
+        }
+        Some(HistoryLoss::Missing) if live.is_some() => Some(HISTORY_MISSING.to_owned()),
+        _ => None,
+    };
+    if let Some(reason) = &lost {
+        history.mark_incomplete(reason);
+    }
+    let mut added = false;
+    if let Some(live) = live {
+        if !history.contains(&live.release) {
+            history.releases.push(HistoryEntry {
+                release: live.release.clone(),
+                manifest_sha256: live.manifest_sha256.clone(),
+                published_at: live.published_at.clone(),
+            });
+            added = true;
+        }
+    }
+    match lost {
+        Some(reason) => Reconciled::Lost(reason),
+        None if added => Reconciled::LiveAdded,
+        None => Reconciled::Unchanged,
+    }
+}
+
+/// Saves an unreadable history next to it (never overwriting) before it is replaced, so the
+/// owner can recover the release list by hand. Returns the path written.
+pub fn keep_unreadable_history(site: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let dir = site.join(PUBLISHER_DIR);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    for attempt in 0u32.. {
+        let name = if attempt == 0 {
+            format!("history.unreadable-{secs}.json")
+        } else {
+            format!("history.unreadable-{secs}-{attempt}.json")
+        };
+        let path = dir.join(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .with_context(|| format!("writing {}", path.display()))?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", path.display()))
+            }
+        }
+    }
+    unreachable!("u32 range exhausted")
+}
+
+/// The warning printed while the history is incomplete.
+pub fn incomplete_warning(history: &History) -> String {
+    format!(
+        "warning: the publish history is incomplete ({}): only the releases listed in \
+         .publisher/history.json are known; older real releases may be missing from it. prune \
+         deletes no release or pack until you check the list and run \
+         `prune --keep N --accept-history`",
+        history.reason()
+    )
+}
+
+pub fn write_history(site: &Path, history: &History) -> Result<()> {
     let dir = site.join(PUBLISHER_DIR);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let bytes = serde_json::to_vec_pretty(history)?;

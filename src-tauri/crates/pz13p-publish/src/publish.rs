@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::fsutil::{self, human_bytes, write_atomic, SiteLock};
 use crate::scan::{self, Progress, ScannedFile};
-use crate::site::{self, HistoryEntry};
+use crate::site::{self, HistoryEntry, HistoryLoss, Reconciled};
 
 /// Seed globs used when none are configured (spec "File modes").
 pub const DEFAULT_SEED_GLOBS: [&str; 2] = [
@@ -174,20 +174,44 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     };
 
     let live = site::read_live(site_dir, &verifying)?;
-    let mut history = site::read_history(site_dir)?;
+    let (mut history, loss) = site::load_history(site_dir)?;
     // A live release missing from the history (an earlier publish died after its channel swap)
-    // goes back in before anything else, so it stays a counted release once it is replaced.
-    if site::reconcile_history(site_dir, &mut history, live.as_ref().map(|l| &l.channel))? {
-        say!(
+    // goes back in before anything else, so it stays a counted release once it is replaced. A
+    // lost history records only the live release and is marked incomplete (never guessed).
+    let reconciled = site::reconcile_history(
+        &mut history,
+        loss.as_ref(),
+        live.as_ref().map(|l| &l.channel),
+    );
+    match &reconciled {
+        Reconciled::Unchanged => {}
+        Reconciled::LiveAdded => say!(
             quiet,
             "note: the live release was missing from the publish history (an earlier publish was interrupted); {}",
             if options.dry_run { "a real publish adds it back" } else { "added it back" }
-        );
-        if !options.dry_run {
-            site::write_history(site_dir, &history)?;
+        ),
+        Reconciled::Lost(reason) => eprintln!(
+            "warning: {reason}; {} only the live release{}",
+            if options.dry_run { "a real publish records" } else { "recorded" },
+            live.as_ref()
+                .map_or(String::new(), |l| format!(" ({})", l.channel.release))
+        ),
+    }
+    if history.incomplete {
+        eprintln!("{}", site::incomplete_warning(&history));
+    }
+    if reconciled != Reconciled::Unchanged && !options.dry_run {
+        if let Some(HistoryLoss::Unreadable { bytes, .. }) = &loss {
+            let kept = site::keep_unreadable_history(site_dir, bytes)?;
+            eprintln!(
+                "warning: the unreadable history was kept as {}",
+                kept.display()
+            );
         }
+        site::write_history(site_dir, &history)?;
     }
     let published: BTreeSet<&str> = history
+        .releases
         .iter()
         .map(|entry| entry.release.as_str())
         .chain(live.iter().map(|live| live.channel.release.as_str()))
@@ -503,7 +527,7 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         let check = fs::read(&channel_file)
             .with_context(|| format!("re-reading {}", channel_file.display()))?;
         parse_channel(&check, &verifying).context("re-reading the written channel")?;
-        history.push(HistoryEntry {
+        history.releases.push(HistoryEntry {
             release: release.clone(),
             manifest_sha256,
             published_at,

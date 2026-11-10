@@ -218,8 +218,9 @@ fn publish_round_trips_every_file_byte_exact() {
         .all(|p| p.id != pack_core::EMPTY_SHA256 && p.size > 0));
 
     let history = site::read_history(&fx.site).unwrap();
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].release, "r1");
+    assert!(!history.incomplete);
+    assert_eq!(history.releases.len(), 1);
+    assert_eq!(history.releases[0].release, "r1");
     // No temp files left behind.
     assert!(snapshot(&fx.site).keys().all(|k| !k.ends_with(".tmp")));
 }
@@ -363,7 +364,7 @@ fn failure_before_channel_swap_leaves_old_channel_valid() {
     let (manifest, files) = reconstruct(&fx.site, &fx.verifying);
     assert_eq!(manifest.release, "r1");
     assert_eq!(files, files_before);
-    assert_eq!(site::read_history(&fx.site).unwrap().len(), 1);
+    assert_eq!(site::read_history(&fx.site).unwrap().releases.len(), 1);
 
     // The lock was released and a retry with the same release id succeeds.
     publish(&options(&fx, "r2")).unwrap();
@@ -434,11 +435,11 @@ fn prune_keeps_every_pack_the_newest_releases_need() {
         .map(|r| site::read_manifest(&fx.site, r, None).unwrap())
         .collect();
 
-    let dry = prune(&fx.site, 2, true).unwrap();
+    let dry = prune(&fx.site, 2, true, false).unwrap();
     assert_eq!(dry.deleted_releases, ["r1"]);
     assert!(site::manifest_path(&fx.site, "r1").exists());
 
-    let summary = prune(&fx.site, 2, false).unwrap();
+    let summary = prune(&fx.site, 2, false, false).unwrap();
     assert_eq!(summary.kept_releases, ["r2", "r3"]);
     assert_eq!(summary.deleted_releases, ["r1"]);
     assert!(summary.deleted_packs.contains(&"ab".repeat(32)));
@@ -458,15 +459,16 @@ fn prune_keeps_every_pack_the_newest_releases_need() {
     assert_eq!(files, source_files(&fx.pack));
     let releases: Vec<_> = site::read_history(&fx.site)
         .unwrap()
+        .releases
         .into_iter()
         .map(|h| h.release)
         .collect();
     assert_eq!(releases, ["r2", "r3"]);
 
     // --keep 1 still keeps the live release, and refuses 0.
-    prune(&fx.site, 1, false).unwrap();
+    prune(&fx.site, 1, false, false).unwrap();
     reconstruct(&fx.site, &fx.verifying);
-    assert!(prune(&fx.site, 0, false).is_err());
+    assert!(prune(&fx.site, 0, false, false).is_err());
 }
 
 #[test]
@@ -600,6 +602,7 @@ fn a_pack_of_only_empty_files_publishes_with_no_packs() {
 fn history_releases(site_dir: &Path) -> Vec<String> {
     site::read_history(site_dir)
         .unwrap()
+        .releases
         .into_iter()
         .map(|h| h.release)
         .collect()
@@ -645,13 +648,13 @@ fn prune_never_counts_orphan_manifests_toward_keep_and_deletes_them() {
     };
     assert!(!r3_only.is_empty(), "the orphan wrote packs of its own");
 
-    let dry = prune(&fx.site, 2, true).unwrap();
+    let dry = prune(&fx.site, 2, true, false).unwrap();
     assert_eq!(dry.kept_releases, ["r1", "r2"]);
     assert_eq!(dry.deleted_releases, ["r3"]);
     assert_eq!(dry.orphan_releases, ["r3"]);
     assert!(site::manifest_path(&fx.site, "r3").exists());
 
-    let summary = prune(&fx.site, 2, false).unwrap();
+    let summary = prune(&fx.site, 2, false, false).unwrap();
     assert_eq!(summary.kept_releases, ["r1", "r2"]);
     assert_eq!(summary.deleted_releases, ["r3"]);
     assert!(summary.failed.is_empty());
@@ -664,7 +667,7 @@ fn prune_never_counts_orphan_manifests_toward_keep_and_deletes_them() {
     assert_eq!(history_releases(&fx.site), ["r1", "r2"]);
 
     // --keep 1 now drops r1 and keeps the live r2.
-    let summary = prune(&fx.site, 1, false).unwrap();
+    let summary = prune(&fx.site, 1, false, false).unwrap();
     assert_eq!(
         (summary.kept_releases, summary.deleted_releases),
         (vec!["r2".to_owned()], vec!["r1".to_owned()])
@@ -672,12 +675,13 @@ fn prune_never_counts_orphan_manifests_toward_keep_and_deletes_them() {
     reconstruct(&fx.site, &fx.verifying);
 }
 
+/// Without any history, prune never guesses from file times: it deletes no release or pack,
+/// whatever the manifests' modification times say, until `--accept-history`.
 #[test]
-fn prune_without_history_orders_by_file_time_and_always_keeps_live() {
+fn prune_without_history_deletes_nothing_until_accepted() {
     let fx = fixture();
     let (r1, _, _) = site_with_orphan(&fx);
     fs::remove_file(site::history_path(&fx.site)).unwrap();
-    // r1's manifest looks newest on disk; the live r2 still ranks newest.
     let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
     fs::File::options()
         .write(true)
@@ -685,13 +689,19 @@ fn prune_without_history_orders_by_file_time_and_always_keeps_live() {
         .unwrap()
         .set_modified(future)
         .unwrap();
-    let dry = prune(&fx.site, 1, true).unwrap();
-    assert!(dry.history_missing);
-    assert_eq!(dry.kept_releases, ["r2"]);
-    let summary = prune(&fx.site, 2, false).unwrap();
-    assert!(summary.history_missing && summary.orphan_releases.is_empty());
-    assert_eq!(summary.kept_releases, ["r1", "r2"]);
-    assert_eq!(summary.deleted_releases, ["r3"]);
+    let before = pack_files(&fx.site);
+    let summary = prune(&fx.site, 1, false, false).unwrap();
+    assert_eq!(
+        summary.history_incomplete.as_deref(),
+        Some(site::HISTORY_MISSING)
+    );
+    assert_eq!(summary.kept_releases, ["r2"]);
+    assert_eq!(summary.unlisted_releases, ["r1", "r3"]);
+    assert!(summary.deleted_releases.is_empty() && summary.deleted_packs.is_empty());
+    assert_eq!(pack_files(&fx.site), before);
+    let history = site::read_history(&fx.site).unwrap();
+    assert!(history.incomplete);
+    assert_eq!(history_releases(&fx.site), ["r2"]);
     rebuild(&fx.site, &r1);
     reconstruct(&fx.site, &fx.verifying);
 }
@@ -731,7 +741,7 @@ fn prune_skips_files_it_cannot_delete_and_finishes_on_the_next_run() {
         eprintln!("skipped: running with permissions that ignore read-only folders");
         return;
     }
-    let summary = prune(&fx.site, 1, false).unwrap();
+    let summary = prune(&fx.site, 1, false, false).unwrap();
     make_writable(&manifests);
     assert_eq!(summary.failed.len(), 1, "{:?}", summary.failed);
     assert!(summary.deleted_releases.is_empty());
@@ -746,7 +756,7 @@ fn prune_skips_files_it_cannot_delete_and_finishes_on_the_next_run() {
     // Packs that cannot be deleted are skipped; the manifest and history still move on.
     let packs = fx.site.join("packs");
     assert!(make_read_only(&packs));
-    let summary = prune(&fx.site, 1, false).unwrap();
+    let summary = prune(&fx.site, 1, false, false).unwrap();
     make_writable(&packs);
     assert_eq!(summary.deleted_releases, ["r1"]);
     assert!(!summary.failed.is_empty());
@@ -755,7 +765,7 @@ fn prune_skips_files_it_cannot_delete_and_finishes_on_the_next_run() {
     rebuild(&fx.site, &r2);
 
     // The next run removes what was left.
-    let summary = prune(&fx.site, 1, false).unwrap();
+    let summary = prune(&fx.site, 1, false, false).unwrap();
     assert!(summary.failed.is_empty());
     assert!(!summary.deleted_packs.is_empty());
     let (live, files) = reconstruct(&fx.site, &fx.verifying);
@@ -961,11 +971,11 @@ fn a_live_release_missing_from_history_is_reconciled_and_never_pruned_as_an_orph
     let r2 = site::read_manifest(&fx.site, "r2", None).unwrap();
     // Simulate the crash window: r2 is live, history only has r1.
     let mut history = site::read_history(&fx.site).unwrap();
-    history.retain(|h| h.release != "r2");
+    history.releases.retain(|h| h.release != "r2");
     site::write_history(&fx.site, &history).unwrap();
 
     // prune alone (dry run) already counts the live r2 and writes nothing.
-    let dry = prune(&fx.site, 3, true).unwrap();
+    let dry = prune(&fx.site, 3, true, false).unwrap();
     assert_eq!(dry.kept_releases, ["r1", "r2"]);
     assert!(dry.orphan_releases.is_empty());
     assert_eq!(history_releases(&fx.site), ["r1"]);
@@ -973,15 +983,15 @@ fn a_live_release_missing_from_history_is_reconciled_and_never_pruned_as_an_orph
     put(&fx.pack, "mods/13thPandemic/v3.txt", &noise(71, 9_000));
     publish(&options(&fx, "r3")).unwrap();
     assert_eq!(history_releases(&fx.site), ["r1", "r2", "r3"]);
-    let entry = site::read_history(&fx.site).unwrap().remove(1);
+    let entry = site::read_history(&fx.site).unwrap().releases.remove(1);
     let channel_r2_sha =
         pack_core::sha256_hex(&fs::read(site::manifest_path(&fx.site, "r2")).unwrap());
     assert_eq!(entry.manifest_sha256, channel_r2_sha);
 
-    let dry = prune(&fx.site, 3, true).unwrap();
+    let dry = prune(&fx.site, 3, true, false).unwrap();
     assert_eq!(dry.kept_releases, ["r1", "r2", "r3"]);
     assert!(dry.deleted_releases.is_empty() && dry.orphan_releases.is_empty());
-    let summary = prune(&fx.site, 2, false).unwrap();
+    let summary = prune(&fx.site, 2, false, false).unwrap();
     assert_eq!(summary.kept_releases, ["r2", "r3"]);
     assert_eq!(summary.deleted_releases, ["r1"]);
     assert!(summary.orphan_releases.is_empty());
@@ -995,30 +1005,153 @@ fn prune_reconciles_a_live_release_missing_from_history() {
     publish(&options(&fx, "r1")).unwrap();
     put(&fx.pack, "mods/13thPandemic/v2.txt", &noise(72, 9_000));
     publish(&options(&fx, "r2")).unwrap();
-    site::write_history(&fx.site, &site::read_history(&fx.site).unwrap()[..1]).unwrap();
-    let summary = prune(&fx.site, 5, false).unwrap();
+    let mut history = site::read_history(&fx.site).unwrap();
+    history.releases.truncate(1);
+    site::write_history(&fx.site, &history).unwrap();
+    let summary = prune(&fx.site, 5, false, false).unwrap();
     assert_eq!(summary.kept_releases, ["r1", "r2"]);
     assert_eq!(history_releases(&fx.site), ["r1", "r2"]);
 }
 
-/// A publish whose history was lost keeps every older release counted (rebuilt from file
-/// times), instead of making them all orphans of the one new entry.
+/// Review round 3 (controller ruling): a lost history is never rebuilt from file times. The
+/// next publish records only the live release, marks the history incomplete, and prune deletes
+/// no release or pack (only temp leftovers) until `--accept-history`, which then prunes per the
+/// listed history: unlisted manifests (a real older release and an orphan alike) are deleted.
 #[test]
-fn publish_rebuilds_a_lost_history_from_the_manifests_on_disk() {
+fn lost_history_with_an_orphan_and_a_real_older_release_waits_for_accept_history() {
+    let fx = fixture();
+    let (r1, r2, _o3) = site_with_orphan(&fx);
+    fs::remove_file(site::history_path(&fx.site)).unwrap();
+    put(&fx.pack, "mods/13thPandemic/v4.txt", &noise(74, 9_000));
+    publish(&options(&fx, "r4")).unwrap();
+    let history = site::read_history(&fx.site).unwrap();
+    assert!(history.incomplete);
+    assert_eq!(history.reason(), site::HISTORY_MISSING);
+    assert_eq!(history_releases(&fx.site), ["r2", "r4"]);
+    let raw = fs::read_to_string(site::history_path(&fx.site)).unwrap();
+    assert!(raw.contains("\"incomplete\": true"), "{raw}");
+
+    let leftover = fx.site.join("manifests").join(".leftover.tmp");
+    fs::write(&leftover, b"x").unwrap();
+    assert!(crate::fsutil::is_temp_name(".leftover.tmp"));
+    let manifests_before = site::manifests_on_disk(&fx.site).unwrap();
+    let packs_before = pack_files(&fx.site);
+
+    for dry_run in [true, false] {
+        let summary = prune(&fx.site, 2, dry_run, false).unwrap();
+        assert_eq!(
+            summary.history_incomplete.as_deref(),
+            Some(site::HISTORY_MISSING)
+        );
+        assert_eq!(summary.kept_releases, ["r2", "r4"]);
+        assert_eq!(summary.unlisted_releases, ["r1", "r3"]);
+        assert!(summary.deleted_releases.is_empty() && summary.orphan_releases.is_empty());
+        assert!(summary.deleted_packs.is_empty() && summary.freed_bytes == 0);
+        assert_eq!(summary.deleted_temp_files, std::slice::from_ref(&leftover));
+        assert_eq!(site::manifests_on_disk(&fx.site).unwrap(), manifests_before);
+        assert_eq!(pack_files(&fx.site), packs_before);
+    }
+    assert!(
+        !leftover.exists(),
+        "a plain prune still removes temp leftovers"
+    );
+    assert!(site::read_history(&fx.site).unwrap().incomplete);
+    // A later publish keeps the flag.
+    put(&fx.pack, "mods/13thPandemic/v5.txt", &noise(75, 9_000));
+    publish(&options(&fx, "r5")).unwrap();
+    assert!(site::read_history(&fx.site).unwrap().incomplete);
+    assert!(prune(&fx.site, 1, false, false)
+        .unwrap()
+        .deleted_releases
+        .is_empty());
+
+    // The owner checked the list and accepts it: prune now follows the listed history.
+    let dry = prune(&fx.site, 2, true, true).unwrap();
+    assert!(dry.accepted_history && dry.history_incomplete.is_none());
+    assert_eq!(dry.kept_releases, ["r4", "r5"]);
+    assert_eq!(dry.deleted_releases, ["r2", "r1", "r3"]);
+    assert_eq!(dry.orphan_releases, ["r1", "r3"]);
+    assert!(
+        site::read_history(&fx.site).unwrap().incomplete,
+        "dry run writes nothing"
+    );
+
+    let summary = prune(&fx.site, 3, false, true).unwrap();
+    assert!(summary.accepted_history);
+    assert_eq!(summary.kept_releases, ["r2", "r4", "r5"]);
+    assert_eq!(summary.deleted_releases, ["r1", "r3"]);
+    assert_eq!(summary.orphan_releases, ["r1", "r3"]);
+    let history = site::read_history(&fx.site).unwrap();
+    assert!(!history.incomplete && history.incomplete_reason.is_none());
+    assert_eq!(history_releases(&fx.site), ["r2", "r4", "r5"]);
+    rebuild(&fx.site, &r2);
+    assert!(!site::manifest_path(&fx.site, &r1.release).exists());
+    // Complete again: a plain prune works normally.
+    let summary = prune(&fx.site, 2, false, false).unwrap();
+    assert_eq!(summary.deleted_releases, ["r2"]);
+    reconstruct(&fx.site, &fx.verifying);
+}
+
+/// An unparsable history is treated as lost: kept aside, replaced by the live release only,
+/// marked incomplete.
+#[test]
+fn an_unreadable_history_is_kept_aside_and_marked_incomplete() {
     let fx = fixture();
     publish(&options(&fx, "r1")).unwrap();
-    put(&fx.pack, "mods/13thPandemic/v2.txt", &noise(73, 9_000));
+    put(&fx.pack, "mods/13thPandemic/v2.txt", &noise(76, 9_000));
     publish(&options(&fx, "r2")).unwrap();
-    fs::remove_file(site::history_path(&fx.site)).unwrap();
-    put(&fx.pack, "mods/13thPandemic/v3.txt", &noise(74, 9_000));
-    publish(&options(&fx, "r3")).unwrap();
-    assert_eq!(history_releases(&fx.site), ["r1", "r2", "r3"]);
-    let dry = prune(&fx.site, 3, true).unwrap();
-    assert!(
-        dry.deleted_releases.is_empty(),
-        "{:?}",
-        dry.deleted_releases
+    fs::write(site::history_path(&fx.site), b"{ not json").unwrap();
+    let mut dry = options(&fx, "r3");
+    dry.dry_run = true;
+    put(&fx.pack, "mods/13thPandemic/v3.txt", &noise(77, 9_000));
+    publish(&dry).unwrap();
+    assert_eq!(
+        fs::read(site::history_path(&fx.site)).unwrap(),
+        b"{ not json"
     );
+
+    publish(&options(&fx, "r3")).unwrap();
+    let history = site::read_history(&fx.site).unwrap();
+    assert!(history.incomplete);
+    assert!(
+        history.reason().starts_with(site::HISTORY_UNREADABLE),
+        "{}",
+        history.reason()
+    );
+    assert_eq!(history_releases(&fx.site), ["r2", "r3"]);
+    let kept: Vec<_> = fs::read_dir(fx.site.join(".publisher"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("history.unreadable-")
+        })
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(&kept[0]).unwrap(), b"{ not json");
+    assert!(prune(&fx.site, 1, false, false)
+        .unwrap()
+        .deleted_releases
+        .is_empty());
+    assert!(site::manifest_path(&fx.site, "r1").exists());
+}
+
+/// Histories written by earlier builds (a bare array) still load, as complete.
+#[test]
+fn a_legacy_array_history_still_loads() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    let history = site::read_history(&fx.site).unwrap();
+    let legacy = serde_json::to_vec(&history.releases).unwrap();
+    fs::write(site::history_path(&fx.site), legacy).unwrap();
+    let loaded = site::read_history(&fx.site).unwrap();
+    assert!(!loaded.incomplete);
+    assert_eq!(loaded.releases, history.releases);
+    let summary = prune(&fx.site, 1, false, false).unwrap();
+    assert!(summary.history_incomplete.is_none());
 }
 
 /// O-1: a failure after the channel swap says the release IS LIVE, and is repaired next run.
