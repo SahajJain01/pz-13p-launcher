@@ -41,7 +41,7 @@ junction = { version = "=2.0.0", default-features = false }
 # Smaller, faster shipped binary (smaller updater payloads). opt-level 3 rather than
 # "s": the binary is dominated by Tauri/WebView glue, and archive hashing/inflate work is
 # CPU-bound, so trading speed for a few hundred KB is not worth it. panic stays "unwind":
-# native_task / confirm_destructive map a panicking spawn_blocking worker (JoinError) to an
+# native_task / require_confirmation (main.rs) map a panicking spawn_blocking worker (JoinError) to an
 # error string for the UI; with "abort" a panic would terminate the launcher instead.
 [profile.release]
 codegen-units = 1
