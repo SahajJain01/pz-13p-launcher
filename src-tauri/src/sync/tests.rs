@@ -2162,6 +2162,60 @@ fn release_with_shared_seed() -> Vec<Spec> {
 }
 
 #[test]
+fn a_seed_that_appears_after_the_check_is_kept_at_rename_time() {
+    let mut fixture = Fixture::new();
+    let files = release_with_shared_seed();
+    fixture.site.publish("r1", T10, &files);
+    let mut config = fixture.config();
+    // Both seeds are missing when the commit plans its placements; the player's files appear
+    // before the renames. `defaults.lua` would be placed from a copy, `settings.lua` from the
+    // staged blob.
+    config.appear_before_rename = vec![
+        (
+            format!("{PREFIX}Zomboid/Lua/defaults.lua"),
+            b"mine".to_vec(),
+        ),
+        (
+            format!("{PREFIX}Zomboid/Lua/settings.lua"),
+            b"also mine".to_vec(),
+        ),
+    ];
+    let ops = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    config.commit_ops = Some(ops.clone());
+
+    fixture.sync_with(&config).expect("install");
+
+    assert_eq!(
+        fixture.read("Zomboid/Lua/defaults.lua"),
+        Some(b"mine".to_vec())
+    );
+    assert_eq!(
+        fixture.read("Zomboid/Lua/settings.lua"),
+        Some(b"also mine".to_vec())
+    );
+    let ops = ops.lock().unwrap().clone();
+    assert!(
+        ops.contains(&format!("keep-seed {PREFIX}Zomboid/Lua/defaults.lua")),
+        "{ops:?}"
+    );
+    // The managed files sharing the seed's content are still placed.
+    assert_eq!(
+        fixture.read("Zomboid/Mods/C/copy1.txt"),
+        Some(text("dup", 10))
+    );
+    assert_eq!(
+        fixture.read("Zomboid/Mods/C/copy2.txt"),
+        Some(text("dup", 10))
+    );
+    // The next run sees a complete install and keeps the player's seeds.
+    fixture.sync().expect("second sync");
+    assert_eq!(
+        fixture.read("Zomboid/Lua/defaults.lua"),
+        Some(b"mine".to_vec())
+    );
+}
+
+#[test]
 fn every_copy_of_shared_content_is_flushed_before_any_file_is_renamed_into_place() {
     let mut fixture = Fixture::new();
     let files = release_with_shared_seed();

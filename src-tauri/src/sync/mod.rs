@@ -118,6 +118,10 @@ pub(crate) struct SyncConfig {
     /// Test hook: receives the commit's `copy`/`flush`/`place` operations in order.
     #[cfg(test)]
     pub(crate) commit_ops: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    /// Test hook: files (manifest path, bytes) written by "the player" after the commit has
+    /// prepared its placements and before it renames any of them into place.
+    #[cfg(test)]
+    pub(crate) appear_before_rename: Vec<(String, Vec<u8>)>,
 }
 
 impl SyncConfig {
@@ -139,6 +143,8 @@ impl SyncConfig {
             processes_before_commit: None,
             #[cfg(test)]
             commit_ops: None,
+            #[cfg(test)]
+            appear_before_rename: Vec::new(),
         }
     }
 }
@@ -695,6 +701,8 @@ impl Engine<'_> {
             fail_after_deletes: self.config.fail_after_deletes,
             #[cfg(test)]
             ops: self.config.commit_ops.clone(),
+            #[cfg(test)]
+            appear_before_rename: &self.config.appear_before_rename,
         };
         let index = std::mem::take(&mut local.index);
         let stats = commit.run(CommitJob {

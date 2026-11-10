@@ -126,6 +126,9 @@ pub(super) struct Commit<'a> {
     /// Test seam: `copy`/`flush`/`place` operations in the order they happened.
     #[cfg(test)]
     pub(super) ops: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    /// Test seam: see `SyncConfig::appear_before_rename`.
+    #[cfg(test)]
+    pub(super) appear_before_rename: &'a [(String, Vec<u8>)],
 }
 
 /// Everything one commit needs.
@@ -213,7 +216,8 @@ impl Commit<'_> {
         //    a. every path except the last one of each content gets its own copy in staging;
         //    b. those copies are flushed, in parallel (the staged blobs themselves were
         //       flushed before the commit);
-        //    c. everything is renamed into place.
+        //    c. everything is renamed into place. A seed is checked again just before its
+        //       rename: one that appeared since pass (a) is the player's and is kept.
         let mut steps: Vec<Step<'_>> = Vec::new();
         // Parent folders already created and checked in this commit; the rename itself still
         // re-checks every component of its destination.
@@ -227,7 +231,7 @@ impl Commit<'_> {
                 .collect();
             let skipped = placement.paths.len() - targets.len();
             self.tracker.advance(0, skipped as u64);
-            for (at, (path, _)) in targets.iter().enumerate() {
+            for (at, (path, mode)) in targets.iter().enumerate() {
                 let destination = self.pack.manifest_file(path)?;
                 if let Some(parent) = destination.parent() {
                     if !ensured.contains(parent) {
@@ -247,6 +251,7 @@ impl Commit<'_> {
                 };
                 steps.push(Step {
                     path,
+                    mode: *mode,
                     placement,
                     destination,
                     source,
@@ -260,7 +265,24 @@ impl Commit<'_> {
             }
         }
 
+        #[cfg(test)]
+        for (path, bytes) in self.appear_before_rename {
+            fs::write(self.pack.manifest_file(path)?, bytes)
+                .map_err(|error| BackendError::io("test write", Path::new(path), error))?;
+        }
         for (placed, step) in steps.iter().enumerate() {
+            if step.mode == Mode::Seed && self.exists(step.path) {
+                // Appeared since pass (a): never replace it. A copy made for it is discarded
+                // (best effort; the next run clears leftover `.part` files); a staged blob is
+                // left for the staging cleanup.
+                if let Source::Copy(temp) = &step.source {
+                    let _ = remove_file_no_reparse(root, temp);
+                }
+                self.log_op("keep-seed", step.path);
+                journal.record("keep-seed", step.path)?;
+                self.tracker.advance(step.placement.size, 1);
+                continue;
+            }
             #[cfg(test)]
             if self.fail_after_placements == Some(placed as u64) {
                 return Err(BackendError::InvalidPath(
@@ -365,6 +387,7 @@ impl Commit<'_> {
 /// One file the commit moves into place.
 struct Step<'a> {
     path: &'a str,
+    mode: Mode,
     placement: &'a Placement,
     destination: PathBuf,
     source: Source,
