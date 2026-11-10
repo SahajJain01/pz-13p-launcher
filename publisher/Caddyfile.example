@@ -1,0 +1,46 @@
+# Caddyfile for the 13th Pandemic pack host (Caddy 2, Windows).
+# Copy to C:\pz13p\caddy\Caddyfile and replace the host name.
+# Caddy gets and renews the HTTPS certificate itself; ports 80 and 443 must be reachable.
+
+cdn.13thpandemic.net {
+	root * C:\pz13p\site
+
+	# Publisher state and in-flight temp files are never served.
+	@private {
+		path /.publisher /.publisher/*
+	}
+	respond @private 404
+
+	# Mutable pointers: always revalidate.
+	@mutable {
+		path /channel/* /launcher/latest.json
+	}
+	header @mutable Cache-Control "no-cache"
+
+	# Content-addressed or versioned objects never change once written.
+	@immutable {
+		path /packs/* /manifests/* /launcher/*/*
+	}
+	header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+	# Compress only the small JSON files. Never compress /packs or /manifests: they are
+	# already zstd, and the launcher downloads byte ranges of packs (Range needs the exact
+	# stored bytes). There is deliberately no `encode` for anything else.
+	@json {
+		path /channel/*.json /launcher/latest.json
+	}
+	encode @json gzip
+
+	# Static files; HTTP Range requests are supported by file_server out of the box.
+	# No directory listings.
+	file_server {
+		hide .publisher *.tmp
+	}
+
+	log {
+		output file C:\pz13p\caddy\access.log {
+			roll_size 50MiB
+			roll_keep 5
+		}
+	}
+}

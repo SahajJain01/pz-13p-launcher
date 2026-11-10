@@ -1,0 +1,553 @@
+//! `publish`: scan + hash the pack folder, write new packs, the manifest, then the channel.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use pack_core::limits::{FORMAT, PACK_TARGET_BYTES};
+use pack_core::{
+    decode_signing_key, encode_manifest, manifest_object_path, parse_channel, validate_release_id,
+    BlobRef, Channel, EncodedBlob, FileEntry, Manifest, Mode, PackRef, PackWriter, SealedPack,
+};
+use rayon::prelude::*;
+
+use crate::fsutil::{self, human_bytes, write_atomic, SiteLock};
+use crate::scan::{self, Progress, ScannedFile};
+use crate::site::{self, HistoryEntry};
+
+/// Seed globs used when none are configured (spec "File modes").
+pub const DEFAULT_SEED_GLOBS: [&str; 2] = [
+    "mods/13thPandemic/Zomboid/options.ini",
+    "mods/13thPandemic/Zomboid/Lua/**",
+];
+
+/// Raw bytes encoded in parallel per batch; bounds memory while zstd runs on every core.
+const ENCODE_BATCH_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct PublishOptions {
+    pub pack: PathBuf,
+    pub site: PathBuf,
+    pub signing_key: PathBuf,
+    /// Release id; default `YYYYMMDD-HHMMSS` (UTC).
+    pub release: Option<String>,
+    /// Paths matching any glob become `seed` (case-insensitive; `*` stays in one folder,
+    /// `**` crosses folders).
+    pub seed_globs: Vec<String>,
+    pub dry_run: bool,
+    /// Publish a new release even when nothing changed.
+    pub force: bool,
+    pub quiet: bool,
+    pub pack_target_bytes: u64,
+    /// Test hook: fail after packs and manifest are written, before the channel swap.
+    #[cfg(test)]
+    pub fail_before_channel: bool,
+}
+
+impl PublishOptions {
+    pub fn new(pack: PathBuf, site: PathBuf, signing_key: PathBuf) -> Self {
+        Self {
+            pack,
+            site,
+            signing_key,
+            release: None,
+            seed_globs: DEFAULT_SEED_GLOBS.iter().map(|g| (*g).to_owned()).collect(),
+            dry_run: false,
+            force: false,
+            quiet: false,
+            pack_target_bytes: PACK_TARGET_BYTES,
+            #[cfg(test)]
+            fail_before_channel: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PublishSummary {
+    pub release: String,
+    /// False for dry runs and "nothing changed".
+    pub published: bool,
+    pub previous_release: Option<String>,
+    pub files: usize,
+    pub seed_files: usize,
+    /// Size-0 files (canonical empty blob, stored in no pack).
+    pub empty_files: usize,
+    pub total_bytes: u64,
+    pub reused_blobs: usize,
+    pub new_blobs: usize,
+    pub new_blob_bytes: u64,
+    /// `(pack id, size)` of packs written by this run.
+    pub new_packs: Vec<(String, u64)>,
+    pub manifest_bytes: u64,
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+}
+
+macro_rules! say {
+    ($quiet:expr, $($arg:tt)*) => {
+        if !$quiet {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
+fn seed_set(globs: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for glob in globs {
+        let glob = GlobBuilder::new(glob.trim().trim_start_matches('/'))
+            .case_insensitive(true)
+            .literal_separator(true)
+            .build()
+            .with_context(|| format!("bad seed glob {glob:?}"))?;
+        builder.add(glob);
+    }
+    Ok(builder.build()?)
+}
+
+struct Hashed<'a> {
+    file: &'a ScannedFile,
+    size: u64,
+    sha256: String,
+    mode: Mode,
+}
+
+pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
+    let quiet = options.quiet;
+    let site_dir = &options.site;
+    let key_text = fs::read_to_string(&options.signing_key)
+        .with_context(|| format!("reading signing key {}", options.signing_key.display()))?;
+    let key = decode_signing_key(&key_text)
+        .with_context(|| format!("signing key {}", options.signing_key.display()))?;
+    let verifying = key.verifying_key();
+    let seeds = seed_set(&options.seed_globs)?;
+    if let Some(release) = &options.release {
+        validate_release_id(release)?;
+    }
+    if !site_dir.is_dir() {
+        bail!(
+            "site folder {} does not exist (create the web root first)",
+            site_dir.display()
+        );
+    }
+
+    // Dry runs write nothing, not even the lock file.
+    let _lock = if options.dry_run {
+        None
+    } else {
+        Some(SiteLock::acquire(site_dir)?)
+    };
+
+    let live = site::read_live(site_dir, &verifying)?;
+    let history = site::read_history(site_dir)?;
+    let published: BTreeSet<&str> = history
+        .iter()
+        .map(|entry| entry.release.as_str())
+        .chain(live.iter().map(|live| live.channel.release.as_str()))
+        .collect();
+    let release = match &options.release {
+        Some(release) => {
+            if published.contains(release.as_str()) {
+                bail!("release {release:?} was already published; choose another --release");
+            }
+            release.clone()
+        }
+        None => default_release(&published),
+    };
+    let previous = live.as_ref().map(|live| &live.manifest);
+    say!(
+        quiet,
+        "Previous release: {}",
+        previous.map_or("none (first publish)", |m| m.release.as_str())
+    );
+
+    let source = scan::locate(&options.pack)?;
+    say!(
+        quiet,
+        "Pack folder: {} ({})",
+        source.pack_dir.display(),
+        source.layout.describe()
+    );
+    let scanned = scan::scan(&source)?;
+    if scanned.skipped_launcher_state {
+        say!(
+            quiet,
+            "warning: skipped mods/13thPandemic/Launcher (launcher state, never published)"
+        );
+    }
+    for path in &scanned.skipped {
+        say!(
+            quiet,
+            "warning: skipped {path} (link, junction or special file)"
+        );
+    }
+    if !scanned.invalid.is_empty() {
+        let list: Vec<String> = scanned
+            .invalid
+            .iter()
+            .map(|(path, why)| {
+                if path.is_empty() {
+                    format!("  {why}")
+                } else {
+                    format!("  {path}: {why}")
+                }
+            })
+            .collect();
+        bail!(
+            "{} path(s) cannot be published; rename or remove them:\n{}",
+            list.len(),
+            list.join("\n")
+        );
+    }
+    if scanned.files.is_empty() {
+        bail!("no files found under {}", source.pack_dir.display());
+    }
+
+    say!(quiet, "Hashing {} files...", scanned.files.len());
+    let hashes = scan::hash_files(&scanned.files, quiet)?;
+    let hashed: Vec<Hashed> = scanned
+        .files
+        .iter()
+        .zip(hashes)
+        .map(|(file, (size, sha256))| Hashed {
+            file,
+            size,
+            sha256,
+            mode: if seeds.is_match(&file.path) {
+                Mode::Seed
+            } else {
+                Mode::Managed
+            },
+        })
+        .collect();
+
+    // Reusable blobs: everything the live manifest stores in a pack that is still on disk.
+    let mut pack_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut known: BTreeMap<String, BlobRef> = BTreeMap::new();
+    if let Some(previous) = previous {
+        for pack in &previous.packs {
+            let on_disk = fs::metadata(site::pack_path(site_dir, &pack.id)).map(|m| m.len());
+            if on_disk.as_ref().is_ok_and(|size| *size == pack.size) {
+                pack_sizes.insert(pack.id.clone(), pack.size);
+            } else {
+                say!(
+                    quiet,
+                    "warning: pack {} is missing or damaged; its blobs will be re-stored",
+                    pack.id
+                );
+            }
+        }
+        for file in &previous.files {
+            if !file.blob.is_empty_blob() && pack_sizes.contains_key(&file.blob.pack) {
+                known.insert(file.sha256.clone(), file.blob.clone());
+            }
+        }
+    }
+
+    let mut new_blobs: Vec<&Hashed> = Vec::new();
+    let mut seen = BTreeSet::new();
+    // Empty files need no blob: they use the canonical empty reference and no pack.
+    for item in hashed.iter().filter(|item| item.size > 0) {
+        if !known.contains_key(&item.sha256) && seen.insert(item.sha256.as_str()) {
+            new_blobs.push(item);
+        }
+    }
+
+    let empty_files = hashed.iter().filter(|h| h.size == 0).count();
+    let mut summary = PublishSummary {
+        release: release.clone(),
+        previous_release: previous.map(|m| m.release.clone()),
+        files: hashed.len(),
+        seed_files: hashed.iter().filter(|h| h.mode == Mode::Seed).count(),
+        empty_files,
+        total_bytes: hashed.iter().map(|h| h.size).sum(),
+        reused_blobs: hashed
+            .iter()
+            .filter(|h| known.contains_key(&h.sha256))
+            .map(|h| h.sha256.as_str())
+            .collect::<BTreeSet<_>>()
+            .len(),
+        new_blobs: new_blobs.len(),
+        new_blob_bytes: new_blobs.iter().map(|h| h.size).sum(),
+        ..PublishSummary::default()
+    };
+    diff_counts(previous, &hashed, &mut summary);
+
+    let unchanged = previous.is_some_and(|previous| {
+        previous.files.len() == hashed.len()
+            && previous.files.iter().zip(&hashed).all(|(old, new)| {
+                old.path == new.file.path && old.sha256 == new.sha256 && old.mode == new.mode
+            })
+    }) && new_blobs.is_empty();
+    if unchanged && !options.force {
+        say!(
+            quiet,
+            "No changes since release {}; nothing published (use --force to publish anyway).",
+            summary.previous_release.as_deref().unwrap_or_default()
+        );
+        return Ok(summary);
+    }
+    if options.dry_run {
+        say!(quiet, "Dry run: nothing written.");
+        return Ok(summary);
+    }
+
+    for dir in ["packs", "manifests", "channel"] {
+        let dir = site_dir.join(dir);
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+
+    // Encode new blobs in parallel batches, append in a stable order, write sealed packs.
+    say!(
+        quiet,
+        "Compressing {} new blob(s) ({})...",
+        new_blobs.len(),
+        human_bytes(summary.new_blob_bytes)
+    );
+    let progress = Progress::new(
+        "compressing",
+        new_blobs.len() as u64,
+        summary.new_blob_bytes,
+        quiet,
+    );
+    progress.run(|| -> Result<()> {
+        let mut writer = PackWriter::with_target_size(options.pack_target_bytes);
+        for batch in batches(&new_blobs) {
+            let encoded: Vec<Result<EncodedBlob>> = batch
+                .par_iter()
+                .map(|item| {
+                    let raw = fs::read(&item.file.abs)
+                        .with_context(|| format!("reading {}", item.file.abs.display()))?;
+                    let blob = EncodedBlob::encode(&raw)?;
+                    if blob.sha256 != item.sha256 {
+                        bail!(
+                            "{} changed while publishing; finish updating the pack folder and run again",
+                            item.file.path
+                        );
+                    }
+                    progress.add_file();
+                    progress.add_bytes(item.size);
+                    Ok(blob)
+                })
+                .collect();
+            for blob in encoded {
+                for sealed in writer.append_encoded(blob?) {
+                    store_pack(site_dir, sealed, &mut known, &mut pack_sizes, &mut summary)?;
+                }
+            }
+        }
+        if let Some(sealed) = writer.finish() {
+            store_pack(site_dir, sealed, &mut known, &mut pack_sizes, &mut summary)?;
+        }
+        Ok(())
+    })?;
+
+    // Manifest.
+    let files: Vec<FileEntry> = hashed
+        .iter()
+        .map(|item| {
+            let blob = if item.size == 0 {
+                BlobRef::empty()
+            } else {
+                known
+                    .get(&item.sha256)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("internal error: no blob for {}", item.file.path))?
+            };
+            Ok(FileEntry {
+                path: item.file.path.clone(),
+                size: item.size,
+                sha256: item.sha256.clone(),
+                mode: item.mode,
+                blob,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let used: BTreeSet<&str> = files
+        .iter()
+        .filter(|f| !f.blob.is_empty_blob())
+        .map(|f| f.blob.pack.as_str())
+        .collect();
+    let packs: Vec<PackRef> = used
+        .iter()
+        .map(|id| PackRef {
+            id: (*id).to_owned(),
+            size: pack_sizes[*id],
+        })
+        .collect();
+    let manifest = Manifest {
+        format: FORMAT,
+        release: release.clone(),
+        files,
+        packs,
+    };
+    let (manifest_bytes, manifest_sha256) = encode_manifest(&manifest)?;
+    summary.manifest_bytes = manifest_bytes.len() as u64;
+    let manifest_file = site::manifest_path(site_dir, &release);
+    write_atomic(&manifest_file, &manifest_bytes)?;
+
+    // Re-read what is on disk before pointing the channel at it.
+    let reread = site::read_manifest(site_dir, &release, Some(&manifest_sha256))?;
+    for pack in &reread.packs {
+        let path = site::pack_path(site_dir, &pack.id);
+        let size = fs::metadata(&path)
+            .with_context(|| format!("checking {}", path.display()))?
+            .len();
+        if size != pack.size {
+            bail!(
+                "{} has {size} bytes, expected {}",
+                path.display(),
+                pack.size
+            );
+        }
+    }
+
+    #[cfg(test)]
+    if options.fail_before_channel {
+        bail!("injected failure before channel swap");
+    }
+
+    // Channel last: the atomic replace is the publish.
+    let published_at = fsutil::rfc3339(fsutil::now_secs());
+    let mut channel = Channel {
+        format: FORMAT,
+        release: release.clone(),
+        manifest: manifest_object_path(&release),
+        manifest_sha256: manifest_sha256.clone(),
+        published_at: published_at.clone(),
+        signature: String::new(),
+    };
+    channel.sign(&key);
+    channel.validate()?;
+    let channel_file = site::channel_path(site_dir);
+    write_atomic(&channel_file, &pack_core::channel_to_json(&channel))?;
+    let check = fs::read(&channel_file)?;
+    parse_channel(&check, &verifying).context("re-reading the written channel")?;
+
+    let mut history = history;
+    history.push(HistoryEntry {
+        release: release.clone(),
+        manifest_sha256,
+        published_at,
+    });
+    site::write_history(site_dir, &history)?;
+    summary.published = true;
+    Ok(summary)
+}
+
+fn default_release(published: &BTreeSet<&str>) -> String {
+    let base = fsutil::release_stamp(fsutil::now_secs());
+    if !published.contains(base.as_str()) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|candidate| !published.contains(candidate.as_str()))
+        .expect("unbounded candidates")
+}
+
+fn batches<'a, 'b>(items: &'b [&'a Hashed<'a>]) -> Vec<&'b [&'a Hashed<'a>]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0u64;
+    for (index, item) in items.iter().enumerate() {
+        if index > start && bytes + item.size > ENCODE_BATCH_BYTES {
+            out.push(&items[start..index]);
+            start = index;
+            bytes = 0;
+        }
+        bytes += item.size;
+    }
+    if start < items.len() {
+        out.push(&items[start..]);
+    }
+    out
+}
+
+fn store_pack(
+    site_dir: &Path,
+    sealed: SealedPack,
+    known: &mut BTreeMap<String, BlobRef>,
+    pack_sizes: &mut BTreeMap<String, u64>,
+    summary: &mut PublishSummary,
+) -> Result<()> {
+    let size = sealed.bytes.len() as u64;
+    let path = site::pack_path(site_dir, &sealed.id);
+    // Packs are content-addressed: an existing file of the right size is this pack.
+    if fs::metadata(&path).map(|m| m.len()).ok() != Some(size) {
+        write_atomic(&path, &sealed.bytes)?;
+    }
+    for placed in sealed.blobs {
+        known.insert(placed.sha256, placed.blob);
+    }
+    pack_sizes.insert(sealed.id.clone(), size);
+    summary.new_packs.push((sealed.id, size));
+    Ok(())
+}
+
+fn diff_counts(previous: Option<&Manifest>, hashed: &[Hashed], summary: &mut PublishSummary) {
+    let Some(previous) = previous else {
+        summary.added = hashed.len();
+        return;
+    };
+    let old: BTreeMap<&str, &str> = previous
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.sha256.as_str()))
+        .collect();
+    let new: BTreeSet<&str> = hashed.iter().map(|h| h.file.path.as_str()).collect();
+    for item in hashed {
+        match old.get(item.file.path.as_str()) {
+            None => summary.added += 1,
+            Some(sha) if *sha != item.sha256 => summary.changed += 1,
+            Some(_) => {}
+        }
+    }
+    summary.removed = old.keys().filter(|path| !new.contains(*path)).count();
+}
+
+impl PublishSummary {
+    pub fn print(&self) {
+        println!(
+            "{} {}",
+            if self.published {
+                "Published release"
+            } else {
+                "Release (not published)"
+            },
+            self.release
+        );
+        println!(
+            "  previous release: {}",
+            self.previous_release.as_deref().unwrap_or("none")
+        );
+        println!(
+            "  files: {} ({} seed, {} empty), {}",
+            self.files,
+            self.seed_files,
+            self.empty_files,
+            human_bytes(self.total_bytes)
+        );
+        println!(
+            "  changes: {} added, {} changed, {} removed",
+            self.added, self.changed, self.removed
+        );
+        println!(
+            "  blobs: {} reused, {} new ({})",
+            self.reused_blobs,
+            self.new_blobs,
+            human_bytes(self.new_blob_bytes)
+        );
+        if self.published {
+            let packed: u64 = self.new_packs.iter().map(|(_, size)| size).sum();
+            println!(
+                "  new packs: {} ({}), manifest {}",
+                self.new_packs.len(),
+                human_bytes(packed),
+                human_bytes(self.manifest_bytes)
+            );
+        }
+    }
+}

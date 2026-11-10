@@ -1,0 +1,594 @@
+//! Site-level tests: publish, re-publish, dry run, interrupted publish, prune, keygen, launcher.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use pack_core::{
+    decode_public_key, decode_signing_key, parse_channel, read_blob, Manifest, Mode, VerifyingKey,
+};
+
+use crate::keygen::{keygen, KEY_FILE};
+use crate::launcher::{publish_launcher, LauncherOptions};
+use crate::prune::prune;
+use crate::publish::{publish, PublishOptions};
+use crate::site;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    pack: PathBuf,
+    site: PathBuf,
+    key: PathBuf,
+    verifying: VerifyingKey,
+}
+
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+fn text(seed: u64, len: usize) -> Vec<u8> {
+    format!("line {seed}\n").repeat(len / 8).into_bytes()
+}
+
+fn put(root: &Path, rel: &str, bytes: &[u8]) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("pack");
+    let site = dir.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    let base = "mods/13thPandemic";
+    put(&pack, &format!("{base}/mod.info"), b"name=13th Pandemic\n");
+    put(&pack, &format!("{base}/Launcher.xml"), &noise(1, 3_000));
+    put(&pack, &format!("{base}/Zomboid/options.ini"), b"fov=90\n");
+    put(&pack, &format!("{base}/Zomboid/Lua/a.lua"), &text(2, 5_000));
+    put(
+        &pack,
+        &format!("{base}/Zomboid/Lua/sub/b.lua"),
+        &text(3, 700),
+    );
+    put(
+        &pack,
+        &format!("{base}/Zomboid/Mods/m1/info.txt"),
+        &text(4, 9_000),
+    );
+    put(
+        &pack,
+        &format!("{base}/Zomboid/Mods/m1/tex.png"),
+        &noise(5, 6_000),
+    );
+    put(
+        &pack,
+        &format!("{base}/Zomboid/Mods/m2/tex.png"),
+        &noise(5, 6_000),
+    );
+    put(&pack, &format!("{base}/Zomboid/Mods/m2/empty.txt"), b"");
+    put(&pack, &format!("{base}/Zomboid/Mods/m3/empty.txt"), b"");
+    for n in 0..12 {
+        put(
+            &pack,
+            &format!("{base}/Zomboid/Mods/m3/f{n}.bin"),
+            &noise(100 + n, 2_500),
+        );
+    }
+    let files = keygen(&dir.path().join("keys")).unwrap();
+    let verifying = decode_public_key(&files.public_key).unwrap();
+    Fixture {
+        pack,
+        site,
+        key: files.key,
+        verifying,
+        _dir: dir,
+    }
+}
+
+fn options(fx: &Fixture, release: &str) -> PublishOptions {
+    let mut options = PublishOptions::new(fx.pack.clone(), fx.site.clone(), fx.key.clone());
+    options.release = Some(release.to_owned());
+    options.quiet = true;
+    options.pack_target_bytes = 8 * 1024;
+    options
+}
+
+/// Verifies the channel and manifest and rebuilds every file from the packs.
+fn reconstruct(site_dir: &Path, key: &VerifyingKey) -> (Manifest, BTreeMap<String, Vec<u8>>) {
+    let channel = parse_channel(&fs::read(site::channel_path(site_dir)).unwrap(), key).unwrap();
+    let manifest =
+        site::read_manifest(site_dir, &channel.release, Some(&channel.manifest_sha256)).unwrap();
+    let files = rebuild(site_dir, &manifest);
+    (manifest, files)
+}
+
+fn rebuild(site_dir: &Path, manifest: &Manifest) -> BTreeMap<String, Vec<u8>> {
+    let mut packs = BTreeMap::new();
+    for pack in &manifest.packs {
+        let bytes = fs::read(site::pack_path(site_dir, &pack.id)).unwrap();
+        assert_eq!(bytes.len() as u64, pack.size);
+        assert_eq!(pack_core::sha256_hex(&bytes), pack.id);
+        packs.insert(pack.id.clone(), bytes);
+    }
+    manifest
+        .files
+        .iter()
+        .map(|file| {
+            if file.blob.is_empty_blob() {
+                assert_eq!(
+                    (file.size, file.sha256.as_str()),
+                    (0, pack_core::EMPTY_SHA256)
+                );
+                return (file.path.clone(), Vec::new());
+            }
+            let content = read_blob(
+                &packs[&file.blob.pack],
+                0,
+                &file.blob,
+                file.size,
+                &file.sha256,
+            )
+            .unwrap();
+            (file.path.clone(), content)
+        })
+        .collect()
+}
+
+fn source_files(pack: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![pack.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path.strip_prefix(pack).unwrap();
+                let rel: Vec<_> = rel.iter().map(|p| p.to_str().unwrap()).collect();
+                out.insert(rel.join("/"), fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Every file under `dir` with its bytes.
+fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    source_files(dir)
+}
+
+fn pack_files(site_dir: &Path) -> BTreeSet<String> {
+    fs::read_dir(site_dir.join("packs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+#[test]
+fn publish_round_trips_every_file_byte_exact() {
+    let fx = fixture();
+    let summary = publish(&options(&fx, "r1")).unwrap();
+    assert!(summary.published);
+    assert_eq!(summary.files, 22);
+    assert!(summary.new_packs.len() > 1, "small target rolls packs");
+    // Two identical tex.png files share one blob; the two empty files need none.
+    assert_eq!(summary.new_blobs, 19);
+    assert_eq!(summary.empty_files, 2);
+
+    let (manifest, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(manifest.release, "r1");
+    assert_eq!(files, source_files(&fx.pack));
+    let public = fx.key.with_file_name(crate::keygen::PUBLIC_FILE);
+    let checked = crate::verify::verify(&fx.site, public.to_str().unwrap()).unwrap();
+    assert_eq!((checked.release.as_str(), checked.files), ("r1", 22));
+    // A damaged pack fails verification.
+    let victim = site::pack_path(&fx.site, &manifest.packs[0].id);
+    let mut bytes = fs::read(&victim).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&victim, bytes).unwrap();
+    assert!(crate::verify::verify(&fx.site, public.to_str().unwrap()).is_err());
+    let modes: BTreeMap<&str, Mode> = manifest
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.mode))
+        .collect();
+    assert_eq!(modes["mods/13thPandemic/Zomboid/options.ini"], Mode::Seed);
+    assert_eq!(modes["mods/13thPandemic/Zomboid/Lua/a.lua"], Mode::Seed);
+    assert_eq!(modes["mods/13thPandemic/Zomboid/Lua/sub/b.lua"], Mode::Seed);
+    assert_eq!(modes["mods/13thPandemic/Launcher.xml"], Mode::Managed);
+    assert_eq!(modes["mods/13thPandemic/mod.info"], Mode::Managed);
+    // Both codecs are exercised: noise stays raw, text compresses.
+    let codecs: BTreeSet<_> = manifest.files.iter().map(|f| f.blob.codec).collect();
+    assert_eq!(codecs.len(), 2);
+    let empty: Vec<_> = manifest.files.iter().filter(|f| f.size == 0).collect();
+    assert_eq!(empty.len(), 2);
+    assert!(empty.iter().all(|f| f.blob == pack_core::BlobRef::empty()));
+    assert!(manifest
+        .packs
+        .iter()
+        .all(|p| p.id != pack_core::EMPTY_SHA256 && p.size > 0));
+
+    let history = site::read_history(&fx.site).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].release, "r1");
+    // No temp files left behind.
+    assert!(snapshot(&fx.site).keys().all(|k| !k.ends_with(".tmp")));
+}
+
+#[test]
+fn second_publish_writes_only_new_blobs_and_reuses_old_refs() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    let (first, _) = reconstruct(&fx.site, &fx.verifying);
+    let packs_before = pack_files(&fx.site);
+    let site_before = snapshot(&fx.site);
+
+    let base = fx.pack.join("mods/13thPandemic");
+    fs::write(base.join("mod.info"), b"name=13th Pandemic v2\n").unwrap();
+    fs::write(base.join("Zomboid/Mods/m3/f3.bin"), noise(999, 2_500)).unwrap();
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m4/new.txt",
+        &text(9, 3_000),
+    );
+    // New path with old content: reuses the existing blob.
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m4/copy.bin",
+        &noise(104, 2_500),
+    );
+    fs::remove_file(base.join("Zomboid/Mods/m3/f7.bin")).unwrap();
+
+    let summary = publish(&options(&fx, "r2")).unwrap();
+    assert_eq!((summary.added, summary.changed, summary.removed), (2, 2, 1));
+    assert_eq!(summary.new_blobs, 3);
+    let (second, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(files, source_files(&fx.pack));
+
+    // Old packs are untouched; only the new packs were added.
+    let packs_after = pack_files(&fx.site);
+    let added: BTreeSet<String> = packs_after.difference(&packs_before).cloned().collect();
+    let expected: BTreeSet<String> = summary
+        .new_packs
+        .iter()
+        .map(|(id, _)| format!("{id}.pack"))
+        .collect();
+    assert_eq!(added, expected);
+    for (path, bytes) in &site_before {
+        if path.starts_with("packs/") || path.starts_with("manifests/") {
+            assert_eq!(
+                &fs::read(fx.site.join(path)).unwrap(),
+                bytes,
+                "{path} changed"
+            );
+        }
+    }
+    // New packs hold exactly the three new blobs.
+    let new_ids: BTreeSet<&str> = summary
+        .new_packs
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let in_new: BTreeSet<&str> = second
+        .files
+        .iter()
+        .filter(|f| new_ids.contains(f.blob.pack.as_str()))
+        .map(|f| f.sha256.as_str())
+        .collect();
+    assert_eq!(in_new.len(), 3);
+    // Unchanged files keep the exact blob reference from the first release.
+    let old: BTreeMap<&str, &pack_core::FileEntry> =
+        first.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut reused = 0;
+    for file in &second.files {
+        if let Some(prev) = old.get(file.path.as_str()) {
+            if prev.sha256 == file.sha256 {
+                assert_eq!(prev.blob, file.blob, "{}", file.path);
+                reused += 1;
+            }
+        }
+    }
+    assert_eq!(reused, 19);
+    let copy = second
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("m4/copy.bin"))
+        .unwrap();
+    assert_eq!(
+        copy.blob,
+        old["mods/13thPandemic/Zomboid/Mods/m3/f4.bin"].blob
+    );
+
+    // Unchanged pack folder: nothing published.
+    let again = publish(&options(&fx, "r3")).unwrap();
+    assert!(!again.published);
+    assert!(!site::manifest_path(&fx.site, "r3").exists());
+    // Reusing a published release id is refused.
+    let error = publish(&{
+        let mut o = options(&fx, "r1");
+        o.force = true;
+        o
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("already published"));
+}
+
+#[test]
+fn dry_run_writes_nothing() {
+    let fx = fixture();
+    let mut dry = options(&fx, "r1");
+    dry.dry_run = true;
+    let summary = publish(&dry).unwrap();
+    assert!(!summary.published);
+    assert_eq!(summary.files, 22);
+    assert!(snapshot(&fx.site).is_empty());
+    assert_eq!(fs::read_dir(&fx.site).unwrap().count(), 0);
+
+    publish(&options(&fx, "r1")).unwrap();
+    put(&fx.pack, "mods/13thPandemic/extra.txt", b"extra");
+    let before = snapshot(&fx.site);
+    let mut dry = options(&fx, "r2");
+    dry.dry_run = true;
+    let summary = publish(&dry).unwrap();
+    assert_eq!((summary.added, summary.new_blobs), (1, 1));
+    assert_eq!(snapshot(&fx.site), before);
+}
+
+#[test]
+fn failure_before_channel_swap_leaves_old_channel_valid() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    let channel_before = fs::read(site::channel_path(&fx.site)).unwrap();
+    let (_, files_before) = reconstruct(&fx.site, &fx.verifying);
+
+    put(&fx.pack, "mods/13thPandemic/mod.info", b"changed");
+    let mut failing = options(&fx, "r2");
+    failing.fail_before_channel = true;
+    let error = publish(&failing).unwrap_err();
+    assert!(error.to_string().contains("injected failure"));
+
+    assert_eq!(
+        fs::read(site::channel_path(&fx.site)).unwrap(),
+        channel_before
+    );
+    let (manifest, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(manifest.release, "r1");
+    assert_eq!(files, files_before);
+    assert_eq!(site::read_history(&fx.site).unwrap().len(), 1);
+
+    // The lock was released and a retry with the same release id succeeds.
+    publish(&options(&fx, "r2")).unwrap();
+    let (manifest, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(manifest.release, "r2");
+    assert_eq!(files, source_files(&fx.pack));
+}
+
+#[test]
+fn publish_refuses_a_channel_signed_by_another_key_and_invalid_paths() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    let other = keygen(&fx.site.parent().unwrap().join("other")).unwrap();
+    let mut wrong = options(&fx, "r2");
+    wrong.signing_key = other.key;
+    wrong.force = true;
+    let error = format!("{:#}", publish(&wrong).unwrap_err());
+    assert!(error.contains("does not verify"), "{error}");
+
+    put(&fx.pack, "mods/13thPandemic/bad:name.txt", b"x");
+    put(&fx.pack, "mods/13thPandemic/AUX.lua", b"x");
+    put(&fx.pack, "mods/13thPandemic/caf\u{e9}.txt", b"x");
+    put(&fx.pack, "mods/13thPandemic/PROGRA~1/a.txt", b"x");
+    let error = publish(&options(&fx, "r2")).unwrap_err().to_string();
+    assert!(error.contains("4 path(s) cannot be published"), "{error}");
+    assert!(error.contains("mods/13thPandemic/caf\u{e9}.txt"), "{error}");
+    assert!(
+        error.contains("mods/13thPandemic/PROGRA~1/a.txt"),
+        "{error}"
+    );
+    assert!(error.contains("mods/13thPandemic/AUX.lua"), "{error}");
+    assert!(error.contains("mods/13thPandemic/bad:name.txt"), "{error}");
+}
+
+#[test]
+fn concurrent_publish_is_refused_by_the_site_lock() {
+    let fx = fixture();
+    let _held = crate::fsutil::SiteLock::acquire(&fx.site).unwrap();
+    let error = publish(&options(&fx, "r1")).unwrap_err().to_string();
+    assert!(error.contains("another pz13p-publish run"), "{error}");
+}
+
+#[test]
+fn prune_keeps_every_pack_the_newest_releases_need() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    // m3 fills several packs on its own; dropping it makes those packs r1-only.
+    fs::remove_dir_all(fx.pack.join("mods/13thPandemic/Zomboid/Mods/m3")).unwrap();
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m5/a.txt",
+        &text(50, 4_000),
+    );
+    publish(&options(&fx, "r2")).unwrap();
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m5/b.txt",
+        &noise(51, 9_000),
+    );
+    publish(&options(&fx, "r3")).unwrap();
+    // Debris: an orphan pack, a stale temp file and a manifest from a failed publish.
+    let orphan = format!("{}.pack", "ab".repeat(32));
+    fs::write(fx.site.join("packs").join(&orphan), b"orphan").unwrap();
+    fs::write(fx.site.join("packs/.x.pack.1.0.tmp"), b"partial").unwrap();
+
+    let manifests: Vec<Manifest> = ["r2", "r3"]
+        .iter()
+        .map(|r| site::read_manifest(&fx.site, r, None).unwrap())
+        .collect();
+
+    let dry = prune(&fx.site, 2, true).unwrap();
+    assert_eq!(dry.deleted_releases, ["r1"]);
+    assert!(site::manifest_path(&fx.site, "r1").exists());
+
+    let summary = prune(&fx.site, 2, false).unwrap();
+    assert_eq!(summary.kept_releases, ["r2", "r3"]);
+    assert_eq!(summary.deleted_releases, ["r1"]);
+    assert!(summary.deleted_packs.contains(&"ab".repeat(32)));
+    assert_eq!(summary.deleted_temp_files.len(), 1);
+    assert!(!site::manifest_path(&fx.site, "r1").exists());
+    // The orphan plus the m3-only packs are gone; r2/r3 still rebuild completely.
+    assert!(
+        summary.deleted_packs.len() >= 3,
+        "{:?}",
+        summary.deleted_packs
+    );
+    for manifest in &manifests {
+        rebuild(&fx.site, manifest);
+    }
+    let (live, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(live.release, "r3");
+    assert_eq!(files, source_files(&fx.pack));
+    let releases: Vec<_> = site::read_history(&fx.site)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.release)
+        .collect();
+    assert_eq!(releases, ["r2", "r3"]);
+
+    // --keep 1 still keeps the live release, and refuses 0.
+    prune(&fx.site, 1, false).unwrap();
+    reconstruct(&fx.site, &fx.verifying);
+    assert!(prune(&fx.site, 0, false).is_err());
+}
+
+#[test]
+fn keygen_refuses_to_overwrite_and_restricts_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = keygen(dir.path()).unwrap();
+    let key_text = fs::read_to_string(&files.key).unwrap();
+    let key = decode_signing_key(&key_text).unwrap();
+    assert_eq!(
+        pack_core::encode_public_key(&key.verifying_key()),
+        files.public_key
+    );
+    assert_eq!(
+        fs::read_to_string(&files.public).unwrap().trim(),
+        files.public_key
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&files.key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let error = keygen(dir.path()).err().unwrap();
+    assert!(error.to_string().contains("refusing to overwrite"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join(KEY_FILE)).unwrap(),
+        key_text
+    );
+}
+
+#[test]
+fn launcher_writes_installer_and_tauri_latest_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("nsis");
+    let site_dir = dir.path().join("site");
+    fs::create_dir_all(&site_dir).unwrap();
+    let exe = "13th Pandemic Launcher_0.5.0_x64-setup.exe";
+    put(&bundle, exe, &noise(7, 10_000));
+    put(
+        &bundle,
+        &format!("{exe}.sig"),
+        b"dW50cnVzdGVkIGNvbW1lbnQ=\n",
+    );
+    put(
+        &bundle,
+        "13th Pandemic Launcher_0.4.2_x64-setup.exe",
+        b"old",
+    );
+
+    let summary = publish_launcher(&LauncherOptions {
+        bundle: bundle.clone(),
+        site: site_dir.clone(),
+        version: "0.5.0".to_owned(),
+        base_url: "https://cdn.example.net/".to_owned(),
+        notes: "Self-hosted pack".to_owned(),
+    })
+    .unwrap();
+    assert_eq!(
+        fs::read(site_dir.join("launcher/0.5.0").join(exe)).unwrap(),
+        noise(7, 10_000)
+    );
+    assert_eq!(
+        fs::read_to_string(site_dir.join("launcher/0.5.0").join(format!("{exe}.sig"))).unwrap(),
+        "dW50cnVzdGVkIGNvbW1lbnQ="
+    );
+    let latest: serde_json::Value =
+        serde_json::from_slice(&fs::read(site_dir.join("launcher/latest.json")).unwrap()).unwrap();
+    let object = latest.as_object().unwrap();
+    let keys: BTreeSet<&str> = object.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from(["version", "notes", "pub_date", "platforms"])
+    );
+    assert_eq!(latest["version"], "0.5.0");
+    assert_eq!(latest["notes"], "Self-hosted pack");
+    let pub_date = latest["pub_date"].as_str().unwrap();
+    assert!(
+        pub_date.len() == 20 && pub_date.ends_with('Z'),
+        "{pub_date}"
+    );
+    let platforms = latest["platforms"].as_object().unwrap();
+    assert_eq!(platforms.len(), 1);
+    let win = &platforms["windows-x86_64"];
+    assert_eq!(win.as_object().unwrap().len(), 2);
+    assert_eq!(win["signature"], "dW50cnVzdGVkIGNvbW1lbnQ=");
+    let url =
+        "https://cdn.example.net/launcher/0.5.0/13th%20Pandemic%20Launcher_0.5.0_x64-setup.exe";
+    assert_eq!(win["url"], url);
+    assert_eq!(summary.url, url);
+
+    // Missing signature and plain-HTTP base URLs are refused.
+    fs::remove_file(bundle.join(format!("{exe}.sig"))).unwrap();
+    let mut options = LauncherOptions {
+        bundle,
+        site: site_dir,
+        version: "0.5.0".to_owned(),
+        base_url: "https://cdn.example.net".to_owned(),
+        notes: String::new(),
+    };
+    assert!(publish_launcher(&options).is_err());
+    options.base_url = "http://cdn.example.net".to_owned();
+    assert!(publish_launcher(&options)
+        .unwrap_err()
+        .to_string()
+        .contains("https://"));
+}
+
+#[test]
+fn a_pack_of_only_empty_files_publishes_with_no_packs() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("pack");
+    let site_dir = dir.path().join("site");
+    fs::create_dir_all(&site_dir).unwrap();
+    put(&pack, "mods/13thPandemic/a.txt", b"");
+    put(&pack, "mods/13thPandemic/b/c.txt", b"");
+    let key = keygen(&dir.path().join("keys")).unwrap();
+    let mut options = PublishOptions::new(pack, site_dir.clone(), key.key);
+    options.release = Some("empty".to_owned());
+    options.quiet = true;
+    let summary = publish(&options).unwrap();
+    assert!(summary.published && summary.new_packs.is_empty());
+    let (manifest, files) = reconstruct(&site_dir, &decode_public_key(&key.public_key).unwrap());
+    assert!(manifest.packs.is_empty());
+    assert!(files.values().all(Vec::is_empty));
+}

@@ -1,0 +1,22 @@
+# Copy this file to publish.toml (next to publish.bat) and edit the paths.
+# Use single quotes so backslashes in Windows paths are taken literally.
+# Relative paths are resolved from the folder this file is in.
+
+# The pack as the game server uses it: a folder that contains mods\13thPandemic
+# (for example the server's Steam Workshop item folder), or the 13thPandemic folder itself.
+pack = 'C:\pz13p\pack'
+
+# The web root Caddy serves (root in the Caddyfile). A UNC path such as
+# '\\server\pz13p-site' also works when publishing from another machine.
+site = 'C:\pz13p\site'
+
+# Private signing key made once with `pz13p-publish.exe keygen --out C:\pz13p\keys`.
+# Never put it inside the site folder. Back it up.
+signing_key = 'C:\pz13p\keys\pack-signing.key'
+
+# Files installed only when missing, so player edits survive updates. Paths are relative
+# to the install root; `*` stays in one folder, `**` matches any depth; case-insensitive.
+seed_globs = [
+  "mods/13thPandemic/Zomboid/options.ini",
+  "mods/13thPandemic/Zomboid/Lua/**",
+]

@@ -1,0 +1,24 @@
+[package]
+name = "pz13p-publish"
+version = "0.1.0"
+description = "Publisher for the self-hosted 13th Pandemic pack: writes packs, manifests, the signed channel and launcher updates into a static web root"
+authors = ["Sahaj Jain <jainsahaj@gmail.com>"]
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "pz13p-publish"
+path = "src/main.rs"
+
+[dependencies]
+pack-core = { path = "../pack-core" }
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+globset = { version = "0.4", default-features = false }
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3.27"
