@@ -1,11 +1,12 @@
 //! Choosing and validating the launcher-owned install root (spec "Install root and layout").
 //!
-//! A candidate must be an absolute path on a local fixed drive (no UNC, device or verbatim
-//! form, not a drive root), with no link/junction/reparse point anywhere along its existing
-//! chain, outside the Steam libraries, the Game folder, the Workshop item, Program Files, the
-//! Windows folder and recognisable cloud-sync folders, and either empty, missing, already a
-//! launcher install (`.pack/installed.json`), or the root already configured. Only then is it
-//! created. Changing the root after an install exists is refused (spec non-goal).
+//! A candidate must be an absolute path on a local fixed drive (`C:\x` or its verbatim form
+//! `\\?\C:\x`; no UNC, device or other verbatim form, not a drive root), with no
+//! link/junction/reparse point anywhere along its existing chain, outside the Steam
+//! libraries, the Game folder, the Workshop item, Program Files, the Windows folder and
+//! recognisable cloud-sync folders, and either empty, missing, already a launcher install
+//! (`.pack/installed.json`), or the root already configured. Only then is it created.
+//! Changing the root after an install exists is refused (spec non-goal).
 use std::{
     ffi::OsString,
     fs,
@@ -16,8 +17,8 @@ use crate::{
     discovery,
     error::{BackendError, BackendResult},
     paths::{
-        canonical_directory, create_dir_all_no_reparse, identities_match, is_link_or_reparse,
-        reject_reparse, walk_reparse_chain, PackRoot,
+        canonical_directory, identities_match, is_link_or_reparse, reject_reparse,
+        walk_reparse_chain, PackRoot,
     },
     sync,
 };
@@ -77,15 +78,38 @@ fn is_cloud_sync_name(name: &str) -> bool {
 
 /// The user-facing form of a canonical path (`\\?\C:\x` → `C:\x`).
 pub(crate) fn display_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
+    normalize_verbatim(&path.to_string_lossy())
+}
+
+/// Drops the verbatim prefix `fs::canonicalize` adds on Windows: `\\?\C:\x` → `C:\x` and
+/// `\\?\UNC\server\share` → `\\server\share`. Other text is returned unchanged. Paths are
+/// compared in this form (review N-1), so a canonical path and the path the player typed
+/// match.
+pub(crate) fn normalize_verbatim(text: &str) -> String {
     match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
-        _ => text.into_owned(),
+        Some(rest)
+            if rest
+                .get(..4)
+                .is_some_and(|unc| unc.eq_ignore_ascii_case(r"UNC\")) =>
+        {
+            format!(r"\\{}", &rest[4..])
+        }
+        _ => text.to_owned(),
     }
 }
 
-/// True when `inner` equals `outer` or lies below it (component-wise, Windows case rules).
+/// Whether two paths name the same folder, compared in normalized form with Windows case
+/// rules (both should already be canonical or resolved).
+fn same_identity(left: &Path, right: &Path) -> bool {
+    identities_match(&display_path(left), &display_path(right))
+}
+
+/// True when `inner` equals `outer` or lies below it (component-wise, Windows case rules,
+/// verbatim prefixes normalized so `\\?\C:\x` lies within `C:\`).
 pub(crate) fn is_within(inner: &Path, outer: &Path) -> bool {
+    let inner = PathBuf::from(display_path(inner));
+    let outer = PathBuf::from(display_path(outer));
     let mut inner = inner.components();
     outer.components().all(|component| {
         inner.next().is_some_and(|other| {
@@ -135,7 +159,76 @@ fn resolve_forbidden(path: &Path) -> Option<PathBuf> {
     resolve(path).ok().or_else(|| Some(path.to_path_buf()))
 }
 
+/// Why a path is refused as an install root (the shape rules).
+const NOT_ABSOLUTE: &str = "choose an absolute folder path";
+#[cfg(any(windows, test))]
+const NOT_LOCAL: &str =
+    "choose a folder on a local drive (network and device paths are not supported)";
+const DOT_COMPONENT: &str = "the path must not contain . or .. components";
+const DRIVE_ROOT: &str = "choose a folder, not the root of a drive";
+#[cfg(any(windows, test))]
+const BAD_NAME: &str = "folder names must not end in a dot or space, contain any of < > : \" / \\ | ? * or be a reserved device name such as CON or NUL";
+
+#[cfg(any(windows, test))]
+/// The Windows shape rules over a path string, independent of the host (review N-1: unit
+/// tested on Linux with Windows inputs). Accepts `X:\…` and the verbatim disk form
+/// `\\?\X:\…` that `fs::canonicalize` returns; refuses UNC (`\\server\share`,
+/// `\\?\UNC\…`), device (`\\.\…`) and other verbatim forms, relative and drive-relative
+/// paths (`x`, `\x`, `C:x`), `.`/`..` components, a bare drive root, and names Windows
+/// would alter or reserve (trailing dot or space, `<>:"/\|?*`, control characters, `CON`,
+/// `NUL`, `COM1`…). Returns the upper-case drive letter.
+pub(crate) fn windows_shape(text: &str) -> Result<char, &'static str> {
+    let (rest, verbatim) = match text.strip_prefix(r"\\?\") {
+        Some(rest) => (rest, true),
+        None => (text, false),
+    };
+    let is_separator = |c: char| c == '\\' || (!verbatim && c == '/');
+    if !verbatim && text.chars().take(2).all(is_separator) && text.len() >= 2 {
+        return Err(NOT_LOCAL);
+    }
+    let drive = match rest.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => letter.to_ascii_uppercase() as char,
+        _ if verbatim => return Err(NOT_LOCAL),
+        _ => return Err(NOT_ABSOLUTE),
+    };
+    let tail = &rest[2..];
+    if !tail.starts_with(is_separator) {
+        return Err(NOT_ABSOLUTE);
+    }
+    let mut names = 0;
+    for name in tail.split(is_separator).filter(|name| !name.is_empty()) {
+        if name == "." || name == ".." {
+            return Err(DOT_COMPONENT);
+        }
+        if name.ends_with(['.', ' '])
+            || name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+            || name.chars().any(char::is_control)
+            || is_reserved_device_name(name)
+        {
+            return Err(BAD_NAME);
+        }
+        names += 1;
+    }
+    if names == 0 {
+        return Err(DRIVE_ROOT);
+    }
+    Ok(drive)
+}
+
+#[cfg(any(windows, test))]
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension.
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
 /// Absolute, on a local disk drive, plain components only, and not a drive/filesystem root.
+/// On Windows this is [`windows_shape`] plus a fixed-drive check; it accepts the verbatim
+/// form, so canonical paths can be validated again after creation.
 fn check_shape(path: &Path) -> BackendResult<()> {
     let refuse = |why: &str| {
         Err(BackendError::Refused(format!(
@@ -143,51 +236,43 @@ fn check_shape(path: &Path) -> BackendResult<()> {
             if path.as_os_str().is_empty() {
                 "(empty)".to_owned()
             } else {
-                path.display().to_string()
+                display_path(path)
             }
         )))
     };
-    if path.as_os_str().is_empty() || !path.is_absolute() {
-        return refuse("choose an absolute folder path");
-    }
     #[cfg(windows)]
     {
-        use std::path::Prefix;
-        match path.components().next() {
-            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)) => {}
-            _ => {
-                return refuse(
-                    "choose a folder on a local drive (network and device paths are not supported)",
-                )
-            }
-        }
-        if !windows_drive::is_fixed(path) {
+        let drive = match windows_shape(&path.to_string_lossy()) {
+            Ok(drive) => drive,
+            Err(why) => return refuse(why),
+        };
+        if !windows_drive::is_fixed(drive) {
             return refuse("choose a folder on a local fixed drive (not removable or network)");
         }
+        Ok(())
     }
-    let mut normal = 0;
-    for component in path.components() {
-        match component {
-            Component::Normal(_) => normal += 1,
-            Component::Prefix(_) | Component::RootDir => {}
-            Component::CurDir | Component::ParentDir => {
-                return refuse("the path must not contain . or .. components")
+    #[cfg(not(windows))]
+    {
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            return refuse(NOT_ABSOLUTE);
+        }
+        let mut normal = 0;
+        for component in path.components() {
+            match component {
+                Component::Normal(_) => normal += 1,
+                Component::Prefix(_) | Component::RootDir => {}
+                Component::CurDir | Component::ParentDir => return refuse(DOT_COMPONENT),
             }
         }
+        if normal == 0 {
+            return refuse(DRIVE_ROOT);
+        }
+        Ok(())
     }
-    if normal == 0 {
-        return refuse("choose a folder, not the root of a drive");
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
 mod windows_drive {
-    use std::{
-        os::windows::ffi::OsStrExt,
-        path::{Component, Path},
-    };
-
     #[link(name = "kernel32")]
     extern "system" {
         fn GetDriveTypeW(root_path_name: *const u16) -> u32;
@@ -195,12 +280,9 @@ mod windows_drive {
 
     const DRIVE_FIXED: u32 = 3;
 
-    pub(super) fn is_fixed(path: &Path) -> bool {
-        let Some(Component::Prefix(prefix)) = path.components().next() else {
-            return false;
-        };
-        let mut root: Vec<u16> = prefix.as_os_str().encode_wide().collect();
-        root.extend("\\".encode_utf16());
+    /// Whether `X:\` is a fixed drive (`drive` from [`super::windows_shape`]).
+    pub(super) fn is_fixed(drive: char) -> bool {
+        let mut root: Vec<u16> = format!("{drive}:\\").encode_utf16().collect();
         root.push(0);
         // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
         unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
@@ -277,9 +359,7 @@ pub(crate) fn validate_candidate(
         Ok(_) => {
             let same_as_configured = configured
                 .and_then(|configured| resolve(configured).ok())
-                .is_some_and(|configured| {
-                    identities_match(&configured.to_string_lossy(), &resolved.to_string_lossy())
-                });
+                .is_some_and(|configured| same_identity(&configured, &resolved));
             // Empty folders and a bare maintenance lock count as empty (a root chosen
             // earlier and then replaced may be chosen again).
             let empty = !holds_content(&resolved)?;
@@ -297,35 +377,82 @@ pub(crate) fn validate_candidate(
 /// Validates, creates and re-checks `candidate`; returns its canonical form.
 ///
 /// Missing folders are created one component at a time below the deepest existing
-/// ancestor, refusing links before and after each step. The created root is then validated
-/// again in full (no link along the chain, empty or an install, outside forbidden roots) and
-/// must canonicalize to the resolved path, so a folder swapped in meanwhile is never used.
+/// ancestor ([`create_missing_components`]). The player's path is then validated again in
+/// full (shape, no link along the chain, empty or an install, outside forbidden roots), the
+/// canonical result must pass the shape check too (review N-1: on Windows it is the verbatim
+/// `\\?\C:\…` form) and must name the resolved folder, so a folder swapped in meanwhile is
+/// never used.
 pub(crate) fn create_root(
     candidate: &Path,
     configured: Option<&Path>,
     forbidden: &ForbiddenRoots,
 ) -> BackendResult<PathBuf> {
     let resolved = validate_candidate(candidate, configured, forbidden)?;
-    let mut ancestor = resolved.as_path();
-    while fs::symlink_metadata(ancestor).is_err() {
-        ancestor = ancestor.parent().ok_or_else(|| {
-            BackendError::Refused(format!("{} has no existing ancestor", resolved.display()))
-        })?;
-    }
-    create_dir_all_no_reparse(ancestor, &resolved)?;
-    let revalidated = validate_candidate(&resolved, configured, forbidden)?;
-    walk_reparse_chain(&resolved, reject_reparse)?;
+    create_missing_components(&resolved)?;
+    let revalidated = validate_candidate(candidate, configured, forbidden)?;
     let canonical = canonical_directory(&resolved)?;
-    if !identities_match(&canonical.to_string_lossy(), &resolved.to_string_lossy())
-        || !identities_match(&canonical.to_string_lossy(), &revalidated.to_string_lossy())
-    {
+    check_shape(&canonical)?;
+    if !same_identity(&canonical, &resolved) || !same_identity(&canonical, &revalidated) {
         return Err(BackendError::Refused(format!(
             "{} resolved to {} after creation",
-            resolved.display(),
-            canonical.display()
+            display_path(&resolved),
+            display_path(&canonical)
         )));
     }
     Ok(canonical)
+}
+
+/// Creates the missing folders of `target` with one `create_dir` per component (review
+/// N-4). The existing ancestor chain is checked for links first; after each step the new
+/// component must be a plain folder (not a link, junction or reparse point) and the whole
+/// chain up to it is checked again. Residual: a parent swapped for a junction between two
+/// steps can still receive one empty folder at the junction target before the next check
+/// refuses; nothing else is created through it.
+fn create_missing_components(target: &Path) -> BackendResult<()> {
+    let mut ancestor = target;
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    BackendError::Refused(format!(
+                        "{} has no existing ancestor",
+                        display_path(target)
+                    ))
+                })?;
+            }
+            Err(error) => return Err(BackendError::io("inspect", ancestor, error)),
+        }
+    }
+    walk_reparse_chain(ancestor, reject_reparse)?;
+    let missing = target
+        .strip_prefix(ancestor)
+        .map_err(|_| BackendError::Refused(display_path(target)))?;
+    let mut current = ancestor.to_path_buf();
+    for component in missing.components() {
+        let Component::Normal(name) = component else {
+            return Err(BackendError::Refused(format!(
+                "{}: the path must not contain . or .. components",
+                display_path(target)
+            )));
+        };
+        current.push(name);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(BackendError::io("create directory", &current, error)),
+        }
+        let metadata = fs::symlink_metadata(&current)
+            .map_err(|error| BackendError::io("inspect", &current, error))?;
+        if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+            return Err(BackendError::InvalidPath(format!(
+                "{} is not a plain folder",
+                current.display()
+            )));
+        }
+        walk_reparse_chain(&current, reject_reparse)?;
+    }
+    Ok(())
 }
 
 /// Whether `root` (an existing plain folder) holds anything beyond empty folders and the
@@ -392,9 +519,7 @@ pub(crate) fn choose(
         let same = resolve(current)
             .ok()
             .zip(resolve(candidate).ok())
-            .is_some_and(|(current, candidate)| {
-                identities_match(&current.to_string_lossy(), &candidate.to_string_lossy())
-            });
+            .is_some_and(|(current, candidate)| same_identity(&current, &candidate));
         if !same {
             ensure_replaceable(current)?;
         }

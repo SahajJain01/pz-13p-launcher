@@ -7,7 +7,7 @@
 //! one-time migration: [`trusted_maintenance_root`] (optimization status and restore, so
 //! applied optimization state on the old copy can be undone with the existing code before
 //! importing) and the import itself; never for Delete Data or Delete Everything, which would
-//! clear the saves the import carries over. When the settings cannot be read, the cleanup
+//! clear the saves the import carries over. When the settings cannot be parsed, the cleanup
 //! commands ([`trusted_cleanup_root`]: Delete Data, Delete Everything, and restore through
 //! [`trusted_maintenance_root`]) still accept the default install root if it holds an
 //! install, so corrupt preferences never block cleanup of the usual install. The Game root
@@ -39,10 +39,11 @@ pub(crate) fn trusted_pack_root(config: &Path, supplied: &str) -> Result<PackRoo
 pub(crate) struct Anchors<'a> {
     /// The app config directory (settings with `installRoot`).
     pub(crate) config: &'a Path,
-    /// `defaultInstallRoot`. Trusted only while the settings cannot be read (corrupt,
-    /// unknown version, unreadable), and only when it holds a launcher install
+    /// `defaultInstallRoot`. Trusted only while the settings file is corrupt (malformed or an
+    /// unknown version: `InvalidSettings`), and only when it holds a launcher install
     /// (`.pack/installed.json`), so corrupt preferences never block cleanup of the usual
-    /// install.
+    /// install. A busy settings lock, an I/O error or a link in the config folder is
+    /// reported as is (review N-3).
     pub(crate) default_root: &'a Path,
     /// The detected Steam Workshop item. Trusted only by [`trusted_maintenance_root`]
     /// (optimization status and restore).
@@ -50,7 +51,7 @@ pub(crate) struct Anchors<'a> {
 }
 
 /// Root for Delete Data and Delete Everything: the configured install root; when the
-/// settings cannot be read, the default install root if it holds an install (see
+/// settings file is corrupt, the default install root if it holds an install (see
 /// [`Anchors::default_root`]). Never the Steam Workshop copy (its Data folder holds the
 /// saves the import carries over).
 pub(crate) fn trusted_cleanup_root(
@@ -66,7 +67,7 @@ pub(crate) fn trusted_cleanup_root(
             .map(|root| PackRoot::from_workshop(&root))
             .map_err(|error| error.to_string()),
         Ok(None) => Err(NO_INSTALL_ROOT.to_owned()),
-        Err(settings_error) => {
+        Err(settings_error @ BackendError::InvalidSettings(_)) => {
             let installed =
                 crate::install::root::has_installed_state(anchors.default_root).unwrap_or(false);
             match validate_install_path(supplied, anchors.default_root) {
@@ -76,6 +77,7 @@ pub(crate) fn trusted_cleanup_root(
                 )),
             }
         }
+        Err(error) => Err(error.to_string()),
     }
 }
 
