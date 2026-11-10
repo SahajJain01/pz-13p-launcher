@@ -15,6 +15,7 @@ use std::{
 use crate::{
     discovery,
     error::{BackendError, BackendResult},
+    ipc_error::ErrorCode,
     paths::{
         canonical_directory, create_dir_all_no_reparse, identities_match, is_link_or_reparse,
         reject_reparse, walk_reparse_chain, PackRoot,
@@ -107,11 +108,17 @@ fn resolve(path: &Path) -> BackendResult<PathBuf> {
             Ok(_) => break,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let name = existing.file_name().map(ToOwned::to_owned).ok_or_else(|| {
-                    BackendError::Refused(format!("{} has no existing ancestor", path.display()))
+                    BackendError::Refused(
+                        ErrorCode::InvalidPath,
+                        format!("{} has no existing ancestor", path.display()),
+                    )
                 })?;
                 missing.push(name);
                 if !existing.pop() {
-                    return Err(BackendError::Refused(path.display().to_string()));
+                    return Err(BackendError::Refused(
+                        ErrorCode::InvalidPath,
+                        path.display().to_string(),
+                    ));
                 }
             }
             Err(error) => return Err(BackendError::io("inspect", &existing, error)),
@@ -120,10 +127,10 @@ fn resolve(path: &Path) -> BackendResult<PathBuf> {
     let mut resolved = fs::canonicalize(&existing)
         .map_err(|error| BackendError::io("canonicalize", &existing, error))?;
     if !resolved.is_dir() {
-        return Err(BackendError::Refused(format!(
-            "{} is not a folder",
-            existing.display()
-        )));
+        return Err(BackendError::Refused(
+            ErrorCode::InvalidPath,
+            format!("{} is not a folder", existing.display()),
+        ));
     }
     for name in missing.into_iter().rev() {
         resolved.push(name);
@@ -138,14 +145,17 @@ fn resolve_forbidden(path: &Path) -> Option<PathBuf> {
 /// Absolute, on a local disk drive, plain components only, and not a drive/filesystem root.
 fn check_shape(path: &Path) -> BackendResult<()> {
     let refuse = |why: &str| {
-        Err(BackendError::Refused(format!(
-            "{}: {why}",
-            if path.as_os_str().is_empty() {
-                "(empty)".to_owned()
-            } else {
-                path.display().to_string()
-            }
-        )))
+        Err(BackendError::Refused(
+            ErrorCode::InvalidPath,
+            format!(
+                "{}: {why}",
+                if path.as_os_str().is_empty() {
+                    "(empty)".to_owned()
+                } else {
+                    path.display().to_string()
+                }
+            ),
+        ))
     };
     if path.as_os_str().is_empty() || !path.is_absolute() {
         return refuse("choose an absolute folder path");
@@ -232,10 +242,13 @@ pub(crate) fn validate_candidate(
     for component in resolved.components() {
         if let Component::Normal(name) = component {
             if is_cloud_sync_name(&name.to_string_lossy()) {
-                return Err(BackendError::Refused(format!(
-                    "{}: choose a folder outside cloud-sync folders such as OneDrive",
-                    candidate.display()
-                )));
+                return Err(BackendError::Refused(
+                    ErrorCode::InvalidPath,
+                    format!(
+                        "{}: choose a folder outside cloud-sync folders such as OneDrive",
+                        candidate.display()
+                    ),
+                ));
             }
         }
     }
@@ -245,11 +258,14 @@ pub(crate) fn validate_candidate(
         .filter_map(|p| resolve_forbidden(p))
     {
         if is_within(&resolved, &root) || is_within(&root, &resolved) {
-            return Err(BackendError::Refused(format!(
-                "{} overlaps {}; choose a folder outside Steam and the game",
-                candidate.display(),
-                display_path(&root)
-            )));
+            return Err(BackendError::Refused(
+                ErrorCode::InvalidPath,
+                format!(
+                    "{} overlaps {}; choose a folder outside Steam and the game",
+                    candidate.display(),
+                    display_path(&root)
+                ),
+            ));
         }
     }
     for root in forbidden
@@ -258,21 +274,24 @@ pub(crate) fn validate_candidate(
         .filter_map(|p| resolve_forbidden(p))
     {
         if is_within(&resolved, &root) {
-            return Err(BackendError::Refused(format!(
-                "{} is inside {}; choose another folder",
-                candidate.display(),
-                display_path(&root)
-            )));
+            return Err(BackendError::Refused(
+                ErrorCode::InvalidPath,
+                format!(
+                    "{} is inside {}; choose another folder",
+                    candidate.display(),
+                    display_path(&root)
+                ),
+            ));
         }
     }
     match fs::symlink_metadata(&resolved) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(BackendError::io("inspect", &resolved, error)),
         Ok(metadata) if !metadata.is_dir() => {
-            return Err(BackendError::Refused(format!(
-                "{} is not a folder",
-                candidate.display()
-            )))
+            return Err(BackendError::Refused(
+                ErrorCode::InvalidPath,
+                format!("{} is not a folder", candidate.display()),
+            ))
         }
         Ok(_) => {
             let same_as_configured = configured
@@ -284,10 +303,13 @@ pub(crate) fn validate_candidate(
             // earlier and then replaced may be chosen again).
             let empty = !holds_content(&resolved)?;
             if !(empty || same_as_configured || has_installed_state(&resolved)?) {
-                return Err(BackendError::Refused(format!(
+                return Err(BackendError::Refused(
+                    ErrorCode::RootNotEmpty,
+                    format!(
                     "{} is not empty; choose an empty folder or an existing 13th Pandemic install",
                     candidate.display()
-                )));
+                ),
+                ));
             }
         }
     }
@@ -309,7 +331,10 @@ pub(crate) fn create_root(
     let mut ancestor = resolved.as_path();
     while fs::symlink_metadata(ancestor).is_err() {
         ancestor = ancestor.parent().ok_or_else(|| {
-            BackendError::Refused(format!("{} has no existing ancestor", resolved.display()))
+            BackendError::Refused(
+                ErrorCode::InvalidPath,
+                format!("{} has no existing ancestor", resolved.display()),
+            )
         })?;
     }
     create_dir_all_no_reparse(ancestor, &resolved)?;
@@ -319,11 +344,14 @@ pub(crate) fn create_root(
     if !identities_match(&canonical.to_string_lossy(), &resolved.to_string_lossy())
         || !identities_match(&canonical.to_string_lossy(), &revalidated.to_string_lossy())
     {
-        return Err(BackendError::Refused(format!(
-            "{} resolved to {} after creation",
-            resolved.display(),
-            canonical.display()
-        )));
+        return Err(BackendError::Refused(
+            ErrorCode::InvalidPath,
+            format!(
+                "{} resolved to {} after creation",
+                resolved.display(),
+                canonical.display()
+            ),
+        ));
     }
     Ok(canonical)
 }
@@ -364,7 +392,9 @@ fn holds_content(root: &Path) -> BackendResult<bool> {
 /// links) would become unreachable from the launcher once the trust anchor moves.
 pub(crate) fn ensure_replaceable(current: &Path) -> BackendResult<()> {
     let refuse = || {
-        Err(BackendError::Refused(format!(
+        Err(BackendError::Refused(
+            ErrorCode::RootNotEmpty,
+            format!(
             "The install folder {} is not empty (it holds modpack files, saves or launcher state); the install folder can only be changed while the current one is empty or missing",
             current.display()
         )))

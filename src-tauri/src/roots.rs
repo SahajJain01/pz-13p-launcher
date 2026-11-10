@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::{
     discovery,
     error::{BackendError, BackendResult},
+    ipc_error::ErrorCode,
     paths::{canonical_directory, identities_match, PackRoot},
     settings,
 };
@@ -25,14 +26,22 @@ const NO_INSTALL_ROOT: &str = "No install folder has been chosen yet";
 
 /// Validates a non-empty IPC `workshopPath` against the configured install root and returns
 /// the pack rooted at its canonical form.
-pub(crate) fn trusted_pack_root(config: &Path, supplied: &str) -> Result<PackRoot, String> {
-    if supplied.is_empty() {
-        return Err("Workshop path is empty".to_owned());
-    }
+pub(crate) fn trusted_pack_root(config: &Path, supplied: &str) -> BackendResult<PackRoot> {
+    reject_empty(supplied)?;
     let configured = configured_install_root(config)?;
     validate_install_path(Path::new(supplied), &configured)
         .map(|root| PackRoot::from_workshop(&root))
-        .map_err(|error| error.to_string())
+}
+
+fn reject_empty(supplied: &str) -> BackendResult<()> {
+    if supplied.is_empty() {
+        Err(BackendError::Refused(
+            ErrorCode::InvalidPath,
+            "Workshop path is empty".to_owned(),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// What the cleanup and restore commands resolve `workshopPath` against.
@@ -56,23 +65,24 @@ pub(crate) struct Anchors<'a> {
 pub(crate) fn trusted_cleanup_root(
     anchors: &Anchors<'_>,
     supplied: &str,
-) -> Result<PackRoot, String> {
-    if supplied.is_empty() {
-        return Err("Workshop path is empty".to_owned());
-    }
+) -> BackendResult<PackRoot> {
+    reject_empty(supplied)?;
     let supplied = Path::new(supplied);
     match settings::install_root(anchors.config) {
-        Ok(Some(configured)) => validate_install_path(supplied, &configured)
-            .map(|root| PackRoot::from_workshop(&root))
-            .map_err(|error| error.to_string()),
-        Ok(None) => Err(NO_INSTALL_ROOT.to_owned()),
+        Ok(Some(configured)) => {
+            validate_install_path(supplied, &configured).map(|root| PackRoot::from_workshop(&root))
+        }
+        Ok(None) => Err(no_install_root()),
         Err(settings_error) => {
             let installed =
                 crate::install::root::has_installed_state(anchors.default_root).unwrap_or(false);
             match validate_install_path(supplied, anchors.default_root) {
                 Ok(root) if installed => Ok(PackRoot::from_workshop(&root)),
-                _ => Err(format!(
-                    "{settings_error}; while the preferences cannot be read only the default install folder is accepted"
+                _ => Err(BackendError::Refused(
+                    settings_error.code(),
+                    format!(
+                        "{settings_error}; while the preferences cannot be read only the default install folder is accepted"
+                    ),
                 )),
             }
         }
@@ -86,7 +96,7 @@ pub(crate) fn trusted_cleanup_root(
 pub(crate) fn trusted_maintenance_root(
     anchors: &Anchors<'_>,
     supplied: &str,
-) -> Result<PackRoot, String> {
+) -> BackendResult<PackRoot> {
     let install_error = match trusted_cleanup_root(anchors, supplied) {
         Ok(pack) => return Ok(pack),
         Err(error) => error,
@@ -100,10 +110,12 @@ pub(crate) fn trusted_maintenance_root(
 }
 
 /// The configured install root (as stored; it may not exist yet).
-pub(crate) fn configured_install_root(config: &Path) -> Result<PathBuf, String> {
-    settings::install_root(config)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| NO_INSTALL_ROOT.to_owned())
+pub(crate) fn configured_install_root(config: &Path) -> BackendResult<PathBuf> {
+    settings::install_root(config)?.ok_or_else(no_install_root)
+}
+
+fn no_install_root() -> BackendError {
+    BackendError::Refused(ErrorCode::NoInstallRoot, NO_INSTALL_ROOT.to_owned())
 }
 
 /// The detected Steam Workshop item of the release's Workshop id (migration source).
@@ -156,20 +168,24 @@ pub(crate) fn game_root() -> Option<PathBuf> {
 }
 
 /// [`game_root`] for maintenance paths, with their established error text.
-pub(crate) fn discovered_game_root() -> Result<PathBuf, String> {
-    game_root().ok_or_else(|| "Could not locate ProjectZomboid install directory".to_owned())
+pub(crate) fn discovered_game_root() -> BackendResult<PathBuf> {
+    game_root().ok_or_else(|| {
+        BackendError::NotFound("Could not locate ProjectZomboid install directory".to_owned())
+    })
 }
 
 /// Resolves an `open_path` request against the Game root, the configured install root and
 /// its Data root (whichever exist).
-pub(crate) fn trusted_open_path(config: &Path, path: &str) -> Result<PathBuf, String> {
+pub(crate) fn trusted_open_path(config: &Path, path: &str) -> BackendResult<PathBuf> {
     if path.is_empty() {
-        return Err("Empty path".to_owned());
+        return Err(BackendError::Refused(
+            ErrorCode::InvalidPath,
+            "Empty path".to_owned(),
+        ));
     }
-    let install = settings::install_root(config).map_err(|error| error.to_string())?;
+    let install = settings::install_root(config)?;
     let game = game_root();
     trusted_open_path_from_roots(Path::new(path), game.as_deref(), install.as_deref())
-        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn trusted_open_path_from_roots(

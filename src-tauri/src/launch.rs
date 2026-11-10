@@ -12,6 +12,7 @@ use tauri::Emitter;
 use crate::{
     discovery, distribution,
     error::{BackendError, BackendResult},
+    ipc_error::{CommandError, CommandResult, ErrorCode},
     lock::{self, MaintenanceLock},
     optimization,
     paths::{ensure_existing_components_safe, PackRoot},
@@ -178,6 +179,9 @@ pub(crate) enum ChannelCheck {
     NotChecked,
 }
 
+/// Play refusal while Delete Data / Delete Everything left the install needing a repair.
+pub(crate) const NEEDS_REPAIR_PLAY: &str = "Delete Data or Delete Everything removed modpack files. Repair the modpack (Verify files) before playing.";
+
 /// Play gating (spec Goal 3): the install must be complete (no interrupted update) and, when
 /// the channel was reachable, equal to the channel release.
 pub(crate) fn ensure_playable(
@@ -190,19 +194,28 @@ pub(crate) fn ensure_playable(
     }
     let Some(installed) = installed else {
         return Err(BackendError::Refused(
+            ErrorCode::NotInstalled,
             "The modpack is not installed yet. Install it before playing.".to_owned(),
         ));
     };
     if installed.in_progress.is_some() || !installed.interrupted.is_empty() {
         return Err(BackendError::Refused(
+            ErrorCode::UpdateInterrupted,
             "The last modpack update did not finish. Update the modpack before playing.".to_owned(),
         ));
     }
     let Some(release) = &installed.release else {
         return Err(BackendError::Refused(
+            ErrorCode::NotInstalled,
             "The modpack is not installed yet. Install it before playing.".to_owned(),
         ));
     };
+    if installed.needs_repair {
+        return Err(BackendError::Refused(
+            ErrorCode::NeedsRepair,
+            NEEDS_REPAIR_PLAY.to_owned(),
+        ));
+    }
     match channel {
         // A channel older than the install (a rollback) does not block Play: sync refuses
         // the downgrade, so the installed release stays the newest one available.
@@ -213,7 +226,9 @@ pub(crate) fn ensure_playable(
         } if *manifest_sha256 != release.manifest_sha256
             && !sync::channel_is_older(installed, published_at) =>
         {
-            Err(BackendError::Refused(format!(
+            Err(BackendError::Refused(
+                ErrorCode::Behind,
+                format!(
                 "A modpack update is available ({} installed, {channel_release} published). Update before playing.",
                 release.release
             )))
@@ -248,6 +263,7 @@ pub(crate) fn channel_check_within(
         Ok(result) => result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(ChannelCheck::Offline),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Refused(
+            ErrorCode::Internal,
             "The modpack update check failed unexpectedly. Try again.".to_owned(),
         )),
     }
@@ -329,28 +345,33 @@ pub(crate) fn play(
     appid: &str,
     workshop_id: &str,
     workshop_path: &str,
-) -> Result<(), String> {
+) -> CommandResult<()> {
     if workshop_path.is_empty() {
-        return Err("Workshop path is empty".to_owned());
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            "Workshop path is empty",
+        ));
     }
     if appid != discovery::APPID {
-        return Err(format!("Unsupported Steam app id: {appid}"));
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            format!("Unsupported Steam app id: {appid}"),
+        ));
     }
     // Validation only: the id selects nothing here, because the trusted pack root below is
     // the detected item for the one supported Workshop id (and `steam::launch` passes
     // `appid`, not the Workshop id). Rejecting any other id keeps the IPC payload honest.
     let _validated_supported_workshop_id: discovery::WorkshopId<'_> =
-        roots::trusted_workshop_id(workshop_id).map_err(|error| error.to_string())?;
-    let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        roots::trusted_workshop_id(workshop_id)?;
+    let config = settings::config_root(&app_handle)?;
     let pack = roots::trusted_pack_root(&config, workshop_path)?;
-    let channel = check_channel_for_play().map_err(|error| error.to_string())?;
+    let channel = check_channel_for_play()?;
     let session = prepare_play_session(
         &pack,
         &channel,
         |root| settings::read_at(&config, root),
         roots::game_root,
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
 
     let system = lock::process_snapshot();
     let baseline = pz_process_identities(&system);
@@ -360,7 +381,8 @@ pub(crate) fn play(
         appid,
         &session.cachedir,
         session.settings.use_agent,
-    )?;
+    )
+    .map_err(|message| CommandError::new(ErrorCode::LaunchFailed, message))?;
 
     let cachedir_windows = session.cachedir.to_string_lossy().replace('/', "\\");
     let _ = app_handle.emit(

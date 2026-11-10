@@ -38,6 +38,7 @@ use super::{
 };
 use crate::{
     error::{BackendError, BackendResult},
+    ipc_error::ErrorCode,
     lock::{ensure_no_interrupted_delete_locked, MaintenanceLock},
     optimization,
     paths::{
@@ -233,20 +234,29 @@ pub(crate) fn import_workshop(
         ));
     }
     if has_installed_state(&install_root)? {
-        return Err(BackendError::Refused(ALREADY_INSTALLED.to_owned()));
+        return Err(BackendError::Refused(
+            ErrorCode::AlreadyInstalled,
+            ALREADY_INSTALLED.to_owned(),
+        ));
     }
 
     // Step 1: the Workshop copy must carry no optimization state (existing recovery code).
     let workshop_lock = MaintenanceLock::acquire(&workshop)?;
     ensure_no_interrupted_delete_locked(&workshop_lock)?;
     if optimization::recover_and_check_applied_locked(&workshop_lock)? {
-        return Err(BackendError::Refused(OPTIMIZATION_APPLIED.to_owned()));
+        return Err(BackendError::Refused(
+            ErrorCode::WorkshopOptimized,
+            OPTIMIZATION_APPLIED.to_owned(),
+        ));
     }
     let install_lock = MaintenanceLock::acquire(&install_root)?;
     ensure_no_interrupted_delete_locked(&install_lock)?;
     // Re-checked under the install lock (sync commits only under it).
     if has_installed_state(&install_root)? {
-        return Err(BackendError::Refused(ALREADY_INSTALLED.to_owned()));
+        return Err(BackendError::Refused(
+            ErrorCode::AlreadyInstalled,
+            ALREADY_INSTALLED.to_owned(),
+        ));
     }
 
     // Step 2: copy `mods/13thPandemic/**` except `Launcher/`.

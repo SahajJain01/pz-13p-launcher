@@ -2330,6 +2330,7 @@ fn installed_state_over_the_read_limit_is_never_written() {
                 manifest_sha256: format!("{n:064x}"),
             })
             .collect(),
+        needs_repair: false,
     };
     let error = state.write_installed(&huge).expect_err("too large");
     assert!(matches!(error, BackendError::PackIntegrity(_)), "{error}");

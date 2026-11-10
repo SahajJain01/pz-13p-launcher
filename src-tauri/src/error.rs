@@ -32,7 +32,7 @@ pub(crate) enum BackendError {
     /// A pack-state refusal worded for the player, shown as is: Play while the pack is not
     /// installed, an update was interrupted or the install is behind the reachable channel;
     /// a Workshop import that cannot run.
-    Refused(String),
+    Refused(crate::ipc_error::ErrorCode, String),
     Io {
         operation: &'static str,
         path: String,
@@ -101,7 +101,7 @@ impl fmt::Display for BackendError {
                 "The published pack ({channel}) is older than the installed pack ({installed}); refusing to downgrade"
             ),
             Self::PackConflict(message) => write!(formatter, "Pack files are blocked: {message}"),
-            Self::Refused(message) => formatter.write_str(message),
+            Self::Refused(_, message) => formatter.write_str(message),
             Self::Io {
                 operation,
                 path,
@@ -131,7 +131,7 @@ impl std::error::Error for BackendError {
             | Self::PackIntegrity(_)
             | Self::PackDowngrade { .. }
             | Self::PackConflict(_)
-            | Self::Refused(_) => None,
+            | Self::Refused(..) => None,
         }
     }
 }

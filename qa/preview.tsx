@@ -8,14 +8,20 @@
 //   ?state=interrupted       the last update did not finish
 //   ?state=offline           installed, update server unreachable
 //   ?state=rollback          published release older than the installed one (Play, no Update)
+//   ?state=offline-first     no install yet and the update server is unreachable (Install disabled)
+//   ?state=apply-refused     installed; the old Workshop copy is still optimized, so Apply is
+//                            refused (E_WORKSHOP_OPTIMIZED) and Settings offers its restore
+//   ?state=repair            Delete Data/Everything removed modpack files: Repair (verify_pack)
 //   ?state=ready             installed and up to date
 //   &missing                 no RAM presets in Launcher.xml
 //   &fail=<command>          that command rejects (e.g. fail=sync_pack, fail=check_pack_update)
+// Errors are rejected as native does: raw strings `[E_CODE] message` (src/native-errors.ts).
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import App from "../src/app";
+import { nativeError } from "../src/native-errors";
 
 if (!import.meta.env.DEV) throw new Error("QA fixture is development-only");
 const params = new URLSearchParams(location.search);
@@ -25,17 +31,19 @@ const DEFAULT_ROOT = "C:\\Users\\Player\\AppData\\Local\\13thPandemic";
 const LEGACY = "D:\\SteamLibrary\\steamapps\\workshop\\content\\108600\\3487726294";
 const GAME = "D:\\SteamLibrary\\steamapps\\common\\ProjectZomboid";
 const CHANNEL = state === "rollback" ? "r41" : "r43";
-const firstRun = state === "first-run" || state === "legacy-applied";
+const firstRun = state === "first-run" || state === "legacy-applied" || state === "offline-first";
+const unreachable = state === "offline" || state === "offline-first";
 
 let settings = { useAgent: false, allocationGb: null as number | null };
 let applied = false;
-let legacyApplied = state === "legacy-applied";
+let legacyApplied = state === "legacy-applied" || state === "apply-refused";
+let needsRepair = state === "repair";
 let installRoot: string | null = firstRun ? null : DEFAULT_ROOT;
 let installed: string | null = firstRun || state === "installed" ? null
   : ["update", "updating", "interrupted", "rollback"].includes(state) ? "r42" : CHANNEL;
 let inProgress = state === "interrupted";
 let cancelled = false;
-const legacy = params.has("legacy") || state === "legacy-applied" ? LEGACY : null;
+const legacy = params.has("legacy") || state === "legacy-applied" || state === "apply-refused" ? LEGACY : null;
 const available = params.has("missing") ? [] : [8, 12, 16, 20, 24, 28, 32, 36, 40];
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const installState = () => ({ installRoot, defaultInstallRoot: DEFAULT_ROOT, installedRelease: installed, inProgress, legacyWorkshopPath: legacy });
@@ -51,7 +59,7 @@ async function simulateSync(totalBytes: number, totalFiles: number, stepMs: numb
   await progress("scanning", 0, 0, 0, totalFiles);
   await sleep(stepMs);
   for (let step = 0; step <= 20; step += 1) {
-    if (cancelled) throw "Operation cancelled; no files were changed";
+    if (cancelled) throw nativeError("E_CANCELLED", "Operation cancelled; no files were changed");
     await progress("downloading", Math.round(totalBytes * step / 20), totalBytes, Math.round(totalFiles * step / 20), totalFiles);
     await sleep(stepMs);
   }
@@ -60,26 +68,27 @@ async function simulateSync(totalBytes: number, totalFiles: number, stepMs: numb
   await progress("done", totalBytes, totalBytes, totalFiles, totalFiles);
   installed = CHANNEL;
   inProgress = false;
+  needsRepair = false;
   return { release: CHANNEL, downloadedBytes: totalBytes, files: totalFiles };
 }
 
 mockIPC(async (command, args) => {
   await sleep(180);
-  if (command === failing) throw "QA fixture: " + command + " failed";
+  if (command === failing) throw nativeError("E_INTERNAL", "QA fixture: " + command + " failed");
   switch (command) {
     case "get_install_state": return installState();
     case "choose_install_root": installRoot = (args as { path: string }).path; return installState();
     case "check_pack_update":
-      if (state === "offline") return { channelRelease: null, installedRelease: installed, upToDate: false, offline: true, downloadBytes: 0, channelOlder: false };
+      if (unreachable) return { channelRelease: null, installedRelease: installed, upToDate: false, offline: true, downloadBytes: 0, channelOlder: false, needsRepair };
       return {
         channelRelease: CHANNEL, installedRelease: installed, upToDate: installed === CHANNEL && !inProgress, offline: false,
-        downloadBytes: installed === CHANNEL || state === "rollback" ? 0 : installed ? 48_300_000 : 2_430_000_000, channelOlder: state === "rollback",
+        downloadBytes: installed === CHANNEL || state === "rollback" ? 0 : installed ? 48_300_000 : 2_430_000_000, channelOlder: state === "rollback", needsRepair,
       };
     case "sync_pack": return simulateSync(installed ? 48_300_000 : 2_430_000_000, installed ? 37 : 18_204, state === "updating" ? 900 : 150);
     case "verify_pack": return simulateSync(1_200_000, 2, 120);
     case "cancel_sync": cancelled = true; return undefined;
     case "import_workshop": {
-      if (legacyApplied) throw "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then import again.";
+      if (legacyApplied) throw nativeError("E_WORKSHOP_OPTIMIZED", "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then import again.");
       for (let step = 0; step <= 10; step += 1) {
         await progress("import", step * 210_000_000, 2_100_000_000, step * 1_800, 18_000);
         await sleep(150);
@@ -93,12 +102,19 @@ mockIPC(async (command, args) => {
       settings = { useAgent, allocationGb };
       return settings;
     }
-    case "get_optimization_status": return { state: applied ? "applied" : "not_applied", files: applied ? 125 : 0, destination_root: GAME, available_allocations: available };
-    case "apply_optimizations": applied = true; return { already: false, applied: true, copied: 100, replaced: 25, source: "QA archive", dest: "QA game" };
+    case "get_optimization_status": {
+      const onLegacy = (args as { workshopPath: string }).workshopPath === LEGACY;
+      const owned = onLegacy ? legacyApplied : applied;
+      return { state: owned ? "applied" : "not_applied", files: owned ? 125 : 0, destination_root: GAME, available_allocations: available };
+    }
+    case "apply_optimizations":
+      if (legacyApplied) throw nativeError("E_WORKSHOP_OPTIMIZED", "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then apply again.");
+      applied = true; return { already: false, applied: true, copied: 100, replaced: 25, source: "QA archive", dest: "QA game" };
     case "restore_optimizations": legacyApplied = false; return { restored: true, files: 125 };
-    // Exact native BackendError::Cancelled text, rejected as a raw string like Tauri does.
-    case "delete_data": throw "Operation cancelled; no files were changed";
-    case "delete_everything": applied = false; return { removed: 4 };
+    // Native BackendError::Cancelled, rejected as a raw coded string like Tauri does.
+    case "delete_data": throw nativeError("E_CANCELLED", "Operation cancelled; no files were changed");
+    // Native marks the install needsRepair after a successful delete.
+    case "delete_everything": applied = false; if (installed) needsRepair = true; return { removed: 4 };
     case "play": throw new Error("QA fixture: game launch disabled");
     default: return undefined;
   }

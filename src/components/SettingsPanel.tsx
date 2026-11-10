@@ -39,7 +39,12 @@ type SettingsPanelProps = {
   /** The published release, or null when unknown (offline or the check failed). */
   readonly channelRelease: string | null;
   readonly offline: boolean;
+  /** Verify needs a reachable channel that is not older than the install (offline, rollback). */
+  readonly verifyUnavailable: boolean;
   readonly onVerify: () => void;
+  /** The old Steam Workshop copy when it still has optimizations applied; null hides the restore. */
+  readonly legacyRestorePath: string | null;
+  readonly onRestoreLegacy: () => void;
   readonly log: readonly string[];
   readonly onApply: () => void;
   readonly onClose: () => void;
@@ -102,10 +107,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
           <div><dt>Available release</dt><dd>{props.channelRelease ?? (props.offline ? "Unavailable (offline)" : "Unknown")}</dd></div>
         </dl>
         <div className="settings-actions">
-          <ActionButton busy={props.operation === "verify"} disabled={disabled || props.installedRelease === null} onClick={props.onVerify}>
+          <ActionButton busy={props.operation === "verify"} disabled={disabled || props.installedRelease === null || props.verifyUnavailable} onClick={props.onVerify}>
             {props.operation === "verify" ? "Verifying…" : "Verify files"}
           </ActionButton>
         </div>
+        {props.verifyUnavailable && props.installedRelease !== null
+          ? <p className="setting-hint">{props.offline ? "Verify files needs the update server. Check your connection, then Refresh." : "The published release is older than the installed one, so files cannot be verified against it."}</p>
+          : null}
       </SettingsSection>
 
       <SettingsSection title="Launch options" description="Preferences are saved per install folder, outside the Data Folder.">
@@ -137,7 +145,18 @@ export function SettingsPanel(props: SettingsPanelProps) {
           : !allocations.length && props.installRootConfigured
             ? <p className="setting-hint">No RAM presets found at the expected archive path. Install or update the modpack, then Refresh. Launcher.xml must be beside the Zomboid folder.</p>
             : null}
+        {props.legacyRestorePath ? (
+          <p className="setting-hint">
+            The old Steam Workshop copy at <code>{props.legacyRestorePath}</code> still has optimizations applied
+            to the game folder. Restore its original game files before applying optimizations here.
+          </p>
+        ) : null}
         <div className="settings-actions">
+          {props.legacyRestorePath ? (
+            <ActionButton busy={props.operation === "restoreLegacy"} disabled={props.operation !== null || props.isPlaying} onClick={props.onRestoreLegacy}>
+              {props.operation === "restoreLegacy" ? "Restoring…" : "Restore original game files on the old Workshop copy"}
+            </ActionButton>
+          ) : null}
           <ActionButton busy={props.operation === "apply"} disabled={disabled || !props.launcherSettings?.allocationGb || !allocations.includes(props.launcherSettings.allocationGb)} onClick={props.onApply}>
             {props.operation === "apply" ? "Applying…" : "Apply Optimization"}
           </ActionButton>

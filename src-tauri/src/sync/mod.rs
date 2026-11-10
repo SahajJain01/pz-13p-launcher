@@ -184,6 +184,20 @@ pub(crate) fn installed_release(root: &Path) -> BackendResult<Option<InstalledSt
     StateDir::new(&pack).load_installed()
 }
 
+/// Records `needsRepair` in `installed.json` after Delete Data / Delete Everything removed
+/// files from the install. `pack` is the canonical root from the maintenance lock (held by
+/// the caller). No-op when nothing is installed.
+pub(crate) fn mark_needs_repair_locked(pack: &PackRoot) -> BackendResult<()> {
+    let state = StateDir::new(&PackRoot::from_workshop(&long_path(pack.root())));
+    match state.load_installed()? {
+        Some(mut installed) if !installed.needs_repair => {
+            installed.needs_repair = true;
+            state.write_installed(&installed)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Fetches and verifies the channel only (no install-root access).
 pub(crate) fn fetch_channel(config: &SyncConfig) -> BackendResult<ChannelInfo> {
     let client = HttpClient::new(BaseUrl::parse(&config.base_url)?, config.timeouts);
@@ -633,6 +647,13 @@ impl Engine<'_> {
         if up_to_date {
             // Blobs left by a cancelled run are no longer needed.
             staging.purge()?;
+            // Every file matched the release: a pending repair is done.
+            if installed.needs_repair {
+                self.state.write_installed(&InstalledState {
+                    needs_repair: false,
+                    ..installed.clone()
+                })?;
+            }
             return Ok(outcome);
         }
 
@@ -717,6 +738,7 @@ mod unit_tests {
             release: None,
             interrupted: (0..11).map(release).collect(),
             in_progress: Some(release(11)),
+            needs_repair: false,
         };
         let kept: Vec<&str> = newest_partials(&installed)
             .into_iter()
@@ -729,6 +751,7 @@ mod unit_tests {
             release: None,
             interrupted: vec![release(0)],
             in_progress: Some(release(1)),
+            needs_repair: false,
         };
         assert_eq!(newest_partials(&few).len(), 2);
     }

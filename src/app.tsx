@@ -12,12 +12,15 @@ import {
   type LauncherSettings,
 } from "./components/SettingsPanel";
 import { SyncProgressPanel, formatBytes, type SyncProgress } from "./components/SyncProgressPanel";
+import { nativeError, parseNativeError } from "./native-errors";
 import "./app.css";
 
 // "waiting": native emitted pz-session-ended {found:false} but keeps the session lease
 // (a late game start stays protected), so nothing may run until the real found:true end.
 // "updating": an install, import, update or verify is running in this window.
-type Status = "not_installed" | "needs_update" | "updating" | "ready" | "playing" | "waiting";
+// "checking": installed, and the first update check has not settled yet (no Install/Play flash).
+// "needs_repair": Delete Data / Delete Everything removed modpack files; Repair runs verify_pack.
+type Status = "not_installed" | "checking" | "needs_update" | "needs_repair" | "updating" | "ready" | "playing" | "waiting";
 // Mirrors native `InstallState` / `PackUpdate` / `SyncResult` / `ImportResult` (src-tauri/src/install/).
 type InstallState = {
   readonly installRoot: string | null;
@@ -33,8 +36,10 @@ type PackUpdate = {
   readonly upToDate: boolean;
   readonly offline: boolean;
   readonly downloadBytes: number;
-  /** The published release is older than the installed one (a rollback): Play, no Update. Optional until the native fix lands. */
+  /** The published release is older than the installed one (a rollback): Play, no Update. */
   readonly channelOlder?: boolean;
+  /** Delete Data / Delete Everything removed modpack files; native refuses Play (E_NEEDS_REPAIR) until verify_pack. */
+  readonly needsRepair?: boolean;
 };
 type SyncResult = { readonly release: string; readonly downloadedBytes: number; readonly files: number };
 // `skippedLinks` (symlinks/reparse points not copied) is optional until the native fix lands.
@@ -54,8 +59,7 @@ type DeleteResult = { readonly removed: number };
 type SessionEndedPayload = { readonly cachedir?: string; readonly found?: boolean };
 type PackOperation = "install" | "import" | "update" | "verify";
 type MessageKey =
-  | Exclude<Status, "not_installed" | "needs_update">
-  | "checking"
+  | Exclude<Status, "not_installed" | "needs_update" | "needs_repair">
   | "state_unavailable"
   | "first_run"
   | "not_installed"
@@ -63,6 +67,9 @@ type MessageKey =
   | "install_interrupted"
   | "needs_update"
   | "update_interrupted"
+  | "needs_repair"
+  | "needs_repair_offline"
+  | "update_offline"
   | "settings_unavailable"
   | "session_tracking_unavailable";
 
@@ -75,6 +82,9 @@ const USER_MESSAGES: Record<MessageKey, string> = {
   install_interrupted: "The last install did not finish. Click Install to continue; files already downloaded are reused.",
   needs_update: "A modpack update is available. Update before playing.",
   update_interrupted: "The last modpack update did not finish. Update the modpack before playing.",
+  needs_repair: "Delete Data or Delete Everything removed modpack files. Click Repair to restore them before playing.",
+  needs_repair_offline: "Delete Data or Delete Everything removed modpack files. Repair needs the update server: check your connection, then click Refresh.",
+  update_offline: "The last modpack update did not finish and the update server is unreachable. Check your connection, then click Refresh.",
   updating: "Working on the modpack. Cancel keeps the files downloaded so far for next time.",
   ready: "Ready to play! Click Play to start Project Zomboid with the modpack and join the server.",
   playing: "Game is running. Please wait until the session ends.",
@@ -84,7 +94,9 @@ const USER_MESSAGES: Record<MessageKey, string> = {
 };
 const MAIN_LABELS: Record<Status, string> = {
   not_installed: "Install",
+  checking: "Checking...",
   needs_update: "Update",
+  needs_repair: "Repair",
   updating: "Updating...",
   ready: "Play",
   playing: "Playing...",
@@ -110,18 +122,19 @@ const SETTINGS_PANEL_ID = "settings-panel";
 const DATA_SUFFIX = "\\mods\\13thPandemic\\Zomboid";
 const ARCHIVE_SUFFIX = "\\mods\\13thPandemic\\Launcher.xml";
 
-// Pinned by the native BackendError::Cancelled Display test (src-tauri/src/error.rs).
-const NATIVE_CANCELLED = "Operation cancelled; no files were changed";
-// Pinned to src-tauri/src/install/import.rs IMPORT_CANCELLED / OPTIMIZATION_APPLIED.
-const IMPORT_CANCELLED = "Import cancelled. Files copied so far stay in the install folder and are reused by the next import or install.";
-const IMPORT_OPTIMIZATION_APPLIED = "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then import again.";
+// Launcher-owned wording for a cancelled pack task (the outcome is decided by E_CANCELLED only).
+const PACK_CANCELLED_LOGS: Record<PackOperation, string> = {
+  install: "Install cancelled. Files downloaded so far are kept and reused by the next Install.",
+  import: "Import cancelled. Files copied so far stay in the install folder and are reused by the next import or install.",
+  update: "Update cancelled. Files downloaded so far are kept; Update again to finish before playing.",
+  verify: "Verify files cancelled. Files repaired so far are kept.",
+};
+// Cancel pressed while import_workshop was finishing: the sync is never started (I-3).
+const IMPORT_CANCELLED_BEFORE_SYNC = nativeError("E_CANCELLED", "Import cancelled before the download started.");
 
+/** The display text of a rejected IPC value, without the native code prefix. */
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isCancellation(message: string): boolean {
-  return message === NATIVE_CANCELLED || message === IMPORT_CANCELLED;
+  return parseNativeError(error).message;
 }
 
 function isPackOperation(operation: NativeOperation): operation is PackOperation {
@@ -132,12 +145,17 @@ function packPath(root: string, suffix: string): string {
   return root ? root.replace(/[\\/]+$/, "") + suffix : "";
 }
 
-function packStatus(state: InstallState, update: PackUpdate | null): Status {
+// `update` is "pending" while the first check of this window has not settled: an installed
+// player sees "checking" instead of an Install/Play flash (I-1).
+function packStatus(state: InstallState, update: PackUpdate | null | "pending"): Status {
   if (!state.installRoot || !state.installedRelease) return "not_installed";
   if (state.inProgress) return "needs_update";
+  if (update === "pending") return "checking";
+  // Behind a reachable channel: Update (sync_pack) also repairs.
+  if (update && !update.offline && !update.upToDate && update.channelOlder !== true && update.needsRepair !== true) return "needs_update";
+  if (update?.needsRepair === true) return "needs_repair";
   // Offline keeps the last complete install playable; a failed check (update === null) is
   // reported as an error and Play stays the native decision.
-  if (update && !update.offline && !update.upToDate && update.channelOlder !== true) return "needs_update";
   return "ready";
 }
 
@@ -156,7 +174,10 @@ function messageKey(
       if (installState.inProgress) return "install_interrupted";
       return installState.installRoot ? "not_installed" : "first_run";
     case "needs_update":
-      return installState.inProgress ? "update_interrupted" : "needs_update";
+      if (installState.inProgress) return packUpdate?.offline ? "update_offline" : "update_interrupted";
+      return "needs_update";
+    case "needs_repair":
+      return packUpdate?.offline ? "needs_repair_offline" : "needs_repair";
     case "ready":
       if (sessionTracking === "failed") return "session_tracking_unavailable";
       return launcherSettings ? "ready" : "settings_unavailable";
@@ -174,9 +195,15 @@ function App() {
   const [installState, setInstallState] = useState<InstallState | null>(null);
   const [pendingRoot, setPendingRoot] = useState<string | null>(null);
   const [packUpdate, setPackUpdate] = useState<PackUpdate | null>(null);
+  // The old Workshop copy still owns applied optimizations: known from its status probe, or
+  // from a native E_WORKSHOP_OPTIMIZED refusal (import or Apply). Restore-only (I-4).
   const [legacyRestoreNeeded, setLegacyRestoreNeeded] = useState(false);
+  const [legacyOptimized, setLegacyOptimized] = useState(false);
   const [progressView, setProgressView] = useState<ProgressView>(NO_PROGRESS);
   const [cancelling, setCancelling] = useState(false);
+  // The pack command (not the reload after it) is running: the progress panel and Cancel show
+  // only meanwhile (M-4).
+  const [packRunning, setPackRunning] = useState(false);
   const [gamePath, setGamePath] = useState("");
   const [log, setLog] = useState<readonly string[]>([]);
   const [lastError, setLastError] = useState<string | null>(null);
@@ -187,6 +214,14 @@ function App() {
   const [optimizationError, setOptimizationError] = useState<string | null>(null);
   const operationInFlight = useRef<NativeOperation>(null);
   const cancelRequested = useRef(false);
+  // Progress events are applied only while a pack task's command runs; the throttle's trailing
+  // event after completion is ignored (M-4).
+  const progressAccepting = useRef(false);
+  // The last settled update check, so a Refresh keeps the current presentation (I-1).
+  const packUpdateRef = useRef<PackUpdate | null | "pending">("pending");
+  // A focused control that is about to unmount (first-run panel, progress panel): once it
+  // leaves the DOM, focus moves to the main button instead of falling to <body> (I-2).
+  const focusRescueFrom = useRef<Element | null>(null);
   // Start of the current progress phase, for the transfer-rate ETA.
   const etaBase = useRef<{ phase: string; time: number; bytes: number } | null>(null);
   const [launcherSettings, setLauncherSettings] = useState<LauncherSettings | null>(null);
@@ -220,6 +255,18 @@ function App() {
     setLastError(entry);
   }, [addLog]);
 
+  // Status of the old Workshop copy (native trusts it for status and restore only).
+  const refreshLegacyStatus = useCallback(async (legacy: string | null) => {
+    if (!legacy) { setLegacyOptimized(false); return; }
+    try {
+      const result = await invoke<OptimizationStatus>("get_optimization_status", { workshopPath: legacy });
+      setLegacyOptimized(result.state !== "not_applied");
+    } catch (error) {
+      setLegacyOptimized(false);
+      addLog("Steam Workshop copy optimization status failed: " + errorMessage(error));
+    }
+  }, [addLog]);
+
   const refreshOptimizationStatus = useCallback(async (path: string) => {
     try {
       setLauncherSettings(await invoke<LauncherSettings>("get_launcher_settings", { workshopPath: path }));
@@ -245,11 +292,21 @@ function App() {
     try {
       state = await invoke<InstallState>("get_install_state");
     } catch (error) {
-      reportError("Could not read the modpack install: " + errorMessage(error));
+      // Recoverable: the state_unavailable presentation (main-panel Refresh, disabled main
+      // button) replaces whatever this window showed, including "updating" after a pack task
+      // (I-6). An earlier failure of the same operation stays in the alert.
+      const entry = "Could not read the modpack install: " + errorMessage(error);
+      addLog(entry);
+      setLastError(previous => previous ? previous + " " + entry : entry);
+      setInstallState(null);
+      setStatus(previous => previous === "playing" || previous === "waiting" ? previous : "not_installed");
       return;
     }
     setInstallState(state);
-    setPendingRoot(previous => previous ?? state.defaultInstallRoot);
+    // The chooser shows the stored root while nothing is installed yet (M-2).
+    setPendingRoot(previous => previous ?? state.installRoot ?? state.defaultInstallRoot);
+    // Right away, before the slower checks: cached presentation or "checking" (I-1).
+    setStatus(previous => previous === "playing" || previous === "waiting" ? previous : packStatus(state, packUpdateRef.current));
     if (state.installRoot) addLog("Install folder: " + state.installRoot + " (release " + (state.installedRelease ?? "not installed") + ")");
     try {
       setGamePath(await invoke<string>("resolve_game_root"));
@@ -265,11 +322,14 @@ function App() {
     } catch (error) {
       reportError("Update check failed: " + errorMessage(error));
     }
+    packUpdateRef.current = update;
     setPackUpdate(update);
     setStatus(previous => previous === "playing" || previous === "waiting" ? previous : packStatus(state, update));
+    if (update?.needsRepair) addLog("Modpack files were removed by Delete Data or Delete Everything; Repair restores them.");
     if (state.installRoot) await refreshOptimizationStatus(state.installRoot);
     else { setOptimizationStatus(null); setOptimizationError(null); setLauncherSettings(null); }
-  }, [addLog, reportError, refreshOptimizationStatus]);
+    await refreshLegacyStatus(state.legacyWorkshopPath);
+  }, [addLog, reportError, refreshOptimizationStatus, refreshLegacyStatus]);
 
   const runRefresh = useCallback(async () => {
     if (!beginOperation("refresh")) return;
@@ -345,7 +405,7 @@ function App() {
     let unlisten: UnlistenFn | undefined;
     Promise.resolve().then(() => listen<SyncProgress>("pack-sync-progress", event => {
       const progress = event.payload;
-      if (!progress || !isPackOperation(operationInFlight.current)) return;
+      if (!progress || !progressAccepting.current || !isPackOperation(operationInFlight.current)) return;
       const now = Date.now();
       const base = etaBase.current;
       let etaSeconds: number | null = null;
@@ -376,36 +436,61 @@ function App() {
 
   // Install, import, update and verify: one lock, the progress panel, cancel, then a reload
   // inside the lock so the next state reflects what native now reports.
+  const armFocusRescue = () => {
+    const active = document.activeElement;
+    if (active && active !== document.body && active.closest(".first-run, .sync-progress")) focusRescueFrom.current = active;
+  };
+  useEffect(() => {
+    const from = focusRescueFrom.current;
+    if (!from) return;
+    const active = document.activeElement;
+    if (from.isConnected && active === from) return;
+    focusRescueFrom.current = null;
+    // Only when focus was lost with the control; a deliberate move elsewhere is kept.
+    if (!from.isConnected && (active === null || active === document.body || active === from)) mainButtonRef.current?.focus();
+  });
+
   const runPackTask = async (kind: PackOperation, task: () => Promise<void>) => {
     if (sessionActive || !beginOperation(kind)) return;
     cancelRequested.current = false;
+    progressAccepting.current = true;
+    setPackRunning(true);
     etaBase.current = null;
     setCancelling(false);
     setProgressView(NO_PROGRESS);
+    armFocusRescue();
     const label = PACK_OPERATION_LABELS[kind];
     try {
       await task();
     } catch (error) {
-      const message = errorMessage(error);
-      // Cancellation is a deliberate choice: log it, never alert.
-      if (cancelRequested.current || isCancellation(message)) addLog(label + " cancelled. " + message);
+      const { code, message } = parseNativeError(error);
+      // Only a native cancellation is a cancel (M-1): log it, never alert. A real failure
+      // that raced a Cancel click is still reported.
+      if (code === "E_CANCELLED") addLog(PACK_CANCELLED_LOGS[kind]);
       else {
         reportError(label + " failed: " + message);
-        if (message === IMPORT_OPTIMIZATION_APPLIED) setLegacyRestoreNeeded(true);
+        if (code === "E_WORKSHOP_OPTIMIZED") setLegacyRestoreNeeded(true);
       }
     } finally {
+      progressAccepting.current = false;
+      setPackRunning(false);
       cancelRequested.current = false;
       etaBase.current = null;
       setCancelling(false);
       setProgressView(NO_PROGRESS);
+      armFocusRescue();
+      // The task changed what is installed: re-check instead of showing the stale presentation.
+      packUpdateRef.current = "pending";
       await reload();
       endOperation();
     }
   };
 
   // Stores the chosen folder on first run; native validates it (refusals become the error).
+  // Native accepts a new folder only while nothing is installed in the stored one.
   const ensureInstallRoot = async () => {
-    if (installState?.installRoot) return;
+    const stored = installState?.installRoot ?? null;
+    if (stored && (installState?.installedRelease || installState?.inProgress || pendingRoot === null || pendingRoot === stored)) return;
     const path = pendingRoot ?? installState?.defaultInstallRoot ?? "";
     const state = await invoke<InstallState>("choose_install_root", { path });
     setInstallState(state);
@@ -427,6 +512,7 @@ function App() {
     logSync("Updated to", await invoke<SyncResult>("sync_pack"));
   });
 
+  const verifyUnavailable = packUpdate?.offline === true || packUpdate?.channelOlder === true;
   const handleVerify = () => runPackTask("verify", async () => {
     setStatus("updating");
     logSync("Verified", await invoke<SyncResult>("verify_pack"));
@@ -438,6 +524,8 @@ function App() {
     const imported = await invoke<ImportResult>("import_workshop");
     addLog("Imported " + imported.copiedFiles + " files (" + formatBytes(imported.copiedBytes) + ") from the Steam Workshop copy.");
     if ((imported.skippedLinks ?? 0) > 0) addLog("Skipped " + imported.skippedLinks + " linked files or folders (symlinks or junctions) in the Workshop copy; they were not copied.");
+    // A Cancel that landed as the import finished must not start a multi-GB download (I-3).
+    if (cancelRequested.current) throw IMPORT_CANCELLED_BEFORE_SYNC;
     logSync("Installed", await invoke<SyncResult>("sync_pack"));
     addLog("The modpack now runs from the install folder. You can unsubscribe from the Steam Workshop item.");
   });
@@ -451,7 +539,7 @@ function App() {
   };
 
   const handleChangeFolder = async () => {
-    if (installState?.installRoot || !beginOperation("chooseFolder")) return;
+    if (installState?.installedRelease || installState?.inProgress || !beginOperation("chooseFolder")) return;
     try {
       const picked = await open({ directory: true, multiple: false, defaultPath: pendingRoot ?? undefined, title: "Choose the install folder" });
       if (typeof picked === "string") {
@@ -468,22 +556,27 @@ function App() {
   // Migration step 1: the existing full restore (native confirmation) on the old Workshop
   // copy, then the import again. The Workshop copy is trusted natively only for status and
   // restore, so no other maintenance action is ever offered on it.
-  const handleRestoreLegacy = async () => {
+  // From the first-run panel the import runs again afterwards; from Settings it does not.
+  const handleRestoreLegacy = async (thenImport: boolean) => {
     const legacy = installState?.legacyWorkshopPath;
     if (!legacy || sessionActive || !beginOperation("restoreLegacy")) return;
     let restored = false;
     try {
       const result = await invoke<RestoreResult>("restore_optimizations", { workshopPath: legacy });
-      addLog("Restored the original game files from the old Steam Workshop copy (" + result.files + " files). Importing again.");
+      addLog("Restored the original game files from the old Steam Workshop copy (" + result.files + " files)." + (thenImport ? " Importing again." : ""));
       setLegacyRestoreNeeded(false);
       restored = true;
     } catch (error) {
-      if (errorMessage(error) === NATIVE_CANCELLED) addLog("Restore original game files cancelled; no files were changed.");
-      else reportError("Restore original game files failed: " + errorMessage(error));
+      const { code, message } = parseNativeError(error);
+      if (code === "E_CANCELLED") addLog("Restore original game files cancelled; no files were changed.");
+      else reportError("Restore original game files failed: " + message);
+    }
+    try {
+      await refreshLegacyStatus(legacy);
     } finally {
       endOperation();
     }
-    if (restored) await handleImport();
+    if (restored && thenImport) await handleImport();
   };
 
   const handlePlay = async () => {
@@ -497,8 +590,10 @@ function App() {
     } catch (error) {
       reportError("Play error: " + errorMessage(error));
       setStatus("ready");
-      // Native refuses Play when the install is behind or incomplete: re-check so the main
-      // button offers Update instead of a Play that keeps failing.
+      // Native refuses Play when the install is behind, incomplete or needs a repair
+      // (E_BEHIND, E_UPDATE_INTERRUPTED, E_NEEDS_REPAIR): re-check so the main button offers
+      // Update or Repair instead of a Play that keeps failing.
+      packUpdateRef.current = "pending";
       await reload();
       endOperation();
     }
@@ -507,11 +602,12 @@ function App() {
   const handleMainButton = () => {
     if (status === "not_installed") void handleInstall();
     else if (status === "needs_update") void handleUpdate();
+    else if (status === "needs_repair") void handleVerify();
     else if (status === "ready") void handlePlay();
   };
 
   const offline = packUpdate?.offline === true;
-  const showMainRefresh = !sessionActive && status !== "updating" && (installState === null || status !== "ready" || offline);
+  const showMainRefresh = !sessionActive && status !== "updating" && status !== "checking" && (installState === null || status !== "ready" || offline);
   const handleMainRefresh = () => {
     focusMainAfterRefresh.current = true;
     void runRefresh();
@@ -530,7 +626,10 @@ function App() {
       else addLog("Optimization applied. Copied " + (result.copied ?? 0) + ", replaced " + (result.replaced ?? 0) + ".");
       await refreshOptimizationStatus(installRoot);
     } catch (error) {
-      reportError("Apply Optimization failed: " + errorMessage(error));
+      const { code, message } = parseNativeError(error);
+      reportError("Apply Optimization failed: " + message);
+      // Offer the restore on the old Workshop copy in Settings (I-4).
+      if (code === "E_WORKSHOP_OPTIMIZED") setLegacyRestoreNeeded(true);
       await refreshOptimizationStatus(installRoot);
     } finally {
       endOperation();
@@ -546,15 +645,22 @@ function App() {
       addLog(kind === "everything"
         ? label + " completed. Removed " + result.removed + " items. Optimization-owned Game files were restored automatically."
         : label + " completed. Removed " + result.removed + " items.");
-      addLog("Run Verify files to restore modpack files from the update server.");
-      await refreshOptimizationStatus(installRoot);
+      // Native marked the install needsRepair: the re-check shows Repair.
+      packUpdateRef.current = "pending";
+      await reload();
     } catch (error) {
+      const { code, message } = parseNativeError(error);
       // Native cancellation is a deliberate no-op: log it, never alert.
-      if (errorMessage(error) === NATIVE_CANCELLED) addLog(label + " cancelled; no files were changed.");
-      else reportError(label + " failed: " + errorMessage(error));
-      // A failure may follow partial mutation (FE-6); cancellation mutates nothing, so the
-      // refresh is harmless there. Still inside the operation lock.
-      await refreshOptimizationStatus(installRoot);
+      // A failure may follow partial mutation (FE-6), so it re-checks everything; a
+      // cancellation mutates nothing. Still inside the operation lock.
+      if (code === "E_CANCELLED") {
+        addLog(label + " cancelled; no files were changed.");
+        await refreshOptimizationStatus(installRoot);
+      } else {
+        reportError(label + " failed: " + message);
+        packUpdateRef.current = "pending";
+        await reload();
+      }
     } finally {
       endOperation();
     }
@@ -576,8 +682,13 @@ function App() {
   };
 
   const playUnavailable = status === "ready" && (!launcherSettings || sessionTracking !== "ready");
-  const disabled = operation !== null || sessionActive || playUnavailable || installState === null || status === "updating";
+  // Install, Update (an interrupted one is offered offline too) and Repair need the update
+  // server (M-7).
+  const needsServer = (status === "not_installed" || status === "needs_update" || status === "needs_repair") && offline;
+  const disabled = operation !== null || sessionActive || playUnavailable || needsServer || installState === null || status === "updating" || status === "checking";
   const firstRun = installState !== null && status === "not_installed";
+  const canChangeFolder = installState !== null && !installState.installedRelease && !installState.inProgress;
+  const legacyRestoreOffered = installState?.legacyWorkshopPath ? legacyRestoreNeeded || legacyOptimized : false;
   const showDownloadSize = (status === "not_installed" || status === "needs_update") && packUpdate !== null && !offline && packUpdate.downloadBytes > 0;
   const closeSettings = () => { setShowSettings(false); settingsToggleRef.current?.focus(); };
   return (
@@ -592,27 +703,29 @@ function App() {
         {lastError && !showSettings ? <p className="main-alert" role="alert">{lastError}</p> : null}
         {/* Waiting has no operation in flight and may last indefinitely, so the button is
             natively disabled rather than announced busy forever (FF-5). */}
+        {/* Busy for every operation the main panel starts, so the button stays focusable and
+            can take focus from a control that unmounts (I-2). */}
         <ActionButton ref={mainButtonRef} variant="primary" size="main"
-          busy={operation === "play" || operation === "refresh" || operation === "install" || operation === "update"}
+          busy={operation === "play" || operation === "refresh" || isPackOperation(operation)}
           disabled={disabled} onClick={handleMainButton}>
           {MAIN_LABELS[status]}
         </ActionButton>
-        {status === "updating" && isPackOperation(operation) ? (
+        {status === "updating" && isPackOperation(operation) && packRunning ? (
           <SyncProgressPanel progress={progressView.progress} etaSeconds={progressView.etaSeconds}
             title={PACK_OPERATION_TITLES[operation]} cancelling={cancelling} onCancel={handleCancel} />
         ) : null}
         {firstRun ? (
           <FirstRunPanel
-            installFolder={installState.installRoot ? null : pendingRoot ?? installState.defaultInstallRoot}
+            installFolder={canChangeFolder ? pendingRoot ?? installState.installRoot ?? installState.defaultInstallRoot : null}
             legacyWorkshopPath={installState.legacyWorkshopPath}
-            legacyRestoreNeeded={legacyRestoreNeeded}
+            legacyRestoreNeeded={legacyRestoreOffered}
             disabled={operation !== null || sessionActive}
             choosingFolder={operation === "chooseFolder"}
             importing={operation === "import"}
             restoring={operation === "restoreLegacy"}
             onChangeFolder={() => { void handleChangeFolder(); }}
             onImport={() => { void handleImport(); }}
-            onRestoreLegacy={() => { void handleRestoreLegacy(); }}
+            onRestoreLegacy={() => { void handleRestoreLegacy(true); }}
           />
         ) : null}
         {showMainRefresh ? (
@@ -646,7 +759,10 @@ function App() {
             installedRelease={installState?.installedRelease ?? null}
             channelRelease={packUpdate?.channelRelease ?? null}
             offline={offline}
+            verifyUnavailable={verifyUnavailable}
             onVerify={() => { void handleVerify(); }}
+            legacyRestorePath={legacyRestoreOffered ? installState?.legacyWorkshopPath ?? null : null}
+            onRestoreLegacy={() => { void handleRestoreLegacy(false); }}
             log={log}
             onApply={handleApply}
             onClose={closeSettings}

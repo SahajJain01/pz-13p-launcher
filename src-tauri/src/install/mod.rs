@@ -26,6 +26,7 @@ use serde::Serialize;
 
 use crate::{
     error::{BackendError, BackendResult},
+    ipc_error::ErrorCode,
     lock::{ensure_no_interrupted_delete_locked, MaintenanceLock},
     optimization,
     paths::{canonical_directory, identities_match},
@@ -78,6 +79,10 @@ pub(crate) struct PackUpdate {
     /// rollback). `upToDate` is false, `downloadBytes` is 0, `sync_pack` refuses with the
     /// downgrade error, and Play stays allowed on the installed release.
     pub(crate) channel_older: bool,
+    /// Delete Data or Delete Everything removed files from the install (`installed.json`
+    /// `needsRepair`). Play refuses (`E_NEEDS_REPAIR`) until `verify_pack` (or `sync_pack`)
+    /// finishes.
+    pub(crate) needs_repair: bool,
 }
 
 /// `sync_pack` / `verify_pack`.
@@ -137,6 +142,7 @@ impl OperationSlot {
         let mut running = self.lock_running();
         if *running {
             return Err(BackendError::Refused(
+                ErrorCode::Busy,
                 "A modpack install, update, verify or import is already running".to_owned(),
             ));
         }
@@ -220,6 +226,10 @@ pub(crate) fn check_pack_update(
             offline: false,
             download_bytes: check.download_bytes,
             channel_older: check.channel_older,
+            needs_repair: check
+                .installed
+                .as_ref()
+                .is_some_and(|state| state.needs_repair),
         }),
         Err(BackendError::Network(_)) => {
             let installed = root::installed_summary(configured.as_deref())?;
@@ -230,6 +240,7 @@ pub(crate) fn check_pack_update(
                 offline: true,
                 download_bytes: 0,
                 channel_older: false,
+                needs_repair: installed.as_ref().is_some_and(|state| state.needs_repair),
             })
         }
         Err(error) => Err(error),
@@ -249,7 +260,10 @@ pub(crate) fn run_sync(
 ) -> BackendResult<SyncResult> {
     let guard = slot.begin()?;
     let configured = settings::install_root(config)?.ok_or_else(|| {
-        BackendError::Refused("Choose an install folder before installing the modpack".to_owned())
+        BackendError::Refused(
+            ErrorCode::NoInstallRoot,
+            "Choose an install folder before installing the modpack".to_owned(),
+        )
     })?;
     let root = root::ensure_root(&configured, forbidden)?;
     let mut sync_config = sync_config.clone();
@@ -273,16 +287,23 @@ pub(crate) fn run_import(
 ) -> BackendResult<ImportResult> {
     let guard = slot.begin()?;
     let workshop = workshop.ok_or_else(|| {
-        BackendError::Refused("No Steam Workshop copy of the modpack was found".to_owned())
+        BackendError::Refused(
+            ErrorCode::NoWorkshop,
+            "No Steam Workshop copy of the modpack was found".to_owned(),
+        )
     })?;
     let configured = settings::install_root(config)?.ok_or_else(|| {
-        BackendError::Refused("Choose an install folder before importing".to_owned())
+        BackendError::Refused(
+            ErrorCode::NoInstallRoot,
+            "Choose an install folder before importing".to_owned(),
+        )
     })?;
     let root = root::ensure_root(&configured, forbidden)?;
     match import::import_workshop(config, workshop, &root, report, guard.cancel_flag()) {
-        Err(BackendError::Cancelled) => {
-            Err(BackendError::Refused(import::IMPORT_CANCELLED.to_owned()))
-        }
+        Err(BackendError::Cancelled) => Err(BackendError::Refused(
+            ErrorCode::Cancelled,
+            import::IMPORT_CANCELLED.to_owned(),
+        )),
         other => other,
     }
 }
@@ -316,7 +337,10 @@ pub(crate) fn ensure_workshop_unoptimized(
     let lock = MaintenanceLock::acquire(&workshop)?;
     ensure_no_interrupted_delete_locked(&lock)?;
     if optimization::recover_and_check_applied_locked(&lock)? {
-        return Err(BackendError::Refused(refusal.to_owned()));
+        return Err(BackendError::Refused(
+            ErrorCode::WorkshopOptimized,
+            refusal.to_owned(),
+        ));
     }
     Ok(Some(lock))
 }

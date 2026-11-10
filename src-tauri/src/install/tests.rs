@@ -54,6 +54,14 @@ fn refused(result: Result<impl std::fmt::Debug, BackendError>) -> String {
     }
 }
 
+/// The refusal as the UI receives it: `[E_CODE] message`.
+fn refused_ipc(result: Result<impl std::fmt::Debug, BackendError>) -> String {
+    match result {
+        Err(error) => crate::ipc_error::CommandError::from(error).to_string(),
+        Ok(value) => panic!("expected a refusal, got {value:?}"),
+    }
+}
+
 /// A served fixture site, a config directory and a place for install roots.
 struct Env {
     temp: TempDir,
@@ -323,7 +331,8 @@ fn the_trusted_pack_root_is_the_configured_install_root() {
     // Nothing configured: refused.
     let message = roots::trusted_pack_root(&env.config, &install.to_string_lossy())
         .err()
-        .unwrap();
+        .unwrap()
+        .to_string();
     assert!(message.contains("No install folder"), "{message}");
 
     env.choose(&install).unwrap();
@@ -481,7 +490,8 @@ fn play_requires_a_complete_install_that_matches_a_reachable_channel() {
     let offline = launch::channel_check(&env.offline_config()).unwrap();
     assert_eq!(offline, ChannelCheck::Offline);
     for channel in [&online, &offline] {
-        let message = refused(prepare(&install, channel));
+        let message = refused_ipc(prepare(&install, channel));
+        assert!(message.starts_with("[E_NOT_INSTALLED] "), "{message}");
         assert!(message.contains("not installed"), "{message}");
     }
     assert!(!PackRoot::from_workshop(&install).data_root().exists());
@@ -499,7 +509,8 @@ fn play_requires_a_complete_install_that_matches_a_reachable_channel() {
     next.push(managed("Zomboid/Mods/D/new.txt", text("d", 3)));
     env.site.publish("r2", "2026-11-11T10:00:00Z", &next);
     let behind = launch::channel_check(&env.sync_config()).unwrap();
-    let message = refused(prepare(&install, &behind));
+    let message = refused_ipc(prepare(&install, &behind));
+    assert!(message.starts_with("[E_BEHIND] "), "{message}");
     assert!(message.contains("update is available"), "{message}");
     prepare(&install, &ChannelCheck::Offline).unwrap();
 
@@ -516,7 +527,8 @@ fn play_requires_a_complete_install_that_matches_a_reachable_channel() {
     let state = install_state(&env.config, &env.path("default"), None).unwrap();
     assert!(state.in_progress);
     for channel in [&behind, &ChannelCheck::Offline] {
-        let message = refused(prepare(&install, channel));
+        let message = refused_ipc(prepare(&install, channel));
+        assert!(message.starts_with("[E_UPDATE_INTERRUPTED] "), "{message}");
         assert!(message.contains("did not finish"), "{message}");
     }
 
@@ -710,8 +722,14 @@ fn import_refuses_while_the_workshop_copy_has_applied_optimizations() {
 
     let install = env.path("install");
     env.choose(&install).unwrap();
-    let message = refused(import(&env, &workshop));
-    assert_eq!(message, super::import::OPTIMIZATION_APPLIED);
+    let message = refused_ipc(import(&env, &workshop));
+    assert_eq!(
+        message,
+        format!(
+            "[E_WORKSHOP_OPTIMIZED] {}",
+            super::import::OPTIMIZATION_APPLIED
+        )
+    );
     assert!(!PackRoot::from_workshop(&install)
         .pack_dir()
         .join("Zomboid")
@@ -740,8 +758,11 @@ fn import_can_be_cancelled_and_resumed() {
             }
         },
     );
-    let message = refused(result);
-    assert_eq!(message, super::import::IMPORT_CANCELLED);
+    let message = refused_ipc(result);
+    assert_eq!(
+        message,
+        format!("[E_CANCELLED] {}", super::import::IMPORT_CANCELLED)
+    );
     assert!(!env.slot.is_running());
     // A temporary left by a crashed import (another process id) does not block the resume.
     write(&install.join(".pack/import/99999.part"), b"half a file");
@@ -853,7 +874,10 @@ fn cancel_sync_cancels_the_running_operation_only() {
         !guard.cancel_flag().load(Ordering::SeqCst),
         "a cancel while idle does not leak into the next run"
     );
-    assert!(slot.begin().is_err(), "one operation at a time");
+    assert!(
+        refused_ipc(slot.begin().map(drop)).starts_with("[E_BUSY] "),
+        "one operation at a time"
+    );
     slot.cancel();
     assert!(guard.cancel_flag().load(Ordering::SeqCst));
     drop(guard);
@@ -915,7 +939,11 @@ fn changing_the_install_root_requires_the_current_one_to_be_missing_or_empty() {
         (first.join("notes.txt"), "stray file"),
     ] {
         write(&path, b"state");
-        let message = refused(env.choose(&second));
+        let message = refused_ipc(env.choose(&second));
+        assert!(
+            message.starts_with("[E_ROOT_NOT_EMPTY] "),
+            "{what}: {message}"
+        );
         assert!(message.contains("not empty"), "{what}: {message}");
         assert_eq!(
             settings::install_root(&env.config).unwrap(),
@@ -1139,6 +1167,15 @@ fn apply_on_the_install_root_refuses_while_the_workshop_copy_is_optimized() {
         .map(|lock| lock.is_some()),
     );
     assert_eq!(message, super::WORKSHOP_OPTIMIZED_APPLY);
+    assert!(refused_ipc(
+        super::ensure_workshop_unoptimized(
+            Some(&workshop.root),
+            &install,
+            super::WORKSHOP_OPTIMIZED_APPLY,
+        )
+        .map(|lock| lock.is_some())
+    )
+    .starts_with("[E_WORKSHOP_OPTIMIZED] "));
     assert!(message.starts_with(
         super::import::OPTIMIZATION_APPLIED
             .trim_end_matches("then import again.")
@@ -1318,4 +1355,116 @@ fn a_cancel_racing_the_end_of_an_operation_never_cancels_the_next_one() {
         let next = slot.begin().unwrap();
         assert!(!next.cancel_flag().load(Ordering::SeqCst));
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Needs repair after Delete Data / Delete Everything (Task 5 fix round 1)
+// ---------------------------------------------------------------------------------------
+
+fn installed_json(root: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(root.join(".pack/installed.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn deletes_mark_the_install_for_repair_until_a_sync_or_verify_finishes() {
+    use crate::ipc_error::{CommandError, ErrorCode};
+
+    let mut env = Env::new();
+    let mut files = release_files();
+    files.push(managed("Zomboid/Server/servertest.ini", text("server", 4)));
+    env.site.publish("r1", "2026-11-10T10:00:00Z", &files);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let default_root = env.path("default");
+    let anchors = roots::Anchors {
+        config: &env.config,
+        default_root: &default_root,
+        workshop: None,
+    };
+    let path = install.to_string_lossy().into_owned();
+    let confirmed = crate::maintenance::Confirmed::for_test();
+    let data = PackRoot::from_workshop(&install).data_root();
+
+    // Nothing installed yet: a delete records nothing.
+    fs::create_dir_all(&data).unwrap();
+    crate::maintenance::delete_data_at_path(&confirmed, &anchors, &path).unwrap();
+    assert!(!install.join(".pack/installed.json").exists());
+
+    env.sync(SyncMode::Normal).unwrap();
+    let check = check_pack_update(&env.config, &env.sync_config()).unwrap();
+    assert!(!check.needs_repair && check.up_to_date);
+    assert_eq!(
+        serde_json::to_value(&check).unwrap()["needsRepair"],
+        serde_json::json!(false)
+    );
+    // A healthy state does not spell the flag (older launchers read it unchanged).
+    assert!(installed_json(&install).get("needsRepair").is_none());
+
+    // Delete Data removes a modpack file outside Lua/Mods/options.ini.
+    let server = pack_file(&install, "Zomboid/Server/servertest.ini");
+    crate::maintenance::delete_data_at_path(&confirmed, &anchors, &path).unwrap();
+    assert!(!server.exists());
+    assert_eq!(
+        installed_json(&install)["needsRepair"],
+        serde_json::json!(true)
+    );
+    for config in [env.sync_config(), env.offline_config()] {
+        let check = check_pack_update(&env.config, &config).unwrap();
+        assert!(check.needs_repair);
+        assert_eq!(
+            serde_json::to_value(&check).unwrap()["needsRepair"],
+            serde_json::json!(true)
+        );
+    }
+    let state = install_state(&env.config, &default_root, None).unwrap();
+    assert_eq!(state.installed_release.as_deref(), Some("r1"));
+    assert!(!state.in_progress);
+
+    // Play refuses with E_NEEDS_REPAIR, online and offline.
+    let online = launch::channel_check(&env.sync_config()).unwrap();
+    for channel in [&online, &ChannelCheck::Offline] {
+        let error = prepare(&install, channel).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::NeedsRepair, "{error}");
+        assert_eq!(
+            CommandError::from(error).to_string(),
+            format!("[E_NEEDS_REPAIR] {}", launch::NEEDS_REPAIR_PLAY)
+        );
+    }
+
+    // Verify files repairs the file and clears the flag; Play is allowed again.
+    env.sync(SyncMode::Verify).unwrap();
+    assert_eq!(fs::read(&server).unwrap(), text("server", 4));
+    assert!(installed_json(&install).get("needsRepair").is_none());
+    assert!(
+        !check_pack_update(&env.config, &env.sync_config())
+            .unwrap()
+            .needs_repair
+    );
+    prepare(&install, &online).unwrap();
+
+    // Delete Everything marks it too; a normal sync that has to place files clears it.
+    crate::maintenance::delete_everything_at_path(&confirmed, &anchors, &path).unwrap();
+    assert_eq!(
+        installed_json(&install)["needsRepair"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        prepare(&install, &online).unwrap_err().code(),
+        ErrorCode::NeedsRepair
+    );
+    env.sync(SyncMode::Normal).unwrap();
+    assert!(installed_json(&install).get("needsRepair").is_none());
+    prepare(&install, &online).unwrap();
+
+    // A sync with nothing to place (every file already matches) clears it as well.
+    let pack = PackRoot::from_workshop(&fs::canonicalize(&install).unwrap());
+    sync::mark_needs_repair_locked(&pack).unwrap();
+    assert_eq!(
+        installed_json(&install)["needsRepair"],
+        serde_json::json!(true)
+    );
+    let synced = env.sync(SyncMode::Normal).unwrap();
+    assert_eq!(synced.files, 0);
+    assert!(installed_json(&install).get("needsRepair").is_none());
+    prepare(&install, &online).unwrap();
 }

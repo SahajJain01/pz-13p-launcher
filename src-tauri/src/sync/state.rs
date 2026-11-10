@@ -67,6 +67,15 @@ pub(crate) struct InstalledState {
     /// at the newest `MAX_INTERRUPTED` (older ones are forgotten, so their files are kept).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) interrupted: Vec<ReleaseRef>,
+    /// Delete Data or Delete Everything removed files from the install since the last
+    /// successful sync or verify. Play refuses until a sync or verify finishes (which writes
+    /// the state without it). Absent means false, so older states read unchanged.
+    #[serde(
+        default,
+        rename = "needsRepair",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub(crate) needs_repair: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

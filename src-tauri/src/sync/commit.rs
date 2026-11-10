@@ -163,6 +163,7 @@ impl Commit<'_> {
             release: installed.release.clone(),
             in_progress: Some(target.clone()),
             interrupted,
+            needs_repair: installed.needs_repair,
         };
         self.state.write_installed(&journalled)?;
         let mut journal = self.state.open_journal()?;
@@ -302,6 +303,7 @@ impl Commit<'_> {
             release: Some(target.clone()),
             in_progress: None,
             interrupted: Vec::new(),
+            needs_repair: false,
         };
         self.state.write_installed(&finished)?;
         drop(journal);

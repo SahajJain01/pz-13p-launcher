@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import App from "./app";
 import { DevelopmentTools } from "./components/PrimitiveShowcase";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { nativeError } from "./native-errors";
 
 type EventPayload = { readonly payload?: Record<string, unknown> };
 const { listeners, listenMock } = vi.hoisted(() => {
@@ -389,11 +390,15 @@ describe("App", () => {
           installedRelease="r42"
           channelRelease="r42"
           offline={false}
+          verifyUnavailable={false}
           onVerify={() => {}}
+          legacyRestorePath={LEGACY}
+          onRestoreLegacy={() => {}}
         />,
       );
 
       for (const name of [
+        "Restore original game files on the old Workshop copy",
         "Apply Optimization",
         "Delete Data",
         "Delete Everything",
@@ -608,7 +613,7 @@ describe("App", () => {
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
-      if (command === "delete_data") return Promise.reject(new Error("Operation cancelled; no files were changed"));
+      if (command === "delete_data") return Promise.reject(new Error(nativeError("E_CANCELLED", "Operation cancelled; no files were changed")));
       return Promise.resolve(undefined);
     });
     render(<App />);
@@ -627,7 +632,7 @@ describe("App", () => {
   });
 
   it("treats a raw-string native cancellation from Delete Everything as a no-op without an alert", async () => {
-    mockWith({ delete_everything: () => Promise.reject("Operation cancelled; no files were changed") });
+    mockWith({ delete_everything: () => Promise.reject(nativeError("E_CANCELLED", "Operation cancelled; no files were changed")) });
     render(<App />);
     await openSettings();
     fireEvent.click(screen.getByRole("button", { name: "Delete Everything" }));
@@ -1068,8 +1073,10 @@ describe("App", () => {
 
   // ---- Self-hosted pack (v0.5.0): install, import, update, progress, offline, verify ----
 
-  const NATIVE_CANCELLED = "Operation cancelled; no files were changed";
-  const OPTIMIZATION_APPLIED = "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then import again.";
+  const NATIVE_CANCELLED = nativeError("E_CANCELLED", "Operation cancelled; no files were changed");
+  const OPTIMIZATION_APPLIED_TEXT = "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then import again.";
+  const OPTIMIZATION_APPLIED = nativeError("E_WORKSHOP_OPTIMIZED", OPTIMIZATION_APPLIED_TEXT);
+  const IMPORT_CANCELLED = nativeError("E_CANCELLED", "Import cancelled. Files copied so far stay in the install folder and are reused by the next import or install.");
   const openMock = open as unknown as Mock;
 
   function callsOf(command: string): unknown[][] {
@@ -1099,10 +1106,18 @@ describe("App", () => {
     mockReadyDetection();
     const ready = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation((command: string, payload: unknown) => {
-      if (options.overrides && command in options.overrides) return options.overrides[command](payload);
+      // An override that returns undefined falls through to the stateful default.
+      if (options.overrides && command in options.overrides) {
+        const result = options.overrides[command](payload);
+        if (result !== undefined) return result;
+      }
       switch (command) {
         case "get_install_state": return Promise.resolve(state);
         case "check_pack_update": return Promise.resolve(update);
+        // The old Workshop copy is clean unless a test says otherwise.
+        case "get_optimization_status":
+          if ((payload as { workshopPath: string }).workshopPath === LEGACY) return Promise.resolve({ ...optimizationStatus, state: "not_applied", files: 0 });
+          return ready(command, payload);
         case "choose_install_root":
           state = { ...state, installRoot: (payload as { path: string }).path };
           return Promise.resolve(state);
@@ -1233,7 +1248,7 @@ describe("App", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
-    expect(logText()).toContain("Install cancelled. " + NATIVE_CANCELLED);
+    expect(logText()).toContain("Install cancelled. Files downloaded so far are kept and reused by the next Install.");
     expect(logText()).not.toContain("Install failed");
   });
 
@@ -1304,8 +1319,8 @@ describe("App", () => {
     const bar = await screen.findByRole("progressbar", { name: "Importing the modpack" });
     emitProgress({ phase: "import", doneBytes: 750_000, totalBytes: 3_000_000, doneFiles: 1, totalFiles: 6 });
     expect(bar).toHaveAttribute("aria-valuenow", "25");
-    expect(screen.getByText("Copying from the Steam Workshop copy · 0.8 MB of 3.0 MB · 1 of 6 files")).toBeInTheDocument();
-    await act(async () => importing.reject("Import cancelled. Files copied so far stay in the install folder and are reused by the next import or install."));
+    expect(screen.getByText("Copying from the Steam Workshop copy · 750 KB of 3.0 MB · 1 of 6 files")).toBeInTheDocument();
+    await act(async () => importing.reject(IMPORT_CANCELLED));
     await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -1324,12 +1339,20 @@ describe("App", () => {
     await waitFor(() => expect(importButton).toBeEnabled());
     expect(screen.queryByRole("button", { name: "Restore original game files on the old Workshop copy" })).not.toBeInTheDocument();
     fireEvent.click(importButton);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Import failed: " + OPTIMIZATION_APPLIED);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Import failed: " + OPTIMIZATION_APPLIED_TEXT);
+    expect(screen.getByRole("alert").textContent).not.toContain("[E_");
     expect(callsOf("sync_pack")).toHaveLength(0);
     const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
     await waitFor(() => expect(restore).toBeEnabled());
-    // The root was stored by the first attempt; no Delete action is ever offered for the old copy.
-    expect(screen.queryByRole("button", { name: /Delete/ })).not.toBeInTheDocument();
+    // The root was stored by the first attempt. Settings offers the same restore-only action
+    // for the old copy; its Delete actions target only the install folder (M-8).
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    const settings = within(await screen.findByRole("complementary"));
+    expect(settings.getByRole("button", { name: "Restore original game files on the old Workshop copy" })).toBeInTheDocument();
+    expect(settings.getByText(LEGACY)).toBeInTheDocument();
+    for (const button of settings.getAllByRole("button", { name: /Delete/ })) expect(button.textContent).not.toMatch(/Workshop/);
+    fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
+    await waitFor(() => expect(screen.queryByRole("complementary")).not.toBeInTheDocument());
     fireEvent.click(restore);
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
     expect(callsOf("restore_optimizations")).toStrictEqual([["restore_optimizations", { workshopPath: LEGACY }]]);
@@ -1362,6 +1385,374 @@ describe("App", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
     expect(logText()).toContain("Restore original game files cancelled; no files were changed.");
+  });
+
+  // ---- Fix round 1 (Task 5 review): codes, checking, focus, cancel, legacy restore, repair ----
+
+  it("I-1: an installed player sees a checking state, never Install or the first-run panel, until the check settles", async () => {
+    const check = deferred<unknown>();
+    mockPack({ state: { ...installedState, legacyWorkshopPath: LEGACY }, update: upToDate, overrides: { check_pack_update: () => check.promise } });
+    render(<App />);
+    await waitFor(() => expect(callsOf("check_pack_update")).toHaveLength(1));
+    expect(await screen.findByText("Checking the modpack…")).toBeInTheDocument();
+    const main = screen.getByRole("button", { name: "Checking..." });
+    expect(main).toHaveAttribute("aria-busy", "true");
+    expect(screen.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Import from Steam Workshop copy" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Install folder" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/not installed/i)).not.toBeInTheDocument();
+    await act(async () => check.resolve(upToDate));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+  });
+
+  it("I-1: a Refresh keeps Play on screen while the update check is pending", async () => {
+    let pending: Deferred<unknown> | null = null;
+    mockPack({ state: installedState, update: offlineUpdate, overrides: { check_pack_update: () => pending ? pending.promise : Promise.resolve(offlineUpdate) } });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    pending = deferred<unknown>();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(callsOf("check_pack_update")).toHaveLength(2));
+    expect(screen.getByRole("button", { name: "Play" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Checking..." })).not.toBeInTheDocument();
+    await act(async () => pending?.resolve(upToDate));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+  });
+
+  it("I-2: focus moves to the main button when Import unmounts and when Cancel unmounts", async () => {
+    const sync = deferred<unknown>();
+    mockPack({
+      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
+      overrides: { import_workshop: () => Promise.resolve({ copiedFiles: 1, copiedBytes: 10, skippedLinks: 0 }), sync_pack: () => sync.promise },
+    });
+    render(<App />);
+    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
+    await waitFor(() => expect(importButton).toBeEnabled());
+    importButton.focus();
+    fireEvent.click(importButton);
+    const cancel = await screen.findByRole("button", { name: "Cancel" });
+    expect(importButton).not.toBeInTheDocument();
+    const main = screen.getByRole("button", { name: "Updating..." });
+    await waitFor(() => expect(main).toHaveFocus());
+    cancel.focus();
+    fireEvent.click(cancel);
+    await act(async () => sync.reject(NATIVE_CANCELLED));
+    await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
+    expect(cancel).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toHaveFocus());
+  });
+
+  it("I-2: focus moves to the main button when the restore button unmounts as the import starts", async () => {
+    let applied = true;
+    const importing = deferred<unknown>();
+    mockPack({
+      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
+      overrides: {
+        import_workshop: () => applied ? Promise.reject(OPTIMIZATION_APPLIED) : importing.promise,
+        restore_optimizations: () => { applied = false; return Promise.resolve({ restored: true, files: 7 }); },
+      },
+    });
+    render(<App />);
+    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
+    await waitFor(() => expect(importButton).toBeEnabled());
+    fireEvent.click(importButton);
+    const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
+    await waitFor(() => expect(restore).toBeEnabled());
+    restore.focus();
+    fireEvent.click(restore);
+    await screen.findByRole("progressbar", { name: "Importing the modpack" });
+    expect(restore).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Updating..." })).toHaveFocus());
+    await act(async () => importing.reject(IMPORT_CANCELLED));
+  });
+
+  it("I-3: a Cancel that lands while the import finishes never starts sync_pack and always resets Cancelling", async () => {
+    const importing = deferred<unknown>();
+    mockPack({
+      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
+      overrides: { import_workshop: () => importing.promise, cancel_sync: () => Promise.resolve(undefined) },
+    });
+    render(<App />);
+    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
+    await waitFor(() => expect(importButton).toBeEnabled());
+    fireEvent.click(importButton);
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(callsOf("cancel_sync")).toStrictEqual([["cancel_sync"]]);
+    // Native finished the copy before it reached a cancel check.
+    await act(async () => importing.resolve({ copiedFiles: 6, copiedBytes: 3_000_000, skippedLinks: 0 }));
+    await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    expect(callsOf("sync_pack")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Cancelling…" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    expect(logText()).toContain("Import cancelled. Files copied so far stay in the install folder");
+    expect(logText()).not.toContain("Import failed");
+  });
+
+  it("I-4: Settings offers the restore on the old Workshop copy whenever its status is applied", async () => {
+    let legacyApplied = true;
+    mockPack({
+      state: { ...installedState, legacyWorkshopPath: LEGACY },
+      update: upToDate,
+      overrides: {
+        get_optimization_status: payload => Promise.resolve((payload as { workshopPath: string }).workshopPath === LEGACY
+          ? { ...optimizationStatus, state: legacyApplied ? "applied" : "not_applied", files: legacyApplied ? 7 : 0 }
+          : { ...optimizationStatus, state: "not_applied", files: 0 }),
+        restore_optimizations: () => { legacyApplied = false; return Promise.resolve({ restored: true, files: 7 }); },
+      },
+    });
+    render(<App />);
+    await openSettings();
+    expect(callsOf("get_optimization_status")).toContainEqual(["get_optimization_status", { workshopPath: LEGACY }]);
+    const restore = screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" });
+    expect(screen.getByText(/still has optimizations applied/)).toBeInTheDocument();
+    fireEvent.click(restore);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Restore original game files on the old Workshop copy" })).not.toBeInTheDocument());
+    expect(callsOf("restore_optimizations")).toStrictEqual([["restore_optimizations", { workshopPath: LEGACY }]]);
+    // Restore only: no import, no other command on the old copy.
+    expect(callsOf("import_workshop")).toHaveLength(0);
+    for (const [command, payload] of invokeMock.mock.calls) {
+      if (command === "restore_optimizations" || command === "get_optimization_status") continue;
+      expect(payload).not.toStrictEqual(expect.objectContaining({ workshopPath: LEGACY }));
+    }
+    expect(logText()).toContain("Restored the original game files from the old Steam Workshop copy (7 files).");
+    expect(logText()).not.toContain("Importing again");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("I-4: an Apply refused with E_WORKSHOP_OPTIMIZED offers the restore in Settings", async () => {
+    mockPack({
+      state: { ...installedState, legacyWorkshopPath: LEGACY },
+      update: upToDate,
+      overrides: {
+        apply_optimizations: () => Promise.reject(nativeError("E_WORKSHOP_OPTIMIZED", "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then apply again.")),
+      },
+    });
+    render(<App />);
+    await openSettings();
+    expect(screen.queryByRole("button", { name: "Restore original game files on the old Workshop copy" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Apply Optimization failed: The Steam Workshop copy still has optimizations applied");
+    expect(screen.getByRole("alert").textContent).not.toContain("E_WORKSHOP_OPTIMIZED");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" })).toBeEnabled());
+  });
+
+  it("I-5/M-1: only E_CANCELLED is a cancel; the old uncoded cancel text and a failure racing Cancel both alert", async () => {
+    const sync = deferred<unknown>();
+    mockPack({ state: installedState, update: behind, overrides: { sync_pack: () => sync.promise, cancel_sync: () => Promise.resolve(undefined) } });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await act(async () => sync.reject(nativeError("E_PACK_INTEGRITY", "Pack verification failed: bad signature")));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Update failed: Pack verification failed: bad signature");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Cancelling…" })).not.toBeInTheDocument();
+
+    // Wording no longer matters: the uncoded legacy text is an ordinary failure.
+    invokeMock.mockImplementationOnce(() => Promise.reject("Operation cancelled; no files were changed"));
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Update failed: Operation cancelled; no files were changed"));
+  });
+
+  it("M-3: a cancelled update logs launcher wording, not the native 'no files were changed'", async () => {
+    const sync = deferred<unknown>();
+    mockPack({ state: installedState, update: behind, overrides: { sync_pack: () => sync.promise, cancel_sync: () => Promise.resolve(undefined) } });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await act(async () => sync.reject(NATIVE_CANCELLED));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    expect(logText()).toContain("Update cancelled. Files downloaded so far are kept; Update again to finish before playing.");
+    expect(logText()).not.toContain("no files were changed");
+  });
+
+  it("I-6: a failed reload after an install leaves a recoverable state with a main-panel Refresh and an alert", async () => {
+    let broken = false;
+    mockPack({
+      overrides: {
+        get_install_state: () => broken ? Promise.reject(nativeError("E_PACK_INTEGRITY", "installed.json is corrupt")) : Promise.resolve(firstRunState),
+        sync_pack: () => { broken = true; return Promise.resolve({ release: "r42", downloadedBytes: 1, files: 1 }); },
+      },
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not read the modpack install: installed.json is corrupt");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByText("The launcher could not read the modpack install. Click Refresh to try again.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Updating..." })).not.toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    const refresh = screen.getByRole("button", { name: "Refresh" });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    broken = false;
+    fireEvent.click(refresh);
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(callsOf("get_install_state").length).toBeGreaterThanOrEqual(3);
+  });
+
+  const repairUpdate = { ...upToDate, needsRepair: true } as const;
+
+  it("needsRepair: shows Repair, runs verify_pack with exact IPC, then Play", async () => {
+    mockPack({ state: installedState, update: repairUpdate });
+    render(<App />);
+    expect(await screen.findByText("Delete Data or Delete Everything removed modpack files. Click Repair to restore them before playing.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Play" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Repair" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(callsOf("verify_pack")).toStrictEqual([["verify_pack"]]);
+    expect(callsOf("sync_pack")).toHaveLength(0);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("M-7: an interrupted update offline disables Update and asks for a connection", async () => {
+    mockPack({ state: { ...installedState, inProgress: true }, update: offlineUpdate });
+    render(<App />);
+    expect(await screen.findByText("The last modpack update did not finish and the update server is unreachable. Check your connection, then click Refresh.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Update" })).toBeDisabled();
+  });
+
+  it("needsRepair offline: Repair is disabled and the message asks for a connection", async () => {
+    mockPack({ state: installedState, update: { ...offlineUpdate, needsRepair: true } });
+    render(<App />);
+    expect(await screen.findByText(/Repair needs the update server/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Repair" })).toBeDisabled();
+  });
+
+  it("needsRepair: a successful Delete Data re-checks and offers Repair; a refused Play does too", async () => {
+    let update: Record<string, unknown> = upToDate;
+    mockPack({
+      state: installedState,
+      update: upToDate,
+      overrides: {
+        check_pack_update: () => Promise.resolve(update),
+        delete_data: () => { update = repairUpdate; return Promise.resolve({ removed: 3 }); },
+      },
+    });
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Delete Data" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled());
+    expect(callsOf("delete_data")).toStrictEqual([["delete_data", { workshopPath: ROOT }]]);
+    expect(logText()).toContain("Delete Data completed. Removed 3 items.");
+    fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
+
+    // Native refuses Play with E_NEEDS_REPAIR (e.g. another window deleted): the re-check offers Repair.
+    update = upToDate;
+    fireEvent.click(screen.getByRole("button", { name: "Repair" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "play") { update = repairUpdate; return Promise.reject(nativeError("E_NEEDS_REPAIR", "Delete Data or Delete Everything removed modpack files. Repair the modpack (Verify files) before playing.")); }
+      if (command === "check_pack_update") return Promise.resolve(update);
+      if (command === "get_install_state") return Promise.resolve(installedState);
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
+      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      return Promise.resolve(undefined);
+    });
+    await clickPlay();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Play error: Delete Data or Delete Everything removed modpack files.");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled());
+  });
+
+  it("M-2: Change folder stays available while nothing is installed, and Install stores the newly picked folder", async () => {
+    let refuse = true;
+    mockPack({
+      overrides: {
+        sync_pack: () => refuse ? Promise.reject(nativeError("E_OFFLINE", "Could not download the pack: connection refused")) : undefined,
+      },
+    });
+    openMock.mockReset();
+    openMock.mockResolvedValue("E:\\Games\\13thPandemic");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Install failed: Could not download the pack: connection refused");
+    // The root is stored, nothing is installed: the chooser stays and shows the stored folder.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Change folder" })).toBeEnabled());
+    expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue(DEFAULT_ROOT);
+    // Retrying with the same folder does not choose again.
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(callsOf("sync_pack")).toHaveLength(2));
+    expect(callsOf("choose_install_root")).toHaveLength(1);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Change folder" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Change folder" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue("E:\\Games\\13thPandemic"));
+    refuse = false;
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(callsOf("choose_install_root")).toStrictEqual([
+      ["choose_install_root", { path: DEFAULT_ROOT }],
+      ["choose_install_root", { path: "E:\\Games\\13thPandemic" }],
+    ]);
+    expect(screen.queryByRole("button", { name: "Change folder" })).not.toBeInTheDocument();
+  });
+
+  it("M-4: ignores a progress event that arrives after the command settled", async () => {
+    const sync = deferred<unknown>();
+    const reloadState = deferred<unknown>();
+    let reloading = false;
+    mockPack({
+      state: installedState,
+      update: behind,
+      overrides: {
+        sync_pack: () => { const promise = sync.promise; reloading = true; return promise; },
+        get_install_state: () => reloading ? reloadState.promise : Promise.resolve(installedState),
+      },
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    await screen.findByRole("progressbar");
+    await act(async () => sync.resolve({ release: "r43", downloadedBytes: 1, files: 1 }));
+    await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
+    // The throttle's trailing event, during the reload.
+    emitProgress({ phase: "done", doneBytes: 10, totalBytes: 10, doneFiles: 1, totalFiles: 1 });
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+    await act(async () => reloadState.resolve(installedState));
+  });
+
+  it("M-5: percent is floored and small download sizes are shown in KB", async () => {
+    const sync = deferred<unknown>();
+    mockPack({ state: installedState, update: { ...behind, downloadBytes: 12_300 }, overrides: { sync_pack: () => sync.promise } });
+    render(<App />);
+    expect(await screen.findByText("Download size: about 13 KB")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    const bar = await screen.findByRole("progressbar");
+    emitProgress({ phase: "downloading", doneBytes: 995, totalBytes: 1000, doneFiles: 0, totalFiles: 0 });
+    expect(bar).toHaveAttribute("aria-valuenow", "99");
+    expect(screen.getByText("Downloading · 1 KB of 1 KB")).toBeInTheDocument();
+    await act(async () => sync.resolve({ release: "r43", downloadedBytes: 1000, files: 1 }));
+  });
+
+  it("M-7: Install is disabled offline before the first install; Verify files is disabled offline and on a rolled-back channel", async () => {
+    mockPack({ update: { ...offlineUpdate, installedRelease: null } });
+    const { unmount } = render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Install" })).toBeDisabled();
+    unmount();
+
+    mockPack({ state: installedState, update: offlineUpdate });
+    const offline = render(<App />);
+    await openSettings();
+    expect(screen.getByRole("button", { name: "Verify files" })).toBeDisabled();
+    expect(screen.getByText("Verify files needs the update server. Check your connection, then Refresh.")).toBeInTheDocument();
+    offline.unmount();
+
+    mockPack({ state: installedState, update: { channelRelease: "r41", installedRelease: "r42", upToDate: false, offline: false, downloadBytes: 0, channelOlder: true } });
+    render(<App />);
+    await openSettings();
+    expect(screen.getByRole("button", { name: "Verify files" })).toBeDisabled();
+    expect(screen.getByText(/older than the installed one/)).toBeInTheDocument();
   });
 
   it("offline with a complete install keeps Play available with a warning and no alert", async () => {

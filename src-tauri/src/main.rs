@@ -7,6 +7,7 @@ mod discovery;
 mod distribution;
 mod error;
 mod install;
+mod ipc_error;
 mod launch;
 mod lock;
 mod maintenance;
@@ -30,6 +31,7 @@ use discovery::DetectResp;
 use install::{
     progress::Throttle, root::ForbiddenRoots, ImportResult, InstallState, PackUpdate, SyncResult,
 };
+use ipc_error::{CommandError, CommandResult, ErrorCode};
 use optimization::{ApplyResult, OptimizationStatus, RestoreResult};
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -40,58 +42,57 @@ fn auto_detect(workshop_id: String) -> DetectResp {
 }
 
 #[tauri::command]
-fn open_workshop(workshop_id: String) -> Result<(), String> {
-    let uri = discovery::workshop_uri(&workshop_id).map_err(|error| error.to_string())?;
-    open::that(uri).map_err(|error| error.to_string())
+fn open_workshop(workshop_id: String) -> CommandResult<()> {
+    let uri = discovery::workshop_uri(&workshop_id)?;
+    open::that(uri).map_err(|error| CommandError::new(ErrorCode::LaunchFailed, error.to_string()))
 }
 
 #[tauri::command]
-fn open_path(app_handle: tauri::AppHandle, path: String) -> Result<(), String> {
-    let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+fn open_path(app_handle: tauri::AppHandle, path: String) -> CommandResult<()> {
+    let config = settings::config_root(&app_handle)?;
     let trusted = roots::trusted_open_path(&config, &path)?;
-    open::that(trusted).map_err(|error| error.to_string())
+    open::that(trusted)
+        .map_err(|error| CommandError::new(ErrorCode::LaunchFailed, error.to_string()))
 }
 
 #[tauri::command]
-fn resolve_game_root() -> Result<String, String> {
+fn resolve_game_root() -> CommandResult<String> {
     roots::game_root()
         .map(|path| path.to_string_lossy().to_string())
-        .ok_or_else(|| "Project Zomboid install not found".to_owned())
+        .ok_or_else(|| CommandError::new(ErrorCode::NotFound, "Project Zomboid install not found"))
 }
 
+/// Runs a command body on the blocking pool. Every command error leaves through
+/// [`CommandError`], so the UI always receives `[E_CODE] message` (see `ipc_error`).
 async fn native_task<T: Send + 'static>(
-    action: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
+    action: impl FnOnce() -> CommandResult<T> + Send + 'static,
+) -> CommandResult<T> {
     tauri::async_runtime::spawn_blocking(action)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(CommandError::internal)?
 }
 
 #[tauri::command]
 async fn apply_optimizations(
     app_handle: tauri::AppHandle,
     workshop_path: String,
-) -> Result<ApplyResult, String> {
+) -> CommandResult<ApplyResult> {
     native_task(move || {
-        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle)?;
         let pack = roots::trusted_pack_root(&config, &workshop_path)?;
         // Held for the whole Apply (lock order: Workshop copy, then install root).
         let _workshop = install::ensure_workshop_unoptimized(
             roots::detected_workshop().as_deref(),
             pack.root(),
             install::WORKSHOP_OPTIMIZED_APPLY,
-        )
-        .map_err(|error| error.to_string())?;
-        let maintenance =
-            lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
-        let preferences =
-            settings::read_at(&config, pack.root()).map_err(|error| error.to_string())?;
-        optimization::apply_archive_locked(
+        )?;
+        let maintenance = lock::acquire_maintenance_lock(pack.root())?;
+        let preferences = settings::read_at(&config, pack.root())?;
+        Ok(optimization::apply_archive_locked(
             &maintenance,
             &roots::discovered_game_root()?,
             preferences.allocation_gb,
-        )
-        .map_err(|error| error.to_string())
+        )?)
     })
     .await
 }
@@ -100,13 +101,12 @@ async fn apply_optimizations(
 async fn get_launcher_settings(
     app_handle: tauri::AppHandle,
     workshop_path: String,
-) -> Result<settings::LauncherSettings, String> {
+) -> CommandResult<settings::LauncherSettings> {
     native_task(move || {
-        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle)?;
         let pack = roots::trusted_pack_root(&config, &workshop_path)?;
-        let _maintenance =
-            lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
-        settings::read_for_workshop(&config, pack.root()).map_err(|error| error.to_string())
+        let _maintenance = lock::acquire_maintenance_lock(pack.root())?;
+        Ok(settings::read_for_workshop(&config, pack.root())?)
     })
     .await
 }
@@ -117,23 +117,20 @@ async fn set_launcher_settings(
     workshop_path: String,
     use_agent: bool,
     allocation_gb: Option<u32>,
-) -> Result<settings::LauncherSettings, String> {
+) -> CommandResult<settings::LauncherSettings> {
     native_task(move || {
-        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle)?;
         let pack = roots::trusted_pack_root(&config, &workshop_path)?;
-        let maintenance =
-            lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
-        lock::ensure_no_interrupted_delete_locked(&maintenance)
-            .map_err(|error| error.to_string())?;
-        settings::save_for_workshop(
+        let maintenance = lock::acquire_maintenance_lock(pack.root())?;
+        lock::ensure_no_interrupted_delete_locked(&maintenance)?;
+        Ok(settings::save_for_workshop(
             &config,
             pack.root(),
             settings::LauncherSettings {
                 use_agent,
                 allocation_gb,
             },
-        )
-        .map_err(|error| error.to_string())
+        )?)
     })
     .await
 }
@@ -142,9 +139,9 @@ async fn set_launcher_settings(
 async fn get_optimization_status(
     app_handle: tauri::AppHandle,
     workshop_path: String,
-) -> Result<OptimizationStatus, String> {
+) -> CommandResult<OptimizationStatus> {
     native_task(move || {
-        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle)?;
         let default_root = default_install_root(&app_handle)?;
         let workshop = roots::detected_workshop();
         // The legacy Workshop copy is accepted too, so the migration UI can see whether it
@@ -157,16 +154,13 @@ async fn get_optimization_status(
             },
             &workshop_path,
         )?;
-        let maintenance =
-            lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
-        let preferences =
-            settings::read_at(&config, pack.root()).map_err(|error| error.to_string())?;
-        optimization::archive_status_locked(
+        let maintenance = lock::acquire_maintenance_lock(pack.root())?;
+        let preferences = settings::read_at(&config, pack.root())?;
+        Ok(optimization::archive_status_locked(
             &maintenance,
             &roots::discovered_game_root()?,
             preferences.allocation_gb,
-        )
-        .map_err(|error| error.to_string())
+        )?)
     })
     .await
 }
@@ -175,7 +169,7 @@ async fn get_optimization_status(
 async fn restore_optimizations(
     app_handle: tauri::AppHandle,
     workshop_path: String,
-) -> Result<RestoreResult, String> {
+) -> CommandResult<RestoreResult> {
     let confirmed = require_confirmation(
         &app_handle,
         "Restore Original Files",
@@ -183,7 +177,7 @@ async fn restore_optimizations(
     )
     .await?;
     native_task(move || {
-        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle)?;
         let default_root = default_install_root(&app_handle)?;
         let workshop = roots::detected_workshop();
         let anchors = roots::Anchors {
@@ -191,7 +185,11 @@ async fn restore_optimizations(
             default_root: &default_root,
             workshop: workshop.as_deref(),
         };
-        maintenance::restore_optimizations_at_path(&confirmed, &anchors, &workshop_path)
+        Ok(maintenance::restore_optimizations_at_path(
+            &confirmed,
+            &anchors,
+            &workshop_path,
+        )?)
     })
     .await
 }
@@ -200,7 +198,7 @@ async fn restore_optimizations(
 async fn delete_data(
     app_handle: tauri::AppHandle,
     workshop_path: String,
-) -> Result<CleanupResult, String> {
+) -> CommandResult<CleanupResult> {
     let confirmed = require_confirmation(
         &app_handle,
         "Delete Data",
@@ -208,7 +206,7 @@ async fn delete_data(
     )
     .await?;
     native_task(move || {
-        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle)?;
         let default_root = default_install_root(&app_handle)?;
         // Never the Workshop copy: the Delete commands would clear the saves it carries.
         let anchors = roots::Anchors {
@@ -216,7 +214,11 @@ async fn delete_data(
             default_root: &default_root,
             workshop: None,
         };
-        maintenance::delete_data_at_path(&confirmed, &anchors, &workshop_path)
+        Ok(maintenance::delete_data_at_path(
+            &confirmed,
+            &anchors,
+            &workshop_path,
+        )?)
     })
     .await
 }
@@ -225,7 +227,7 @@ async fn delete_data(
 async fn delete_everything(
     app_handle: tauri::AppHandle,
     workshop_path: String,
-) -> Result<CleanupResult, String> {
+) -> CommandResult<CleanupResult> {
     let confirmed = require_confirmation(
         &app_handle,
         "Delete Everything",
@@ -233,7 +235,7 @@ async fn delete_everything(
     )
     .await?;
     native_task(move || {
-        let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let config = settings::config_root(&app_handle)?;
         let default_root = default_install_root(&app_handle)?;
         // Never the Workshop copy: the Delete commands would clear the saves it carries.
         let anchors = roots::Anchors {
@@ -241,7 +243,11 @@ async fn delete_everything(
             default_root: &default_root,
             workshop: None,
         };
-        maintenance::delete_everything_at_path(&confirmed, &anchors, &workshop_path)
+        Ok(maintenance::delete_everything_at_path(
+            &confirmed,
+            &anchors,
+            &workshop_path,
+        )?)
     })
     .await
 }
@@ -251,7 +257,7 @@ async fn require_confirmation(
     app_handle: &tauri::AppHandle,
     title: &str,
     message: &str,
-) -> Result<maintenance::Confirmed, String> {
+) -> CommandResult<maintenance::Confirmed> {
     let app_handle = app_handle.clone();
     let title = title.to_owned();
     let message = message.to_owned();
@@ -268,8 +274,10 @@ async fn require_confirmation(
             .blocking_show()
     })
     .await
-    .map_err(|error| format!("Failed to show native confirmation: {error}"))?;
-    maintenance::confirm(answer).map_err(|error| error.to_string())
+    .map_err(|error| {
+        CommandError::internal(format!("Failed to show native confirmation: {error}"))
+    })?;
+    Ok(maintenance::confirm(answer)?)
 }
 
 #[tauri::command]
@@ -278,27 +286,25 @@ async fn play(
     appid: String,
     workshop_id: String,
     workshop_path: String,
-) -> Result<(), String> {
+) -> CommandResult<()> {
     native_task(move || launch::play(app_handle, &appid, &workshop_id, &workshop_path)).await
 }
 
-fn config_dir(app_handle: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    settings::config_root(app_handle).map_err(|error| error.to_string())
+fn config_dir(app_handle: &tauri::AppHandle) -> CommandResult<std::path::PathBuf> {
+    Ok(settings::config_root(app_handle)?)
 }
 
 /// `%LOCALAPPDATA%\13thPandemic` on Windows (Tauri's local data directory elsewhere).
-fn default_install_root(app_handle: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+fn default_install_root(app_handle: &tauri::AppHandle) -> CommandResult<std::path::PathBuf> {
     app_handle
         .path()
         .local_data_dir()
         .map(|base| base.join("13thPandemic"))
-        .map_err(|error| error.to_string())
+        .map_err(CommandError::internal)
 }
 
-fn sync_config() -> Result<sync::SyncConfig, String> {
-    distribution::load()
-        .and_then(|distribution| distribution.sync_config())
-        .map_err(|error| error.to_string())
+fn sync_config() -> CommandResult<sync::SyncConfig> {
+    Ok(distribution::load().and_then(|distribution| distribution.sync_config())?)
 }
 
 fn progress_emitter(
@@ -311,14 +317,13 @@ fn progress_emitter(
 }
 
 #[tauri::command]
-async fn get_install_state(app_handle: tauri::AppHandle) -> Result<InstallState, String> {
+async fn get_install_state(app_handle: tauri::AppHandle) -> CommandResult<InstallState> {
     native_task(move || {
-        install::install_state(
+        Ok(install::install_state(
             &config_dir(&app_handle)?,
             &default_install_root(&app_handle)?,
             roots::detected_workshop().as_deref(),
-        )
-        .map_err(|error| error.to_string())
+        )?)
     })
     .await
 }
@@ -327,30 +332,29 @@ async fn get_install_state(app_handle: tauri::AppHandle) -> Result<InstallState,
 async fn choose_install_root(
     app_handle: tauri::AppHandle,
     path: String,
-) -> Result<InstallState, String> {
+) -> CommandResult<InstallState> {
     native_task(move || {
-        install::choose_install_root(
+        Ok(install::choose_install_root(
             install::slot(),
             &config_dir(&app_handle)?,
             std::path::Path::new(&path),
             &ForbiddenRoots::detect(),
             &default_install_root(&app_handle)?,
             roots::detected_workshop().as_deref(),
-        )
-        .map_err(|error| error.to_string())
+        )?)
     })
     .await
 }
 
 #[tauri::command]
-async fn check_pack_update(app_handle: tauri::AppHandle) -> Result<PackUpdate, String> {
+async fn check_pack_update(app_handle: tauri::AppHandle) -> CommandResult<PackUpdate> {
     native_task(move || {
-        let distribution = distribution::load().map_err(|error| error.to_string())?;
-        let config = distribution
-            .quick_check_config(install::CHECK_TIMEOUT)
-            .map_err(|error| error.to_string())?;
-        install::check_pack_update(&config_dir(&app_handle)?, &config)
-            .map_err(|error| error.to_string())
+        let distribution = distribution::load()?;
+        let config = distribution.quick_check_config(install::CHECK_TIMEOUT)?;
+        Ok(install::check_pack_update(
+            &config_dir(&app_handle)?,
+            &config,
+        )?)
     })
     .await
 }
@@ -358,7 +362,7 @@ async fn check_pack_update(app_handle: tauri::AppHandle) -> Result<PackUpdate, S
 async fn run_sync_command(
     app_handle: tauri::AppHandle,
     mode: sync::SyncMode,
-) -> Result<SyncResult, String> {
+) -> CommandResult<SyncResult> {
     native_task(move || {
         let progress = progress_emitter(&app_handle);
         let result = install::run_sync(
@@ -370,18 +374,18 @@ async fn run_sync_command(
             &progress,
         );
         progress.finish();
-        result.map_err(|error| error.to_string())
+        Ok(result?)
     })
     .await
 }
 
 #[tauri::command]
-async fn sync_pack(app_handle: tauri::AppHandle) -> Result<SyncResult, String> {
+async fn sync_pack(app_handle: tauri::AppHandle) -> CommandResult<SyncResult> {
     run_sync_command(app_handle, sync::SyncMode::Normal).await
 }
 
 #[tauri::command]
-async fn verify_pack(app_handle: tauri::AppHandle) -> Result<SyncResult, String> {
+async fn verify_pack(app_handle: tauri::AppHandle) -> CommandResult<SyncResult> {
     run_sync_command(app_handle, sync::SyncMode::Verify).await
 }
 
@@ -391,7 +395,7 @@ fn cancel_sync() {
 }
 
 #[tauri::command]
-async fn import_workshop(app_handle: tauri::AppHandle) -> Result<ImportResult, String> {
+async fn import_workshop(app_handle: tauri::AppHandle) -> CommandResult<ImportResult> {
     native_task(move || {
         let progress = progress_emitter(&app_handle);
         let result = install::run_import(
@@ -402,7 +406,7 @@ async fn import_workshop(app_handle: tauri::AppHandle) -> Result<ImportResult, S
             &|event| progress.report(event),
         );
         progress.finish();
-        result.map_err(|error| error.to_string())
+        Ok(result?)
     })
     .await
 }

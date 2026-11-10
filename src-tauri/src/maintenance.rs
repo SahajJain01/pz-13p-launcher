@@ -11,7 +11,7 @@ use crate::{
     error::{BackendError, BackendResult},
     lock::{self, DeleteEverythingPhase, DeleteEverythingState, MaintenanceLock},
     optimization::{self, RestoreResult},
-    paths, roots,
+    paths, roots, sync,
 };
 
 const GAME_ROOT_MISSING: &str = "Could not locate ProjectZomboid install directory";
@@ -61,34 +61,29 @@ pub(crate) fn restore_optimizations_at_path(
     _confirmed: &Confirmed,
     anchors: &roots::Anchors<'_>,
     workshop_path: &str,
-) -> Result<RestoreResult, String> {
+) -> BackendResult<RestoreResult> {
     // The legacy Workshop copy is accepted too (migration step 1: undo its optimizations).
     let pack = roots::trusted_maintenance_root(anchors, workshop_path)?;
-    let maintenance =
-        lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
-    lock::ensure_no_interrupted_delete_locked(&maintenance).map_err(|error| error.to_string())?;
-    if !optimization::recover_and_check_applied_locked(&maintenance)
-        .map_err(|error| error.to_string())?
-    {
+    let maintenance = lock::acquire_maintenance_lock(pack.root())?;
+    lock::ensure_no_interrupted_delete_locked(&maintenance)?;
+    if !optimization::recover_and_check_applied_locked(&maintenance)? {
         return Ok(RestoreResult {
             restored: false,
             files: 0,
         });
     }
     let game_root = roots::discovered_game_root()?;
-    let plan = optimization::prepare_restore_at_root_locked(&maintenance, &game_root)
-        .map_err(|error| error.to_string())?;
-    optimization::execute_restore_plan_locked(&maintenance, plan).map_err(|error| error.to_string())
+    let plan = optimization::prepare_restore_at_root_locked(&maintenance, &game_root)?;
+    optimization::execute_restore_plan_locked(&maintenance, plan)
 }
 
 pub(crate) fn delete_data_at_path(
     confirmed: &Confirmed,
     anchors: &roots::Anchors<'_>,
     workshop_path: &str,
-) -> Result<CleanupResult, String> {
+) -> BackendResult<CleanupResult> {
     let pack = roots::trusted_cleanup_root(anchors, workshop_path)?;
     delete_data_resolving_game_root(confirmed, pack.root(), roots::game_root)
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -125,23 +120,24 @@ pub(crate) fn delete_data_resolving_game_root(
         })?;
         optimization::recover_pending_at_root_locked(&maintenance, &destination)?;
     }
-    cleanup::clear_data_root(
+    let result = cleanup::clear_data_root(
         &maintenance.pack().data_root(),
         CleanupMode::PreserveUserConfig,
-    )
+    )?;
+    // The Data folder holds modpack files too: Play refuses until Verify files repairs them.
+    sync::mark_needs_repair_locked(maintenance.pack())?;
+    Ok(result)
 }
 
 pub(crate) fn delete_everything_at_path(
     _confirmed: &Confirmed,
     anchors: &roots::Anchors<'_>,
     workshop_path: &str,
-) -> Result<CleanupResult, String> {
+) -> BackendResult<CleanupResult> {
     // Never the Steam Workshop copy: its Data folder holds the saves the import carries over.
     let pack = roots::trusted_cleanup_root(anchors, workshop_path)?;
-    let maintenance =
-        lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
+    let maintenance = lock::acquire_maintenance_lock(pack.root())?;
     delete_everything_locked_with_hook(&maintenance, roots::game_root, || Ok(()))
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -227,6 +223,7 @@ fn delete_everything_locked_with_hook(
         optimization::execute_restore_plan_locked(maintenance, plan)?;
     }
     lock::finish_delete_everything(maintenance.pack())?;
+    sync::mark_needs_repair_locked(maintenance.pack())?;
     Ok(CleanupResult {
         removed: state.removed(),
     })
