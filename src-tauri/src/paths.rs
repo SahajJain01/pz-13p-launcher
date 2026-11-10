@@ -84,16 +84,31 @@ pub(crate) fn canonical_directory(path: &Path) -> BackendResult<PathBuf> {
     Ok(canonical)
 }
 
+/// Rejects `path` and every descendant that is a symlink, junction or reparse point.
+///
+/// The walk is iterative (heap-allocated work list) so arbitrarily deep Data trees cannot
+/// overflow the stack of the blocking worker thread (NS-14).
 pub(crate) fn reject_reparse_tree(path: &Path) -> BackendResult<()> {
     reject_reparse(path)?;
     let metadata = fs::metadata(path).map_err(|error| BackendError::io("inspect", path, error))?;
-    if metadata.is_dir() {
-        let entries =
-            fs::read_dir(path).map_err(|error| BackendError::io("scan directory", path, error))?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory)
+            .map_err(|error| BackendError::io("scan directory", &directory, error))?;
         for entry in entries {
-            let entry =
-                entry.map_err(|error| BackendError::io("scan directory entry", path, error))?;
-            reject_reparse_tree(&entry.path())?;
+            let entry = entry
+                .map_err(|error| BackendError::io("scan directory entry", &directory, error))?;
+            let entry_path = entry.path();
+            reject_reparse(&entry_path)?;
+            let file_type = entry
+                .file_type()
+                .map_err(|error| BackendError::io("inspect", &entry_path, error))?;
+            if file_type.is_dir() {
+                pending.push(entry_path);
+            }
         }
     }
     Ok(())
@@ -134,6 +149,33 @@ pub(crate) fn identities_match(left: &str, right: &str) -> bool {
     }
 }
 
+/// True when one canonical root contains (or equals) the other, compared component by
+/// component with the same case rules as [`identities_match`].
+pub(crate) fn roots_overlap(left: &Path, right: &Path) -> bool {
+    fn contains(outer: &Path, inner: &Path) -> bool {
+        let mut inner = inner.components();
+        outer.components().all(|component| {
+            inner.next().is_some_and(|other| {
+                identities_match(
+                    &component.as_os_str().to_string_lossy(),
+                    &other.as_os_str().to_string_lossy(),
+                )
+            })
+        })
+    }
+    contains(left, right) || contains(right, left)
+}
+
+/// Checks that every existing component of `target` below `root` is a plain directory or
+/// file and that the deepest existing ancestor resolves inside `root`.
+///
+/// Residual risk (NS-5): callers use an "ensure -> act -> ensure" pattern around path-based
+/// mutations (`create_dir_all`, `rename`, `remove_file`, `remove_dir_all`, and
+/// `open_write_no_reparse`'s `create`). A local attacker who swaps a component for a
+/// junction between the first check and the operation is detected by the second check,
+/// but the operation itself may already have touched the redirected location (for example
+/// creating an empty file). Closing this window needs handle-relative operations
+/// (`cap-std` `Dir` or `NtCreateFile` with `RootDirectory`) for the Game root.
 pub(crate) fn ensure_existing_components_safe(root: &Path, target: &Path) -> BackendResult<()> {
     let relative = target.strip_prefix(root).map_err(|_| {
         BackendError::InvalidPath(format!("{} escapes {}", target.display(), root.display()))
@@ -157,10 +199,19 @@ pub(crate) fn ensure_existing_components_safe(root: &Path, target: &Path) -> Bac
     let canonical_root = fs::canonicalize(root)
         .map_err(|error| BackendError::io("canonicalize trusted root", root, error))?;
     let mut existing = target;
-    while fs::symlink_metadata(existing).is_err() {
-        existing = existing.parent().ok_or_else(|| {
-            BackendError::InvalidPath(format!("{} has no trusted ancestor", target.display()))
-        })?;
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or_else(|| {
+                    BackendError::InvalidPath(format!(
+                        "{} has no trusted ancestor",
+                        target.display()
+                    ))
+                })?;
+            }
+            Err(error) => return Err(BackendError::io("inspect", existing, error)),
+        }
     }
     let canonical_existing = fs::canonicalize(existing)
         .map_err(|error| BackendError::io("canonicalize mutation ancestor", existing, error))?;
@@ -175,13 +226,21 @@ pub(crate) fn ensure_existing_components_safe(root: &Path, target: &Path) -> Bac
 }
 
 pub(crate) fn open_read_no_reparse(root: &Path, path: &Path) -> BackendResult<File> {
+    open_read_no_reparse_for(root, path, "open source file")
+}
+
+pub(crate) fn open_read_no_reparse_for(
+    root: &Path,
+    path: &Path,
+    operation: &'static str,
+) -> BackendResult<File> {
     ensure_existing_components_safe(root, path)?;
     let mut options = OpenOptions::new();
     options.read(true);
     set_open_reparse_point(&mut options);
     let file = options
         .open(path)
-        .map_err(|error| BackendError::io("open source file", path, error))?;
+        .map_err(|error| BackendError::io(operation, path, error))?;
     reject_open_handle_reparse(&file, path)?;
     ensure_existing_components_safe(root, path)?;
     Ok(file)
@@ -214,16 +273,16 @@ pub(crate) fn open_write_no_reparse(
 }
 
 #[cfg(windows)]
-fn set_open_reparse_point(options: &mut OpenOptions) {
+pub(crate) fn set_open_reparse_point(options: &mut OpenOptions) {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
 }
 
 #[cfg(not(windows))]
-const fn set_open_reparse_point(_options: &mut OpenOptions) {}
+pub(crate) const fn set_open_reparse_point(_options: &mut OpenOptions) {}
 
-fn reject_open_handle_reparse(file: &File, path: &Path) -> BackendResult<()> {
+pub(crate) fn reject_open_handle_reparse(file: &File, path: &Path) -> BackendResult<()> {
     let metadata = file
         .metadata()
         .map_err(|error| BackendError::io("inspect open file", path, error))?;

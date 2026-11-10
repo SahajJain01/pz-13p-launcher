@@ -447,3 +447,65 @@ fn archive_apply_and_delete_everything_preserve_top_level_archive_for_reapply() 
     assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
     assert!(apply(12).unwrap().applied);
 }
+
+// NS-11: preference and archive failures keep their own labels instead of "Unsafe path".
+#[test]
+fn preference_and_archive_errors_are_labelled_by_kind() {
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("launcher-settings.json"), b"broken").unwrap();
+    let settings_error = settings::read_at(&config, temp.path()).unwrap_err();
+    assert!(
+        settings_error
+            .to_string()
+            .starts_with("Invalid launcher settings: Invalid preferences"),
+        "{settings_error}"
+    );
+    let unavailable = settings::save_at(
+        &temp.path().join("other-config"),
+        temp.path(),
+        settings::LauncherSettings {
+            use_agent: false,
+            allocation_gb: Some(8),
+        },
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        unavailable,
+        crate::error::BackendError::InvalidSettings(_)
+    ));
+
+    let workshop = temp.path().join("workshop");
+    zip_fixture(&workshop, &[]);
+    fs::write(archive::source_path(&workshop), b"truncated zip").unwrap();
+    let archive_error = archive::Bundle::open(&workshop).err().unwrap();
+    assert!(
+        archive_error
+            .to_string()
+            .starts_with("Invalid optimization archive: Launcher.xml"),
+        "{archive_error}"
+    );
+}
+
+#[test]
+fn contended_preferences_lock_reports_busy() {
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(config.join("launcher-settings.lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    assert!(matches!(
+        settings::read_at(&config, temp.path()),
+        Err(crate::error::BackendError::MaintenanceBusy)
+    ));
+    drop(held);
+    assert!(settings::read_at(&config, temp.path()).is_ok());
+}

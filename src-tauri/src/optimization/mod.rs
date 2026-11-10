@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::{
     cleanup,
     error::{BackendError, BackendResult},
-    paths::{canonical_directory, identities_match, root_identity},
+    paths::{canonical_directory, identities_match, root_identity, roots_overlap},
 };
 
 #[cfg(test)]
@@ -19,7 +19,7 @@ use crate::paths::optimization_source_root;
 
 #[cfg(test)]
 pub(crate) use lock::ensure_process_names_allow_maintenance;
-pub(crate) use lock::MaintenanceLock;
+pub(crate) use lock::{process_snapshot, MaintenanceLock};
 pub(crate) use model::StatusKind;
 pub(crate) use model::{ApplyResult, OptimizationStatus, RestoreResult};
 use model::{ArchiveIdentity, EntryState, Manifest, ManifestEntry, MANIFEST_VERSION};
@@ -50,7 +50,7 @@ pub(crate) fn apply_archive_locked(
 ) -> BackendResult<ApplyResult> {
     ensure_no_interrupted_delete_locked(maintenance)?;
     let allocation = allocation.ok_or_else(|| {
-        BackendError::InvalidPath("Choose a RAM allocation before Apply Optimization".into())
+        BackendError::InvalidSettings("Choose a RAM allocation before Apply Optimization".into())
     })?;
     let bundle = crate::archive::Bundle::open(maintenance.workshop())?;
     let staged = bundle.stage(allocation)?;
@@ -77,6 +77,7 @@ fn apply_from_source_locked(
 ) -> BackendResult<ApplyResult> {
     let workshop = maintenance.workshop();
     let destination = canonical_directory(destination)?;
+    ensure_roots_disjoint(workshop, &destination)?;
     recover_pending(workshop, &destination)?;
     let sources = inventory::inventory(source)?;
     let destination_identity = root_identity(&destination)?;
@@ -172,6 +173,7 @@ pub(crate) fn recover_pending_at_root_locked(
     destination: &Path,
 ) -> BackendResult<u64> {
     let destination = canonical_directory(destination)?;
+    ensure_roots_disjoint(maintenance.workshop(), &destination)?;
     recover_pending(maintenance.workshop(), &destination)
 }
 
@@ -191,6 +193,7 @@ pub(crate) fn optimization_status_at_root_locked(
 ) -> BackendResult<OptimizationStatus> {
     let workshop = maintenance.workshop();
     let destination = canonical_directory(destination)?;
+    ensure_roots_disjoint(workshop, &destination)?;
     recover_pending(workshop, &destination)?;
     let Some(manifest) = store::read_manifest(workshop)? else {
         return Ok(not_applied_status());
@@ -224,11 +227,7 @@ pub(crate) fn archive_status_locked(
     ensure_no_interrupted_delete_locked(maintenance)?;
     let workshop = maintenance.workshop();
     let destination = canonical_directory(destination)?;
-    if destination.starts_with(workshop) || workshop.starts_with(&destination) {
-        return Err(BackendError::InvalidPath(
-            "Game and Workshop roots must not overlap".into(),
-        ));
-    }
+    ensure_roots_disjoint(workshop, &destination)?;
     recover_pending(workshop, &destination)?;
     let bundle = match crate::archive::Bundle::open(workshop) {
         Ok(bundle) => Some(bundle),
@@ -282,6 +281,7 @@ pub(crate) fn prepare_restore_at_root_locked(
 ) -> BackendResult<RestorePlan> {
     let workshop = maintenance.workshop();
     let destination = canonical_directory(destination)?;
+    ensure_roots_disjoint(workshop, &destination)?;
     if store::resume_cleanup(workshop)? {
         return Ok(RestorePlan {
             workshop: workshop.to_path_buf(),
@@ -389,6 +389,19 @@ fn combine_cleanup_error<T>(error: BackendError, cleanup: BackendResult<()>) -> 
         Err(cleanup_error) => Err(BackendError::InvalidManifest(format!(
             "{error}; state cleanup also failed: {cleanup_error}"
         ))),
+    }
+}
+
+/// Apply, restore, pending recovery and status all refuse a Game root that contains or is
+/// contained by the Workshop root, so Apply can never overwrite launcher state (NS-10/AR-5).
+/// Both inputs must already be canonical.
+fn ensure_roots_disjoint(workshop: &Path, destination: &Path) -> BackendResult<()> {
+    if roots_overlap(workshop, destination) {
+        Err(BackendError::InvalidPath(
+            "Game and Workshop roots must not overlap".into(),
+        ))
+    } else {
+        Ok(())
     }
 }
 

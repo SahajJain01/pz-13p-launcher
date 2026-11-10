@@ -50,15 +50,21 @@ fn with_file<T>(
     let root = paths::canonical_directory(root)?;
     let lock_path = root.join("launcher-settings.lock");
     paths::ensure_existing_components_safe(&root, &lock_path)?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    paths::set_open_reparse_point(&mut options);
+    let lock = options
         .open(&lock_path)
         .map_err(|error| BackendError::io("open config lock", &lock_path, error))?;
+    paths::reject_open_handle_reparse(&lock, &lock_path)?;
     paths::reject_reparse(&lock_path)?;
-    lock.try_lock().map_err(|_| BackendError::MaintenanceBusy)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(BackendError::MaintenanceBusy),
+        Err(fs::TryLockError::Error(error)) => {
+            return Err(BackendError::io("lock config state", &lock_path, error))
+        }
+    }
     let path = root.join("launcher-settings.json");
     paths::ensure_existing_components_safe(&root, &path)?;
     let mut settings = match fs::symlink_metadata(&path) {
@@ -69,7 +75,9 @@ fn with_file<T>(
         Err(error) => return Err(BackendError::io("inspect preferences", &path, error)),
         Ok(metadata) => {
             if !metadata.is_file() || metadata.len() > 1024 * 1024 {
-                return Err(BackendError::InvalidPath("Invalid preferences file".into()));
+                return Err(BackendError::InvalidSettings(
+                    "Invalid preferences file".into(),
+                ));
             }
             let mut data = Vec::new();
             paths::open_read_no_reparse(&root, &path)?
@@ -77,7 +85,7 @@ fn with_file<T>(
                 .read_to_end(&mut data)
                 .map_err(|error| BackendError::io("read preferences", &path, error))?;
             serde_json::from_slice::<SettingsFile>(&data).map_err(|error| {
-                BackendError::InvalidPath(format!("Invalid preferences: {error}"))
+                BackendError::InvalidSettings(format!("Invalid preferences: {error}"))
             })?
         }
     };
@@ -87,7 +95,7 @@ fn with_file<T>(
             .values()
             .any(|value| value.allocation_gb == Some(0))
     {
-        return Err(BackendError::InvalidPath(
+        return Err(BackendError::InvalidSettings(
             "Unsupported or invalid preferences".into(),
         ));
     }
@@ -100,7 +108,7 @@ fn persist(root: &Path, settings: &SettingsFile) -> BackendResult<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(root)
         .map_err(|error| BackendError::io("stage preferences", root, error))?;
     let bytes = serde_json::to_vec_pretty(settings)
-        .map_err(|error| BackendError::InvalidPath(error.to_string()))?;
+        .map_err(|error| BackendError::InvalidSettings(error.to_string()))?;
     temporary
         .write_all(&bytes)
         .and_then(|()| temporary.as_file().sync_all())
@@ -155,7 +163,7 @@ pub(crate) fn save_at(
         .allocation_gb
         .is_some_and(|gb| !available.contains(&gb))
     {
-        return Err(BackendError::InvalidPath(
+        return Err(BackendError::InvalidSettings(
             "Select an available RAM allocation".into(),
         ));
     }

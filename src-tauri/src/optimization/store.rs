@@ -209,7 +209,7 @@ pub(super) fn repair_publication(workshop: &Path) -> BackendResult<()> {
             return Ok(());
         }
         if pending_exists {
-            return remove_pending_state(workshop);
+            return discard_unowned_pending_state(workshop);
         }
         return Err(BackendError::InvalidManifest(
             "committed manifest ownership sidecar is missing".to_owned(),
@@ -243,6 +243,41 @@ pub(super) fn repair_publication(workshop: &Path) -> BackendResult<()> {
         ));
     }
     Ok(())
+}
+
+/// A published pending manifest whose owner sidecar (and its temporary) has vanished.
+///
+/// Apply commits the owner sidecar before it touches the Game folder, so this state means
+/// the sidecar was removed afterwards (antivirus, user, partial copy) and installed files
+/// may already have replaced originals that now exist only in the backup set. The pending
+/// manifest cannot be trusted for rollback without its proof, so fail closed and keep
+/// both the manifest and the backups (NS-1). Only when there is no backup to lose is the
+/// unverified state discarded, which also finishes an interrupted `remove_pending_state`
+/// (it deletes the backups first) and drops forged created-only manifests.
+fn discard_unowned_pending_state(workshop: &Path) -> BackendResult<()> {
+    if backups_present(workshop)? {
+        return Err(BackendError::InvalidManifest(
+            "pending manifest ownership sidecar is missing; optimization backups were kept for manual recovery"
+                .to_owned(),
+        ));
+    }
+    remove_pending_state(workshop)
+}
+
+fn backups_present(workshop: &Path) -> BackendResult<bool> {
+    let backups = optimization_backup_root(workshop);
+    ensure_existing_components_safe(workshop, &backups)?;
+    match fs::symlink_metadata(&backups) {
+        Ok(metadata) if metadata.is_dir() => {
+            let mut entries = fs::read_dir(&backups)
+                .map_err(|error| BackendError::io("scan optimization backups", &backups, error))?;
+            Ok(entries.next().is_some())
+        }
+        // Anything other than a plain directory is unexpected: keep it and fail closed.
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(BackendError::io("inspect", &backups, error)),
+    }
 }
 
 fn is_unverified_temporary_state(error: &BackendError) -> bool {

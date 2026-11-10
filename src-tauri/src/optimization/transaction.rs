@@ -9,7 +9,7 @@ use crate::{
 };
 
 use super::{
-    inventory::hash_file,
+    inventory::hash_file_in,
     model::{EntryState, ManifestEntry, SourceFile},
     ownership::{destination_state, DestinationState},
 };
@@ -47,8 +47,8 @@ pub(super) fn prepare_entry(
         ensure_existing_components_safe(destination_root, &destination)?;
         ensure_existing_components_safe(workshop, &backup)?;
         copy_file_no_reparse(destination_root, &destination, workshop, &backup, true)?;
-        let (original_size, original_hash) = hash_file(&destination)?;
-        let (copied_size, copied_hash) = hash_file(&backup)?;
+        let (original_size, original_hash) = hash_file_in(destination_root, &destination)?;
+        let (copied_size, copied_hash) = hash_file_in(workshop, &backup)?;
         if original_size != copied_size || original_hash != copied_hash {
             return Err(BackendError::InvalidManifest(format!(
                 "backup verification failed for {}",
@@ -99,7 +99,7 @@ pub(super) fn install(
         &destination,
         false,
     )?;
-    let (copied_size, copied_hash) = hash_file(&destination)?;
+    let (copied_size, copied_hash) = hash_file_in(destination_root, &destination)?;
     if copied_size != source.size || copied_hash != source.sha256 {
         return Err(BackendError::InvalidManifest(format!(
             "copy verification failed for {}",
@@ -183,7 +183,7 @@ pub(super) fn restore_entry(
                 .ok_or_else(|| BackendError::InvalidManifest("missing backup path".to_owned()))?;
             let backup = optimization_backup_root(workshop).join(backup_relative.as_path());
             ensure_existing_components_safe(workshop, &backup)?;
-            let (size, hash) = hash_file(&backup)?;
+            let (size, hash) = hash_file_in(workshop, &backup)?;
             if Some(size) != entry.backup_size || Some(hash) != entry.backup_sha256 {
                 return Err(BackendError::InvalidManifest(format!(
                     "backup changed for {}",
@@ -244,7 +244,7 @@ fn preflight_entry(
             .ok_or_else(|| BackendError::InvalidManifest("missing backup path".to_owned()))?;
         let backup = optimization_backup_root(workshop).join(backup_relative.as_path());
         ensure_existing_components_safe(workshop, &backup)?;
-        let (size, hash) = hash_file(&backup)?;
+        let (size, hash) = hash_file_in(workshop, &backup)?;
         if Some(size) != entry.backup_size || Some(hash) != entry.backup_sha256 {
             return Err(BackendError::InvalidManifest(format!(
                 "backup changed for {}",

@@ -6,7 +6,7 @@ use crate::{
 };
 
 use super::{
-    inventory::hash_file,
+    inventory::hash_file_in,
     model::{EntryState, ManifestEntry},
 };
 
@@ -43,7 +43,7 @@ pub(super) fn destination_state(
             destination.display()
         )));
     }
-    let (size, hash) = hash_file(destination)?;
+    let (size, hash) = hash_file_in(destination_root, destination)?;
     if matches!(entry.state, EntryState::Overwritten)
         && Some(size) == entry.backup_size
         && entry.backup_sha256.as_deref() == Some(hash.as_str())

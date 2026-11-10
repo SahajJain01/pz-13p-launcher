@@ -190,7 +190,7 @@ async fn restore_optimizations(
         "Restore every backed-up original file?",
     )
     .await?;
-    restore_optimizations_at_path(&workshop_path)
+    native_task(move || restore_optimizations_at_path(&workshop_path)).await
 }
 
 fn restore_optimizations_at_path(workshop_path: &str) -> Result<RestoreResult, String> {
@@ -222,13 +222,15 @@ async fn delete_data(
         "Delete Data contents except Lua, Mods, and options.ini? The top-level Launcher.xml outside Data will be preserved. Anything inside Data/Workshop will be deleted. Data deletion cannot be undone.",
     )
     .await?;
-    delete_data_at_path(&workshop_path)
+    native_task(move || delete_data_at_path(&workshop_path)).await
 }
 
 fn delete_data_at_path(workshop_path: &str) -> Result<CleanupResult, String> {
     let workshop = trusted_workshop(workshop_path)?;
-    let game_root = discovered_game_root()?;
-    delete_data_at_roots(&workshop, Some(&game_root)).map_err(|error| error.to_string())
+    delete_data_resolving_game_root(&workshop, || {
+        discovery::pz_install_dir(&discovery::steam_root())
+    })
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -236,20 +238,30 @@ pub(crate) fn delete_data_at_root(workshop: &Path) -> error::BackendResult<Clean
     delete_data_at_roots(workshop, None)
 }
 
+#[cfg(test)]
 pub(crate) fn delete_data_at_roots(
     workshop: &Path,
     game_root: Option<&Path>,
 ) -> error::BackendResult<CleanupResult> {
+    delete_data_resolving_game_root(workshop, || game_root.map(Path::to_path_buf))
+}
+
+/// Delete Data needs the Game root only to recover a pending optimization transaction, so
+/// it is discovered lazily and a missing PZ install does not block clearing Data (NS-4).
+pub(crate) fn delete_data_resolving_game_root(
+    workshop: &Path,
+    resolve_game_root: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> error::BackendResult<CleanupResult> {
     let maintenance = optimization::acquire_maintenance_lock(workshop)?;
     optimization::ensure_no_interrupted_delete_locked(&maintenance)?;
     if optimization::has_pending_state_locked(&maintenance)? {
-        let destination = game_root.ok_or_else(|| {
+        let destination = resolve_game_root().ok_or_else(|| {
             error::BackendError::NotFound(
                 "Game root is required to recover pending optimizations before deleting Data"
                     .to_owned(),
             )
         })?;
-        optimization::recover_pending_at_root_locked(&maintenance, destination)?;
+        optimization::recover_pending_at_root_locked(&maintenance, &destination)?;
     }
     cleanup::clear_data_root(
         &paths::workshop_zomboid_root(maintenance.workshop()),
@@ -268,7 +280,7 @@ async fn delete_everything(
         "Delete all Data contents and automatically restore all Optimization-owned Game files? The top-level Launcher.xml outside Data, unrelated Game files, and saved launcher settings stay untouched. Data deletion cannot be undone.",
     )
     .await?;
-    delete_everything_at_path(&workshop_path)
+    native_task(move || delete_everything_at_path(&workshop_path)).await
 }
 
 fn delete_everything_at_path(workshop_path: &str) -> Result<CleanupResult, String> {

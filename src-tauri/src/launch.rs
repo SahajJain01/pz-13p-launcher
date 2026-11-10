@@ -203,17 +203,19 @@ pub(crate) fn play(
         .map_err(|error| format!("Failed to create cachedir {}: {error}", cachedir.display()))?;
 
     let steam_exe = Path::new(&steam_root).join("steam.exe");
-    let mut system = System::new_all();
-    system.refresh_processes();
+    let system = optimization::process_snapshot();
     let steam_running = system
         .processes()
         .values()
         .any(|process| process.name().eq_ignore_ascii_case("steam.exe"));
     let baseline = pz_process_identities(&system);
-    if !steam_running {
-        let _ = Command::new(&steam_exe).spawn();
+    let bootstrap_error = if steam_running {
+        None
+    } else {
+        let bootstrap = Command::new(&steam_exe).spawn().err();
         thread::sleep(Duration::from_secs(3));
-    }
+        bootstrap
+    };
 
     let cachedir_windows = cachedir.to_string_lossy().replace('/', "\\");
     Command::new(&steam_exe)
@@ -223,7 +225,7 @@ pub(crate) fn play(
             preferences.use_agent,
         ))
         .spawn()
-        .map_err(|error| format!("Failed to launch Steam/PZ: {error}"))?;
+        .map_err(|error| launch_error_message(&error, bootstrap_error.as_ref()))?;
 
     let _ = app_handle.emit(
         "pz-session-launched",
@@ -305,6 +307,19 @@ fn pz_process_identities(system: &System) -> Vec<ProcessIdentity> {
         .collect()
 }
 
+/// Folds a failed Steam bootstrap spawn into the launch error instead of discarding it.
+pub(crate) fn launch_error_message(
+    launch: &std::io::Error,
+    bootstrap: Option<&std::io::Error>,
+) -> String {
+    match bootstrap {
+        Some(bootstrap) => {
+            format!("Failed to launch Steam/PZ: {launch} (starting Steam first also failed: {bootstrap})")
+        }
+        None => format!("Failed to launch Steam/PZ: {launch}"),
+    }
+}
+
 fn watch_session_end(
     app_handle: tauri::AppHandle,
     cachedir: String,
@@ -312,7 +327,8 @@ fn watch_session_end(
     maintenance: optimization::MaintenanceLock,
 ) {
     thread::spawn(move || {
-        let mut watcher = System::new_all();
+        // The loop refreshes processes before every read; nothing else is needed (NS-13).
+        let mut watcher = System::new();
         let mut session = SessionLease::new(maintenance, baseline);
         let startup_deadline = Instant::now() + SESSION_STARTUP_TIMEOUT;
         let mut found = false;

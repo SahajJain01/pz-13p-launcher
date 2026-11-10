@@ -5,7 +5,10 @@ use std::{
 
 use crate::{
     error::{BackendError, BackendResult},
-    paths::{canonical_directory, ensure_existing_components_safe, launcher_root, reject_reparse},
+    paths::{
+        canonical_directory, ensure_existing_components_safe, launcher_root,
+        reject_open_handle_reparse, reject_reparse, set_open_reparse_point,
+    },
 };
 use sysinfo::System;
 
@@ -28,13 +31,13 @@ impl MaintenanceLock {
 
         let path = launcher.join(LOCK_FILE);
         ensure_existing_components_safe(&workshop, &path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        set_open_reparse_point(&mut options);
+        let file = options
             .open(&path)
             .map_err(|error| BackendError::io("open maintenance lock", &path, error))?;
+        reject_open_handle_reparse(&file, &path)?;
         reject_reparse(&path)?;
         match file.try_lock() {
             Ok(()) => {
@@ -56,9 +59,16 @@ impl MaintenanceLock {
     }
 }
 
-fn ensure_project_zomboid_not_running() -> BackendResult<()> {
-    let mut system = System::new_all();
+/// A process-table snapshot. Only processes are refreshed; `System::new_all()` would also
+/// enumerate disks, networks and components on every maintenance call (NS-13).
+pub(crate) fn process_snapshot() -> System {
+    let mut system = System::new();
     system.refresh_processes();
+    system
+}
+
+fn ensure_project_zomboid_not_running() -> BackendResult<()> {
+    let system = process_snapshot();
     ensure_process_names_allow_maintenance(
         system.processes().values().map(|process| process.name()),
     )
@@ -71,8 +81,23 @@ pub(crate) fn ensure_process_names_allow_maintenance<'a>(
         .into_iter()
         .any(|name| name.eq_ignore_ascii_case("ProjectZomboid64.exe"))
     {
-        Err(BackendError::MaintenanceBusy)
+        Err(BackendError::GameRunning)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::process_snapshot;
+
+    #[test]
+    fn process_snapshot_lists_the_current_process_by_name() {
+        let system = process_snapshot();
+        let current = sysinfo::get_current_pid().expect("current pid should be available");
+        let process = system
+            .process(current)
+            .expect("current process should be in the snapshot");
+        assert!(!process.name().is_empty());
     }
 }

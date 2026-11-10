@@ -23,7 +23,7 @@ pub(crate) fn source_path(workshop: &Path) -> PathBuf {
 }
 
 fn invalid(message: impl std::fmt::Display) -> BackendError {
-    BackendError::InvalidPath(format!("Launcher.xml: {message}"))
+    BackendError::InvalidArchive(format!("Launcher.xml: {message}"))
 }
 
 struct Entry {

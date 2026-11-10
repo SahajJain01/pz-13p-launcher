@@ -4,11 +4,14 @@ use std::{fmt, io, path::Path};
 pub(crate) enum BackendError {
     InvalidPath(String),
     InvalidManifest(String),
+    InvalidSettings(String),
+    InvalidArchive(String),
     NotFound(String),
     RootMismatch,
     SourceChanged,
     DestinationChanged,
     MaintenanceBusy,
+    GameRunning,
     Cancelled,
     Io {
         operation: &'static str,
@@ -34,6 +37,12 @@ impl fmt::Display for BackendError {
             Self::InvalidManifest(message) => {
                 write!(formatter, "Invalid optimization manifest: {message}")
             }
+            Self::InvalidSettings(message) => {
+                write!(formatter, "Invalid launcher settings: {message}")
+            }
+            Self::InvalidArchive(message) => {
+                write!(formatter, "Invalid optimization archive: {message}")
+            }
             Self::NotFound(message) => formatter.write_str(message),
             Self::RootMismatch => formatter.write_str(
                 "The optimization manifest belongs to a different Project Zomboid installation",
@@ -46,6 +55,9 @@ impl fmt::Display for BackendError {
             ),
             Self::MaintenanceBusy => formatter.write_str(
                 "Another launcher instance is using optimization or maintenance state; retry after it finishes",
+            ),
+            Self::GameRunning => formatter.write_str(
+                "Project Zomboid is running; close the game before changing optimization or maintenance state",
             ),
             Self::Cancelled => formatter.write_str("Operation cancelled; no files were changed"),
             Self::Io {
@@ -63,14 +75,48 @@ impl std::error::Error for BackendError {
             Self::Io { source, .. } => Some(source),
             Self::InvalidPath(_)
             | Self::InvalidManifest(_)
+            | Self::InvalidSettings(_)
+            | Self::InvalidArchive(_)
             | Self::NotFound(_)
             | Self::RootMismatch
             | Self::SourceChanged
             | Self::DestinationChanged
-            | Self::MaintenanceBusy => None,
-            Self::Cancelled => None,
+            | Self::MaintenanceBusy
+            | Self::GameRunning
+            | Self::Cancelled => None,
         }
     }
 }
 
 pub(crate) type BackendResult<T> = Result<T, BackendError>;
+
+#[cfg(test)]
+mod tests {
+    use super::BackendError;
+
+    #[test]
+    fn display_labels_match_the_error_kind() {
+        assert_eq!(
+            BackendError::InvalidSettings("Invalid preferences file".into()).to_string(),
+            "Invalid launcher settings: Invalid preferences file"
+        );
+        assert_eq!(
+            BackendError::InvalidArchive("Launcher.xml: too many entries".into()).to_string(),
+            "Invalid optimization archive: Launcher.xml: too many entries"
+        );
+        assert_eq!(
+            BackendError::InvalidPath("x".into()).to_string(),
+            "Unsafe path: x"
+        );
+        assert!(BackendError::GameRunning
+            .to_string()
+            .starts_with("Project Zomboid is running"));
+        assert!(BackendError::MaintenanceBusy
+            .to_string()
+            .starts_with("Another launcher instance"));
+        assert_eq!(
+            BackendError::Cancelled.to_string(),
+            "Operation cancelled; no files were changed"
+        );
+    }
+}

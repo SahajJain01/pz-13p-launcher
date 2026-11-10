@@ -71,7 +71,7 @@ fn blocked_delete_data_does_not_repair_recovery_state_before_lock() {
 fn native_process_guard_blocks_play_process_case_insensitively() {
     assert!(matches!(
         ensure_process_names_allow_maintenance(["steam.exe", "projectzomboid64.EXE"]),
-        Err(BackendError::MaintenanceBusy)
+        Err(BackendError::GameRunning)
     ));
     assert!(ensure_process_names_allow_maintenance(["steam.exe"]).is_ok());
 }
@@ -143,7 +143,7 @@ fn real_project_zomboid_named_process_blocks_native_maintenance() {
     for _ in 0..10 {
         if matches!(
             acquire_maintenance_lock(&workshop),
-            Err(BackendError::MaintenanceBusy)
+            Err(BackendError::GameRunning)
         ) {
             blocked = true;
             break;
@@ -164,4 +164,41 @@ fn project_zomboid_process_fixture() {
     if std::env::var_os("PZ_PROCESS_FIXTURE").is_some() {
         std::thread::sleep(std::time::Duration::from_secs(10));
     }
+}
+
+// NS-7: the lock file is opened with the no-reparse helpers. On Linux the pre-open component
+// check already rejects a symlink; on Windows the handle check also closes the race.
+#[cfg(unix)]
+#[test]
+fn symlinked_maintenance_lock_is_rejected_without_creating_the_target() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, _) = fixture_roots(&temp);
+    let launcher = workshop.join("mods/13thPandemic/Launcher");
+    fs::create_dir_all(&launcher).expect("launcher fixture should be created");
+    let target = temp.path().join("outside.lock");
+    std::os::unix::fs::symlink(&target, launcher.join("maintenance.lock"))
+        .expect("symlink fixture should be created");
+
+    // When
+    let result = acquire_maintenance_lock(&workshop);
+
+    // Then
+    assert!(matches!(result, Err(BackendError::InvalidPath(_))));
+    assert!(!target.exists());
+}
+
+#[test]
+fn launch_error_keeps_the_failed_steam_bootstrap_cause() {
+    let launch = std::io::Error::new(std::io::ErrorKind::NotFound, "launch missing");
+    let bootstrap = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "bootstrap denied");
+
+    assert_eq!(
+        crate::launch::launch_error_message(&launch, None),
+        "Failed to launch Steam/PZ: launch missing"
+    );
+    assert_eq!(
+        crate::launch::launch_error_message(&launch, Some(&bootstrap)),
+        "Failed to launch Steam/PZ: launch missing (starting Steam first also failed: bootstrap denied)"
+    );
 }

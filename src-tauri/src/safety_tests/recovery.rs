@@ -515,3 +515,143 @@ fn restore_retries_cleanup_after_an_observable_filesystem_cleanup_failure() {
     assert!(!launcher.join("backup/ProjectZomboid").exists());
     assert!(!launcher.join("optimizations.owner").exists());
 }
+
+// NS-1: a pending manifest whose owner sidecar vanished after install began must not
+// discard the verified backups; that used to leave the Game folder optimized with the
+// originals permanently deleted.
+#[test]
+fn pending_manifest_without_owner_keeps_backups_and_fails_closed() {
+    // Given
+    let (_temp, workshop, game) = applied_fixture();
+    let launcher = launcher_root(&workshop);
+    convert_committed_to_pending(&workshop);
+    fs::remove_file(launcher.join("optimizations.owner")).expect("owner sidecar should be removed");
+    let backup = launcher.join("backup/ProjectZomboid/a.txt");
+
+    // When
+    let recovery = recover_pending_at_root(&workshop, &game);
+    let status = optimization_status_at_root(&workshop, &game);
+    let delete_data = delete_data_at_roots(&workshop, Some(&game));
+
+    // Then
+    for result in [
+        recovery.map(|_| ()),
+        status.map(|_| ()),
+        delete_data.map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(crate::error::BackendError::InvalidManifest(ref message))
+                if message.contains("ownership sidecar is missing")
+        ));
+    }
+    assert_eq!(
+        fs::read(&backup).expect("backup should survive"),
+        b"original"
+    );
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"optimized"
+    );
+    assert!(launcher.join("optimizations.pending.json").exists());
+}
+
+// NS-9: status-driven recovery is idempotent; the second call performs no mutation.
+#[test]
+fn status_recovery_is_idempotent() {
+    // Given
+    let (_temp, workshop, game) = applied_fixture();
+    convert_committed_to_pending(&workshop);
+
+    // When
+    let first = optimization_status_at_root(&workshop, &game).expect("first status recovers");
+    let after_first = fs::read(game.join("a.txt")).expect("game file exists");
+    write(&game.join("a.txt"), b"user change after recovery");
+    let second = optimization_status_at_root(&workshop, &game).expect("second status succeeds");
+
+    // Then
+    assert_eq!(first.state, StatusKind::NotApplied);
+    assert_eq!(second.state, StatusKind::NotApplied);
+    assert_eq!(after_first, b"original");
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"user change after recovery"
+    );
+}
+
+// NS-4: Delete Data resolves the Game root only when pending recovery needs it.
+#[test]
+fn delete_data_resolves_game_root_only_for_pending_recovery() {
+    // Given: no optimization state, Data present, PZ not installed.
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, _game) = fixture_roots(&temp);
+    write(
+        &workshop.join("mods/13thPandemic/Zomboid/Saves/x.bin"),
+        b"data",
+    );
+    let resolved = std::cell::Cell::new(false);
+
+    // When
+    let result = crate::delete_data_resolving_game_root(&workshop, || {
+        resolved.set(true);
+        None
+    });
+
+    // Then
+    assert_eq!(result.expect("delete data should succeed").removed, 1);
+    assert!(!resolved.get());
+    assert!(!workshop.join("mods/13thPandemic/Zomboid/Saves").exists());
+}
+
+#[test]
+fn delete_data_resolves_game_root_when_pending_recovery_is_required() {
+    // Given
+    let (_temp, workshop, game) = applied_fixture();
+    convert_committed_to_pending(&workshop);
+    write(
+        &workshop.join("mods/13thPandemic/Zomboid/Saves/x.bin"),
+        b"data",
+    );
+    let resolved = std::cell::Cell::new(false);
+
+    // When
+    let result = crate::delete_data_resolving_game_root(&workshop, || {
+        resolved.set(true);
+        Some(game.clone())
+    });
+
+    // Then
+    assert!(result.is_ok());
+    assert!(resolved.get());
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"original"
+    );
+}
+
+#[test]
+fn delete_data_without_game_root_refuses_pending_recovery() {
+    // Given
+    let (_temp, workshop, game) = applied_fixture();
+    convert_committed_to_pending(&workshop);
+    write(
+        &workshop.join("mods/13thPandemic/Zomboid/Saves/x.bin"),
+        b"data",
+    );
+
+    // When
+    let result = crate::delete_data_resolving_game_root(&workshop, || None);
+
+    // Then
+    assert!(matches!(
+        result,
+        Err(crate::error::BackendError::NotFound(_))
+    ));
+    assert!(workshop
+        .join("mods/13thPandemic/Zomboid/Saves/x.bin")
+        .exists());
+    assert_eq!(
+        fs::read(game.join("a.txt")).expect("game file exists"),
+        b"optimized"
+    );
+}

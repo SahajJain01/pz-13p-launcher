@@ -6,7 +6,7 @@ use std::{
 };
 
 fn invalid(message: impl std::fmt::Display) -> BackendError {
-    BackendError::InvalidPath(format!("Launcher.xml directory: {message}"))
+    BackendError::InvalidArchive(format!("Launcher.xml directory: {message}"))
 }
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())

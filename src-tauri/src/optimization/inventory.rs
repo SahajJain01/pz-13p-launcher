@@ -4,7 +4,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     error::{BackendError, BackendResult},
-    paths::{canonical_directory, reject_reparse, NormalizedRelativePath},
+    paths::{
+        canonical_directory, open_read_no_reparse_for, reject_reparse, NormalizedRelativePath,
+    },
 };
 
 use super::model::{Manifest, SourceFile};
@@ -42,7 +44,7 @@ pub(super) fn inventory(source_root: &Path) -> BackendResult<Vec<SourceFile>> {
                     BackendError::InvalidPath(format!("{} escapes source root", path.display()))
                 })?;
                 let relative = NormalizedRelativePath::from_path(relative_path)?;
-                let (size, sha256) = hash_file(&path)?;
+                let (size, sha256) = hash_file_in(&root, &path)?;
                 files.push(SourceFile {
                     relative,
                     size,
@@ -70,8 +72,10 @@ pub(super) fn inventory(source_root: &Path) -> BackendResult<Vec<SourceFile>> {
     Ok(files)
 }
 
-pub(super) fn hash_file(path: &Path) -> BackendResult<(u64, String)> {
-    let mut file = fs::File::open(path).map_err(|error| BackendError::io("open", path, error))?;
+/// Hashes `path`, opened through the no-reparse helper so a symlink or junction swapped in
+/// after the caller's component checks is rejected instead of followed (NS-6).
+pub(super) fn hash_file_in(root: &Path, path: &Path) -> BackendResult<(u64, String)> {
+    let mut file = open_read_no_reparse_for(root, path, "open")?;
     let size = file
         .metadata()
         .map_err(|error| BackendError::io("inspect", path, error))?
@@ -110,10 +114,55 @@ pub(super) fn destination_matches(
         if !destination.is_file() {
             return Ok(false);
         }
-        let (size, sha256) = hash_file(&destination)?;
+        let (size, sha256) = hash_file_in(destination_root, &destination)?;
         if size != entry.source_size || sha256 != entry.source_sha256 {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hash_file_in;
+
+    #[test]
+    fn hash_file_in_hashes_a_regular_file() {
+        let temp = tempfile::TempDir::new().expect("temporary fixture should be created");
+        let file = temp.path().join("a.txt");
+        std::fs::write(&file, b"abc").expect("fixture should be written");
+
+        let (size, hash) = hash_file_in(temp.path(), &file).expect("regular file should hash");
+
+        assert_eq!(size, 3);
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn hash_file_in_rejects_a_path_outside_the_root() {
+        let temp = tempfile::TempDir::new().expect("temporary fixture should be created");
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).expect("root should be created");
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, b"secret").expect("fixture should be written");
+
+        assert!(hash_file_in(&root, &outside).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_in_rejects_a_symlinked_file_instead_of_following_it() {
+        let temp = tempfile::TempDir::new().expect("temporary fixture should be created");
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).expect("root should be created");
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, b"secret").expect("fixture should be written");
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink should be created");
+
+        assert!(hash_file_in(&root, &link).is_err());
+    }
 }

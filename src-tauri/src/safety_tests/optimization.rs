@@ -313,3 +313,106 @@ fn optimization_rolls_back_prior_copies_when_a_later_copy_fails() {
         .join("mods/13thPandemic/Launcher/optimizations.json")
         .exists());
 }
+
+// NS-10 / AR-5: Apply, restore and pending recovery share the overlap guard Status uses.
+#[test]
+fn apply_rejects_game_root_inside_workshop_without_writing() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, _game) = fixture_roots(&temp);
+    write(
+        &workshop.join("mods/13thPandemic/ProjectZomboid/a.txt"),
+        b"optimized",
+    );
+    let overlapping = workshop.join("mods/13thPandemic");
+
+    // When
+    let result = apply_to_root(&workshop, &overlapping);
+
+    // Then
+    assert!(matches!(
+        result,
+        Err(crate::error::BackendError::InvalidPath(ref message)) if message.contains("overlap")
+    ));
+    assert!(!overlapping.join("a.txt").exists());
+    let launcher = overlapping.join("Launcher");
+    assert!(!launcher.join("optimizations.json").exists());
+    assert!(!launcher.join("optimizations.pending.json").exists());
+    assert!(!launcher.join("backup").exists());
+}
+
+#[test]
+fn apply_rejects_game_root_containing_workshop() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let game = temp.path().join("game");
+    let workshop = game.join("workshop");
+    write(
+        &workshop.join("mods/13thPandemic/ProjectZomboid/a.txt"),
+        b"optimized",
+    );
+
+    // When
+    let result = apply_to_root(&workshop, &game);
+
+    // Then
+    assert!(matches!(
+        result,
+        Err(crate::error::BackendError::InvalidPath(_))
+    ));
+    assert!(!game.join("a.txt").exists());
+}
+
+#[test]
+fn restore_and_recovery_reject_overlapping_roots() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let (workshop, _game) = fixture_roots(&temp);
+    let overlapping = workshop.join("mods/13thPandemic");
+    fs::create_dir_all(&overlapping).expect("overlap fixture should be created");
+
+    // When
+    let restore = restore_to_root(&workshop, &overlapping);
+    let recovery = crate::optimization::recover_pending_at_root(&workshop, &overlapping);
+    let status = optimization_status_at_root(&workshop, &overlapping);
+
+    // Then
+    assert!(matches!(
+        restore,
+        Err(crate::error::BackendError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        recovery,
+        Err(crate::error::BackendError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        status,
+        Err(crate::error::BackendError::InvalidPath(_))
+    ));
+}
+
+#[test]
+fn overlap_guard_accepts_sibling_roots_sharing_a_name_prefix() {
+    // Given
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let workshop = temp.path().join("root");
+    let game = temp.path().join("root-game");
+    fs::create_dir_all(&game).expect("game fixture should be created");
+    write(
+        &workshop.join("mods/13thPandemic/ProjectZomboid/a.txt"),
+        b"optimized",
+    );
+
+    // When
+    let applied = apply_to_root(&workshop, &game);
+    let status = optimization_status_at_root(&workshop, &game);
+    let restored = restore_to_root(&workshop, &game);
+
+    // Then
+    assert!(applied.is_ok());
+    assert_eq!(
+        status.expect("status should succeed").state,
+        StatusKind::Applied
+    );
+    assert!(restored.is_ok());
+}
