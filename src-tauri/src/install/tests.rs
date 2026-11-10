@@ -1774,3 +1774,53 @@ fn only_corrupt_settings_fall_back_to_the_default_root_for_cleanup() {
         "{message}"
     );
 }
+
+/// Manual real-data migration check (Task 7 evidence): the shipped command path
+/// `choose_install_root` → `run_import` → `run_sync`, against a served site. Environment:
+/// `PZ13P_IMPORT_WORKSHOP` (a Workshop item folder containing `mods/13thPandemic`; a disposable
+/// copy, never a real Steam folder), `PZ13P_IMPORT_CONFIG` (a scratch config dir),
+/// `PZ13P_SYNC_ROOT` (a new, missing or empty install root), `PZ13P_SYNC_URL`,
+/// `PZ13P_SYNC_PUBKEY`. Run with
+/// `cargo test --release -p tauri-app real_data_import_then_sync -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual real-data check; needs a served site and a Workshop copy"]
+fn real_data_import_then_sync() {
+    let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let workshop = PathBuf::from(env("PZ13P_IMPORT_WORKSHOP"));
+    let config = PathBuf::from(env("PZ13P_IMPORT_CONFIG"));
+    let root = PathBuf::from(env("PZ13P_SYNC_ROOT"));
+    let key = pack_core::decode_public_key(&env("PZ13P_SYNC_PUBKEY")).expect("public key");
+    let sync_config = SyncConfig::new(env("PZ13P_SYNC_URL"), key);
+    let slot = OperationSlot::new();
+
+    choose_install_root(
+        &slot,
+        &config,
+        &root,
+        &no_forbidden(),
+        &config.join("default-root"),
+        None,
+    )
+    .expect("choose install root");
+    let started = Instant::now();
+    let imported =
+        run_import(&slot, &config, Some(&workshop), &no_forbidden(), &|_| {}).expect("import");
+    println!(
+        "import: {imported:?} in {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+    let started = Instant::now();
+    let synced = run_sync(
+        &slot,
+        &config,
+        &sync_config,
+        SyncMode::Normal,
+        &no_forbidden(),
+        &NoProgress,
+    )
+    .expect("sync after import");
+    println!(
+        "sync after import: {synced:?} in {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+}
