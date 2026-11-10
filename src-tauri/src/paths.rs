@@ -397,9 +397,9 @@ pub(crate) fn rename_file_no_reparse(root: &Path, from: &Path, to: &Path) -> Bac
 /// `ERROR_SHARING_VIOLATION` (32) or `ERROR_LOCK_VIOLATION` (33). Only 5 maps to
 /// `PermissionDenied`; std reports 32 and 33 as an uncategorized kind, so the raw codes are
 /// matched. Retries for up to ~2 s.
-fn retry_sharing_violation(
-    mut operation: impl FnMut() -> std::io::Result<()>,
-) -> std::io::Result<()> {
+pub(crate) fn retry_sharing_violation<T>(
+    mut operation: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let mut attempts = 0;
     loop {
         match operation() {

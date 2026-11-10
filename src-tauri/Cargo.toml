@@ -49,8 +49,9 @@ pack-core = { path = "crates/pack-core" }
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 zstd = { version = "0.13", default-features = false }
 # Only to recognise rustls handshake/certificate errors (not retried); the same version ureq
-# already pulls in, no features of its own.
-rustls = { version = "0.23", default-features = false }
+# already pulls in. `std` is declared explicitly: the `downcast_ref::<rustls::Error>` on an
+# `io::Error` source needs `rustls::Error: std::error::Error`, which only `std` provides.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # Range-serving HTTP server for the sync engine tests.

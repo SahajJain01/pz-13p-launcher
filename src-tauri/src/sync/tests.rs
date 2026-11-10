@@ -2139,3 +2139,199 @@ fn real_data_sync() {
     }
     println!("total: {:.2}s", total.as_secs_f64());
 }
+
+// ---------------------------------------------------------------------------------------
+// Review round 2: durable copies before rename, stored manifest repair, bounded state
+// ---------------------------------------------------------------------------------------
+
+fn manifest_requests(fixture: &Fixture) -> Vec<Served> {
+    fixture
+        .server
+        .take_log()
+        .into_iter()
+        .filter(|served| served.path.starts_with("manifests/"))
+        .collect()
+}
+
+/// release_one plus a seed sharing its content with two managed files; the seed sorts first,
+/// so it is placed from a copy, not from the staged blob.
+fn release_with_shared_seed() -> Vec<Spec> {
+    with(&release_one(), |files| {
+        replace(files, seed("Zomboid/Lua/defaults.lua", text("dup", 10)));
+    })
+}
+
+#[test]
+fn every_copy_of_shared_content_is_flushed_before_any_file_is_renamed_into_place() {
+    let mut fixture = Fixture::new();
+    let files = release_with_shared_seed();
+    fixture.site.publish("r1", T10, &files);
+    let ops = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut config = fixture.config();
+    config.commit_ops = Some(ops.clone());
+
+    fixture.sync_with(&config).expect("install");
+
+    fixture.assert_matches(&files);
+    let ops = ops.lock().unwrap().clone();
+    let seed_path = format!("{PREFIX}Zomboid/Lua/defaults.lua");
+    let copies: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| op.strip_prefix("copy "))
+        .collect();
+    assert!(copies.contains(&seed_path.as_str()), "{ops:?}");
+    assert!(copies.contains(&format!("{PREFIX}Zomboid/Mods/C/copy1.txt").as_str()));
+    let first_place = ops
+        .iter()
+        .position(|op| op.starts_with("place "))
+        .expect("placements");
+    // Structural: every copy is written and flushed before the first rename of anything.
+    for copy in &copies {
+        let flushed = ops
+            .iter()
+            .position(|op| *op == format!("flush {copy}"))
+            .unwrap_or_else(|| panic!("{copy} never flushed: {ops:?}"));
+        let written = ops
+            .iter()
+            .position(|op| *op == format!("copy {copy}"))
+            .unwrap();
+        let placed = ops
+            .iter()
+            .position(|op| *op == format!("place {copy}"))
+            .unwrap();
+        assert!(
+            written < flushed && flushed < first_place && first_place <= placed,
+            "{ops:?}"
+        );
+    }
+    assert!(
+        ops[first_place..].iter().all(|op| op.starts_with("place ")),
+        "{ops:?}"
+    );
+}
+
+#[test]
+fn a_crash_after_the_copies_leaves_only_staging_temps_and_resumes() {
+    let mut fixture = Fixture::new();
+    let files = release_with_shared_seed();
+    fixture.site.publish("r1", T10, &files);
+    let mut failing = fixture.config();
+    failing.fail_after_placements = Some(0);
+
+    fixture.sync_with(&failing).expect_err("injected failure");
+
+    // Copies exist only as staging temps; no file reached the install tree (parent folders
+    // may already exist).
+    assert!(
+        fixture
+            .snapshot()
+            .iter()
+            .all(|(path, content)| content.is_none() || !path.contains("Zomboid")),
+        "{:?}",
+        fixture.snapshot().keys().collect::<Vec<_>>()
+    );
+    assert!(
+        staging_names(&fixture)
+            .iter()
+            .any(|name| name.contains(".copy.") && name.ends_with(".part")),
+        "{:?}",
+        staging_names(&fixture)
+    );
+    let outcome = fixture.sync().expect("resume");
+    assert!(outcome.resumed);
+    fixture.assert_matches(&files);
+    assert!(staging_names(&fixture).is_empty());
+}
+
+#[test]
+fn a_corrupt_stored_manifest_is_replaced_and_still_steers_deletes() {
+    let mut fixture = Fixture::new();
+    let r1 = release_one();
+    let p1 = fixture.site.publish("r1", T10, &r1);
+    fixture.sync().expect("install r1");
+    let stored = fixture
+        .root
+        .join(format!(".pack/manifests/{}.json.zst", manifest_sha(&p1)));
+    let good = fs::read(&stored).unwrap();
+    fs::write(&stored, b"not a manifest").unwrap();
+    fixture.server.take_log();
+
+    fixture.sync().expect("up to date");
+    assert_eq!(manifest_requests(&fixture).len(), 1, "re-downloaded once");
+    assert_eq!(fs::read(&stored).unwrap(), good, "corrupt copy replaced");
+    fixture.sync().expect("up to date again");
+    assert!(
+        manifest_requests(&fixture).is_empty(),
+        "no further downloads"
+    );
+
+    // The repaired r1 manifest still proves the dropped file unmodified, so it is deleted.
+    let r2 = with(&r1, |files| remove(files, "Zomboid/Mods/C/old.txt"));
+    fixture.site.publish("r2", T11, &r2);
+    fixture.sync().expect("r2");
+    assert_eq!(fixture.read("Zomboid/Mods/C/old.txt"), None);
+    fixture.assert_matches(&r2);
+}
+
+#[test]
+fn only_the_newest_interrupted_targets_are_remembered() {
+    let mut fixture = Fixture::new();
+    let r1 = release_one();
+    fixture.site.publish("r1", T10, &r1);
+    fixture.sync().expect("install r1");
+    // Twelve abandoned targets the server no longer has (forged directly in the state).
+    let mut installed = fixture.installed();
+    installed.interrupted = (1..=12)
+        .map(|n| super::state::ReleaseRef {
+            release: format!("gone{n:02}"),
+            published_at: format!("2026-11-10T09:{n:02}:00Z"),
+            manifest_sha256: format!("{n:064x}"),
+        })
+        .collect();
+    fs::write(
+        fixture.root.join(".pack/installed.json"),
+        serde_json::to_vec_pretty(&installed).unwrap(),
+    )
+    .unwrap();
+    fixture.site.publish("r2", T11, &r1);
+    fixture.server.take_log();
+
+    let outcome = fixture.sync().expect("r2");
+
+    assert!(outcome.resumed);
+    let mut asked: Vec<String> = manifest_requests(&fixture)
+        .into_iter()
+        .map(|served| served.path)
+        .filter(|path| path.contains("gone"))
+        .collect();
+    asked.sort();
+    let expected: Vec<String> = (5..=12)
+        .map(|n| manifest_object_path(&format!("gone{n:02}")))
+        .collect();
+    assert_eq!(asked, expected);
+    let installed = fixture.installed();
+    assert!(installed.interrupted.is_empty() && installed.in_progress.is_none());
+}
+
+#[test]
+fn installed_state_over_the_read_limit_is_never_written() {
+    let fixture = Fixture::new();
+    let pack = crate::paths::PackRoot::from_workshop(&fixture.root);
+    let state = super::state::StateDir::new(&pack);
+    state.ensure_dirs().unwrap();
+    let huge = InstalledState {
+        format: 1,
+        release: None,
+        in_progress: None,
+        interrupted: (0..1000)
+            .map(|n| super::state::ReleaseRef {
+                release: format!("r{n}"),
+                published_at: T10.to_owned(),
+                manifest_sha256: format!("{n:064x}"),
+            })
+            .collect(),
+    };
+    let error = state.write_installed(&huge).expect_err("too large");
+    assert!(matches!(error, BackendError::PackIntegrity(_)), "{error}");
+    assert!(!fixture.root.join(".pack/installed.json").exists());
+}
