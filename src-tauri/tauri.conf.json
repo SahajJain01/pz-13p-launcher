@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "PZ 13th Pandemic",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "identifier": "com.administrator.tauri-app",
   "build": {
     "beforeDevCommand": "bun run dev",
@@ -12,26 +12,52 @@
   "app": {
     "windows": [
       {
-  "title": "PZ 13th Pandemic",
+        "title": "PZ 13th Pandemic",
         "width": 800,
         "height": 600,
-  "decorations": true,
-  "resizable": false
+        "decorations": true,
+        "resizable": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self'",
+        "img-src": "'self'",
+        "font-src": "'self'",
+        "connect-src": "ipc: http://ipc.localhost",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "form-action": "'none'"
+      },
+      "devCsp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self'",
+        "font-src": "'self'",
+        "connect-src": "'self' ipc: http://ipc.localhost ws://localhost:1420 ws://localhost:1421",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "form-action": "'none'"
+      }
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "nsis"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "publisher": "Sahaj Jain",
+    "copyright": "Copyright © 2026 Sahaj Jain",
+    "shortDescription": "Launcher for the Project Zomboid 13th Pandemic modpack"
   }
 }
