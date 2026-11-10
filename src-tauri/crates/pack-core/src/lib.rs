@@ -23,9 +23,11 @@ pub use error::{PackError, PackResult};
 pub use hash::{hash_reader, is_sha256_hex, sha256_hex, verify_bytes, Sha256Stream};
 pub use model::{
     channel_object_path, manifest_object_path, pack_object_path, validate_release_id, BlobRef,
-    Channel, Codec, FileEntry, Manifest, Mode, PackRef,
+    Channel, Codec, FileEntry, Manifest, Mode, PackRef, ValidatedManifest, EMPTY_SHA256,
 };
-pub use path::{check_path_set, fold_case, is_reserved_name, validate_manifest_path};
+pub use path::{
+    check_path_set, fold_case, is_reserved_name, is_short_name_alias, validate_manifest_path,
+};
 pub use plan::{plan, BlobFetch, FetchRange, LocalFile, LocalState, SyncPlan};
 pub use signing::{
     canonical_json, channel_to_json, decode_public_key, decode_signing_key, encode_public_key,
