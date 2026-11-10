@@ -1,3 +1,15 @@
+//! The per-root maintenance lock and the persistent state it guards.
+//!
+//! This is the bottom layer shared by `optimization`, `maintenance` and `launch`: it depends
+//! only on `paths` and `error`, so no higher module needs to import another to check for an
+//! interrupted Delete Everything (AR-2).
+mod delete_marker;
+
+pub(crate) use delete_marker::{
+    finish_delete_everything, load_or_recover_delete_everything_state,
+    write_delete_everything_state, DeleteEverythingPhase, DeleteEverythingState,
+};
+
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
@@ -56,6 +68,26 @@ impl MaintenanceLock {
 
     pub(crate) fn workshop(&self) -> &Path {
         &self.workshop
+    }
+}
+
+pub(crate) fn acquire_maintenance_lock(workshop: &Path) -> BackendResult<MaintenanceLock> {
+    MaintenanceLock::acquire(workshop)
+}
+
+/// The single interrupted-Delete-Everything guard used by every maintenance entry point and by
+/// Play. It may finish publishing a half-written marker (see
+/// [`load_or_recover_delete_everything_state`]), so call it only while holding the lock.
+pub(crate) fn ensure_no_interrupted_delete_locked(
+    maintenance: &MaintenanceLock,
+) -> BackendResult<()> {
+    if load_or_recover_delete_everything_state(maintenance.workshop())?.is_some() {
+        Err(BackendError::InvalidManifest(
+            "Delete Everything was interrupted; retry Delete Everything to finish recovery"
+                .to_owned(),
+        ))
+    } else {
+        Ok(())
     }
 }
 

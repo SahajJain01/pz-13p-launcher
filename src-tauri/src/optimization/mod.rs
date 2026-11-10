@@ -1,6 +1,5 @@
 mod integrity;
 mod inventory;
-mod lock;
 mod model;
 mod ownership;
 mod store;
@@ -9,7 +8,6 @@ mod transaction;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    cleanup,
     error::{BackendError, BackendResult},
     paths::{canonical_directory, identities_match, root_identity, roots_overlap},
 };
@@ -17,9 +15,10 @@ use crate::{
 #[cfg(test)]
 use crate::paths::optimization_source_root;
 
+use crate::lock::{ensure_no_interrupted_delete_locked, MaintenanceLock};
+
 #[cfg(test)]
-pub(crate) use lock::ensure_process_names_allow_maintenance;
-pub(crate) use lock::{process_snapshot, MaintenanceLock};
+use crate::lock::acquire_maintenance_lock;
 pub(crate) use model::StatusKind;
 pub(crate) use model::{ApplyResult, OptimizationStatus, RestoreResult};
 use model::{ArchiveIdentity, EntryState, Manifest, ManifestEntry, MANIFEST_VERSION};
@@ -135,23 +134,6 @@ fn apply_from_source_locked(
         source: source.to_string_lossy().to_string(),
         dest: destination.to_string_lossy().to_string(),
     })
-}
-
-pub(crate) fn acquire_maintenance_lock(workshop: &Path) -> BackendResult<MaintenanceLock> {
-    MaintenanceLock::acquire(workshop)
-}
-
-pub(crate) fn ensure_no_interrupted_delete_locked(
-    maintenance: &MaintenanceLock,
-) -> BackendResult<()> {
-    if cleanup::read_delete_everything_state(maintenance.workshop())?.is_some() {
-        Err(BackendError::InvalidManifest(
-            "Delete Everything was interrupted; retry Delete Everything to finish recovery"
-                .to_owned(),
-        ))
-    } else {
-        Ok(())
-    }
 }
 
 pub(crate) fn has_applied_state_locked(maintenance: &MaintenanceLock) -> BackendResult<bool> {

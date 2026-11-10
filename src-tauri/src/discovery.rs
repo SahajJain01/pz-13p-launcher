@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::LazyLock};
 
 use regex::Regex;
 use serde::Serialize;
@@ -53,13 +53,18 @@ pub(crate) fn steam_root() -> String {
     steam_root_from_registry().unwrap_or_else(|| "C:/Program Files (x86)/Steam".to_owned())
 }
 
+/// Compiled once (NS-20). The pattern is a constant, so `None` is unreachable in practice;
+/// it keeps the previous "fall back to the default library" behaviour without a panic.
+static LIBRARY_PATH_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"path"\s*"([^"]+)"#).ok());
+
 pub(crate) fn parse_libraryfolders(steam_root: &str) -> Vec<PathBuf> {
     let mut libraries = vec![PathBuf::from(steam_root).join("steamapps")];
     let vdf = libraries[0].join("libraryfolders.vdf");
     let Ok(contents) = fs::read_to_string(vdf) else {
         return libraries;
     };
-    let Ok(path_pattern) = Regex::new(r#"path"\s*"([^"]+)"#) else {
+    let Some(path_pattern) = LIBRARY_PATH_PATTERN.as_ref() else {
         return libraries;
     };
     for capture in path_pattern.captures_iter(&contents) {
@@ -71,7 +76,9 @@ pub(crate) fn parse_libraryfolders(steam_root: &str) -> Vec<PathBuf> {
     libraries
 }
 
-pub(crate) fn find_workshop_item(steam_root: &str, workshop_id: WorkshopId<'_>) -> Option<String> {
+/// The Workshop item directory as found on disk (AR-7). Convert to the Windows wire form
+/// only at the IPC edge ([`DetectResp`]).
+pub(crate) fn find_workshop_item(steam_root: &str, workshop_id: WorkshopId<'_>) -> Option<PathBuf> {
     parse_libraryfolders(steam_root)
         .into_iter()
         .map(|library| {
@@ -82,7 +89,6 @@ pub(crate) fn find_workshop_item(steam_root: &str, workshop_id: WorkshopId<'_>) 
                 .join(workshop_id.as_str())
         })
         .find(|candidate| candidate.is_dir())
-        .map(|path| path.to_string_lossy().replace('/', "\\"))
 }
 
 pub(crate) fn pz_install_dir(steam_root: &str) -> Option<PathBuf> {
@@ -117,7 +123,9 @@ pub(crate) fn auto_detect_at_root(
         };
     }
 
-    let workshop_path = find_workshop_item(&steam_root, workshop_id).unwrap_or_default();
+    let workshop_path = find_workshop_item(&steam_root, workshop_id)
+        .map(|path| path.to_string_lossy().replace('/', "\\"))
+        .unwrap_or_default();
     if workshop_path.is_empty() {
         open_workshop(&format!(
             "steam://url/CommunityFilePage/{}",

@@ -11,14 +11,15 @@ use sysinfo::System;
 use tauri::Emitter;
 
 use crate::{
-    cleanup, discovery,
-    error::{BackendError, BackendResult},
+    discovery,
+    lock::{self, MaintenanceLock},
     optimization,
-    paths::{
-        canonical_directory, ensure_existing_components_safe, identities_match,
-        workshop_zomboid_root,
-    },
+    paths::{ensure_existing_components_safe, workshop_zomboid_root},
+    roots,
 };
+
+#[cfg(test)]
+use crate::error::{BackendError, BackendResult};
 
 const SERVER_IP: &str = "pz.13thpandemic.net";
 const SERVER_PORT: u16 = 16261;
@@ -63,12 +64,12 @@ pub(crate) struct SessionTracker {
 
 pub(crate) struct SessionLease {
     tracker: SessionTracker,
-    _maintenance: optimization::MaintenanceLock,
+    _maintenance: MaintenanceLock,
 }
 
 impl SessionLease {
     pub(crate) fn new(
-        maintenance: optimization::MaintenanceLock,
+        maintenance: MaintenanceLock,
         baseline: impl IntoIterator<Item = ProcessIdentity>,
     ) -> Self {
         Self {
@@ -177,24 +178,18 @@ pub(crate) fn play(
     if appid != discovery::APPID {
         return Err(format!("Unsupported Steam app id: {appid}"));
     }
-    let workshop_id = trusted_workshop_id(workshop_id).map_err(|error| error.to_string())?;
-
-    let steam_root = discovery::steam_root();
-    let detected = discovery::find_workshop_item(&steam_root, workshop_id)
-        .ok_or_else(|| "Detected Steam Workshop item is unavailable".to_owned())?;
-    let workshop = validate_workshop_path(Path::new(workshop_path), Path::new(&detected))
-        .map_err(|error| error.to_string())?;
+    roots::trusted_workshop_id(workshop_id).map_err(|error| error.to_string())?;
+    let workshop = roots::trusted_workshop(workshop_path)?;
     let cachedir = workshop_zomboid_root(&workshop);
     ensure_existing_components_safe(&workshop, &cachedir).map_err(|error| error.to_string())?;
     let maintenance =
-        optimization::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
-    ensure_session_start_is_safe(&maintenance).map_err(|error| error.to_string())?;
+        lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+    lock::ensure_no_interrupted_delete_locked(&maintenance).map_err(|error| error.to_string())?;
     let config = crate::settings::config_root(&app_handle).map_err(|error| error.to_string())?;
     let preferences =
         crate::settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
     if optimization::has_pending_state_locked(&maintenance).map_err(|error| error.to_string())? {
-        let destination = discovery::pz_install_dir(&steam_root)
-            .ok_or_else(|| "Could not locate ProjectZomboid install directory".to_owned())?;
+        let destination = roots::discovered_game_root()?;
         optimization::recover_pending_at_root_locked(&maintenance, &destination)
             .map_err(|error| error.to_string())?;
     }
@@ -202,8 +197,8 @@ pub(crate) fn play(
     fs::create_dir_all(&cachedir)
         .map_err(|error| format!("Failed to create cachedir {}: {error}", cachedir.display()))?;
 
-    let steam_exe = Path::new(&steam_root).join("steam.exe");
-    let system = optimization::process_snapshot();
+    let steam_exe = Path::new(&discovery::steam_root()).join("steam.exe");
+    let system = lock::process_snapshot();
     let steam_running = system
         .processes()
         .values()
@@ -235,24 +230,13 @@ pub(crate) fn play(
     Ok(())
 }
 
-fn ensure_session_start_is_safe(maintenance: &optimization::MaintenanceLock) -> BackendResult<()> {
-    if cleanup::read_delete_everything_state(maintenance.workshop())?.is_some() {
-        Err(BackendError::InvalidManifest(
-            "Delete Everything was interrupted; retry Delete Everything to finish recovery"
-                .to_owned(),
-        ))
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn prepare_session_lease_at_root(
     workshop: &Path,
     pending_destination: Option<&Path>,
-) -> BackendResult<optimization::MaintenanceLock> {
-    let maintenance = optimization::acquire_maintenance_lock(workshop)?;
-    ensure_session_start_is_safe(&maintenance)?;
+) -> BackendResult<MaintenanceLock> {
+    let maintenance = lock::acquire_maintenance_lock(workshop)?;
+    lock::ensure_no_interrupted_delete_locked(&maintenance)?;
     if optimization::has_pending_state_locked(&maintenance)? {
         let destination = pending_destination.ok_or_else(|| {
             BackendError::NotFound(
@@ -262,40 +246,6 @@ pub(crate) fn prepare_session_lease_at_root(
         optimization::recover_pending_at_root_locked(&maintenance, destination)?;
     }
     Ok(maintenance)
-}
-
-#[cfg(test)]
-pub(crate) fn validate_workshop_id(workshop_id: &str) -> BackendResult<&str> {
-    trusted_workshop_id(workshop_id).map(|id| id.as_str())
-}
-
-fn trusted_workshop_id(workshop_id: &str) -> BackendResult<discovery::WorkshopId<'_>> {
-    let workshop_id = discovery::WorkshopId::parse(workshop_id)?;
-    if workshop_id.as_str() == discovery::WORKSHOP_ID {
-        Ok(workshop_id)
-    } else {
-        Err(BackendError::InvalidPath(format!(
-            "Unsupported Workshop id: {}",
-            workshop_id.as_str()
-        )))
-    }
-}
-
-pub(crate) fn validate_workshop_path(
-    supplied: &Path,
-    detected: &Path,
-) -> BackendResult<std::path::PathBuf> {
-    let supplied = canonical_directory(supplied)?;
-    let detected = canonical_directory(detected)?;
-    let supplied_identity = supplied.to_string_lossy();
-    let detected_identity = detected.to_string_lossy();
-    if identities_match(&supplied_identity, &detected_identity) {
-        Ok(supplied)
-    } else {
-        Err(BackendError::InvalidPath(
-            "supplied Workshop path does not match the detected Steam Workshop item".to_owned(),
-        ))
-    }
 }
 
 fn pz_process_identities(system: &System) -> Vec<ProcessIdentity> {
@@ -324,7 +274,7 @@ fn watch_session_end(
     app_handle: tauri::AppHandle,
     cachedir: String,
     baseline: Vec<ProcessIdentity>,
-    maintenance: optimization::MaintenanceLock,
+    maintenance: MaintenanceLock,
 ) {
     thread::spawn(move || {
         // The loop refreshes processes before every read; nothing else is needed (NS-13).

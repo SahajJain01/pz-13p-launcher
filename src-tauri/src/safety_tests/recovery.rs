@@ -409,11 +409,11 @@ fn delete_everything_retry_reports_planned_count_after_clear_before_phase_commit
     let (_temp, workshop, game) = applied_fixture();
     let data_root = workshop.join("mods/13thPandemic/Zomboid");
     write(&data_root.join("Saves/player.bin"), b"save");
-    let state = crate::cleanup::DeleteEverythingState::clearing(
+    let state = crate::lock::DeleteEverythingState::clearing(
         Some(crate::paths::root_identity(&game).expect("game identity should resolve")),
         1,
     );
-    crate::cleanup::write_delete_everything_state(&workshop, &state)
+    crate::lock::write_delete_everything_state(&workshop, &state)
         .expect("clearing phase should be durable before Data mutation");
     fs::remove_dir_all(data_root.join("Saves"))
         .expect("fixture should model a crash after clear but before phase commit");

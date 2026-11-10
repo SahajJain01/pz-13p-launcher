@@ -3,11 +3,10 @@ use std::{fs, path::Path};
 use tempfile::TempDir;
 
 use crate::launch::{
-    build_launch_args, validate_workshop_id, validate_workshop_path, ProcessIdentity, SessionLease,
-    SessionLeaseUpdate, SessionObservation, SessionTracker,
+    build_launch_args, ProcessIdentity, SessionLease, SessionLeaseUpdate, SessionObservation,
+    SessionTracker,
 };
-use crate::trusted_open_path_from_roots;
-use crate::trusted_workshop_from_detected;
+use crate::roots::{trusted_open_path_from_roots, validate_workshop_id, validate_workshop_path};
 
 #[test]
 fn launch_arguments_preserve_required_order_without_agent() {
@@ -80,7 +79,7 @@ fn maintenance_workshop_validator_rejects_an_arbitrary_ipc_root() {
     fs::create_dir_all(&arbitrary).expect("arbitrary fixture should be created");
 
     // When
-    let result = trusted_workshop_from_detected(&arbitrary, &detected);
+    let result = validate_workshop_path(&arbitrary, &detected);
 
     // Then
     assert!(result.is_err());
@@ -132,7 +131,7 @@ fn timeout_and_late_process_keep_maintenance_locked_until_observed_exit() {
     let temp = TempDir::new().expect("temporary fixture should be created");
     let workshop = temp.path().join("workshop");
     fs::create_dir_all(&workshop).expect("workshop fixture should be created");
-    let maintenance = crate::optimization::acquire_maintenance_lock(&workshop)
+    let maintenance = crate::lock::acquire_maintenance_lock(&workshop)
         .expect("session should acquire the maintenance lease");
     let mut session = SessionLease::new(maintenance, []);
     let late_process = ProcessIdentity::new(42, 200);
@@ -141,15 +140,15 @@ fn timeout_and_late_process_keep_maintenance_locked_until_observed_exit() {
         session.update(&[], true),
         SessionLeaseUpdate::EmitNotFoundFallback
     );
-    assert!(crate::optimization::acquire_maintenance_lock(&workshop).is_err());
+    assert!(crate::lock::acquire_maintenance_lock(&workshop).is_err());
     assert_eq!(
         session.update(&[late_process], true),
         SessionLeaseUpdate::Active
     );
-    assert!(crate::optimization::acquire_maintenance_lock(&workshop).is_err());
+    assert!(crate::lock::acquire_maintenance_lock(&workshop).is_err());
     assert_eq!(session.update(&[], true), SessionLeaseUpdate::Ended);
     drop(session);
-    assert!(crate::optimization::acquire_maintenance_lock(&workshop).is_ok());
+    assert!(crate::lock::acquire_maintenance_lock(&workshop).is_ok());
 }
 
 #[test]
@@ -170,4 +169,24 @@ fn open_path_accepts_only_detected_game_workshop_and_data_roots() {
     assert!(
         trusted_open_path_from_roots(Path::new("https://example.com"), &game, &workshop).is_err()
     );
+}
+
+#[test]
+fn open_path_accepts_game_and_workshop_roots_before_data_exists() {
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let game = temp.path().join("game");
+    let workshop = temp.path().join("workshop");
+    for path in [&game, &workshop] {
+        fs::create_dir_all(path).expect("fixture root should be created");
+    }
+
+    // Before the first Play there is no Data folder; the other roots must still open (NS-21).
+    assert!(trusted_open_path_from_roots(&game, &game, &workshop).is_ok());
+    assert!(trusted_open_path_from_roots(&workshop, &game, &workshop).is_ok());
+    assert!(trusted_open_path_from_roots(
+        &workshop.join("mods/13thPandemic/Zomboid"),
+        &game,
+        &workshop
+    )
+    .is_err());
 }

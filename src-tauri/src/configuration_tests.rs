@@ -1,4 +1,4 @@
-use crate::{archive, launch, optimization, paths, settings};
+use crate::{archive, launch, lock, optimization, paths, settings};
 
 #[test]
 fn archive_source_is_beside_data_not_inside_it() {
@@ -107,7 +107,7 @@ fn corrupt_unselected_preset_blocks_apply_before_any_game_mutation() {
         .unwrap();
     bytes[payload] = b'T';
     fs::write(path, bytes).unwrap();
-    let lock = optimization::acquire_maintenance_lock(&workshop).unwrap();
+    let lock = lock::acquire_maintenance_lock(&workshop).unwrap();
     assert!(optimization::apply_archive_locked(&lock, &game, Some(8)).is_err());
     assert_eq!(
         fs::read(game.join("ProjectZomboid64.json")).unwrap(),
@@ -131,7 +131,7 @@ fn source_hash_changes_require_cleanup_and_status_discovers_all_presets() {
         ),
     ];
     write_archive(&workshop, &entries);
-    let lock = optimization::acquire_maintenance_lock(&workshop).unwrap();
+    let lock = lock::acquire_maintenance_lock(&workshop).unwrap();
     assert_eq!(
         optimization::archive_status_locked(&lock, &game, None)
             .unwrap()
@@ -420,7 +420,7 @@ fn archive_apply_and_delete_everything_preserve_top_level_archive_for_reapply() 
     fs::create_dir_all(data.join("Workshop")).unwrap();
     fs::write(data.join("Workshop/Launcher.xml"), b"old nested archive").unwrap();
     let apply = |gb| {
-        let lock = optimization::acquire_maintenance_lock(&workshop).unwrap();
+        let lock = lock::acquire_maintenance_lock(&workshop).unwrap();
         optimization::apply_archive_locked(&lock, &game, Some(gb))
     };
     assert!(apply(8).unwrap().applied);
