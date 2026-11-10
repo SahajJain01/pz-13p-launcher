@@ -190,6 +190,12 @@ impl Manifest {
             if pack.size == 0 {
                 return Err(PackError::Invalid(format!("empty pack {}", pack.id)));
             }
+            // N-1: the empty-blob sentinel is never a real pack.
+            if pack.id == EMPTY_SHA256 {
+                return Err(PackError::Invalid(
+                    "pack id is the empty-content hash".to_owned(),
+                ));
+            }
             if packs.insert(pack.id.as_str(), pack.size).is_some() {
                 return Err(PackError::Invalid(format!("duplicate pack {}", pack.id)));
             }
@@ -216,6 +222,13 @@ impl Manifest {
                 }
                 continue_with_hash(&mut by_hash, file)?;
                 continue;
+            }
+            // N-2: the empty-content hash is only valid with size 0.
+            if file.sha256 == EMPTY_SHA256 {
+                return Err(PackError::Invalid(format!(
+                    "{} has the empty-content hash but size {}",
+                    file.path, file.size
+                )));
             }
             let Some(pack_size) = packs.get(blob.pack.as_str()) else {
                 return Err(PackError::Invalid(format!(
@@ -499,6 +512,27 @@ pub(crate) mod tests {
                 size: 0,
             })
         });
+    }
+
+    #[test]
+    fn empty_hash_is_reserved_for_size_zero_and_never_a_pack() {
+        // N-1: a pack listed under the empty-content hash is refused, even unreferenced.
+        let err = rejects(|m| {
+            m.packs.push(PackRef {
+                id: EMPTY_SHA256.to_owned(),
+                size: 10,
+            })
+        });
+        assert!(err.to_string().contains("empty-content hash"), "{err}");
+        // N-2: non-empty content claiming the empty hash is refused.
+        let err = rejects(|m| m.files[0].sha256 = EMPTY_SHA256.to_owned());
+        assert!(err.to_string().contains("empty-content hash"), "{err}");
+        // ...and size 0 still requires the empty hash (existing rule).
+        let mut bad = manifest();
+        let mut file = empty_entry("e");
+        file.sha256 = pack_id(9);
+        bad.files.push(file);
+        assert!(bad.validate().is_err());
     }
 
     #[test]
