@@ -16,8 +16,7 @@ Branch: `feat/self-hosted-pack`. Tasks run sequentially.
   reader/writer and has no Tauri dependency. The launcher and publisher depend on it by path.
 - Crates **[ruling]**: `ed25519-dalek` (v2, `rand_core` for keygen), `zstd`, `sha2` (existing),
   `hex`, `base64`, `serde`/`serde_json`, `ureq` v3 (rustls, blocking; the launcher runs native
-  work in `spawn_blocking` already), `rusty-s3` (S3 SigV4 presigning for R2, used only by the
-  publisher), `rayon` (publisher hashing), `tiny_http` (dev-dependency for range-serving tests),
+  work in `spawn_blocking` already), `rayon` (publisher hashing), `tiny_http` (dev-dependency for range-serving tests),
   `globset` (seed rules). Pin minor versions; commit the lockfile.
 - Bucket layout, JSON shapes, modes, limits and trust chain exactly as in the spec "Release format"
   and "File modes" sections. Channel name `stable`. Signature = ed25519 over the canonical JSON
@@ -45,22 +44,22 @@ seed semantics, delete-only-if-unmodified, range merging).
 
 ## Task 2: publisher CLI (`pz13p-publish`)
 
-Subcommands per spec. `publish --pack <dir> (--out <dir> | --config publish.toml) [--dry-run]
-[--seed-glob ...] --signing-key <file>`. Reads previous manifest from the target (local dir or
-`base_url`), scans + hashes (rayon), reuses blobs whose hash already exists in any previous pack
-(refs carried forward), packs new blobs, uploads packs → manifest → channel (channel last).
-Upload via presigned PUT URLs (rusty-s3 + ureq), retries, skip existing pack keys. Credentials
-from env vars `PZ13P_R2_ACCESS_KEY_ID` / `PZ13P_R2_SECRET_ACCESS_KEY`; `publish.toml` holds
-endpoint, bucket, region `auto`, public base_url. `keygen` writes `pack-signing.key` (0600) and
-prints the public key. `launcher` subcommand: given a Tauri bundle dir with `*-setup.exe` and
-`.sig`, upload them under `launcher/<version>/` and write `launcher/latest.json` (Tauri v2 static
-JSON format, `windows-x86_64`). Ship `publish.bat` + `publish.example.toml`. Tests: local `--out`
-round-trip, second publish uploads only changed blobs, dry-run writes nothing.
+Subcommands exactly as in the spec "Publisher" section (`keygen`, `publish`, `launcher`, `prune`);
+all write into a local/UNC `--site` folder, no network upload. `publish --pack <dir> --site <dir>
+--signing-key <file> [--dry-run] [--seed-glob ...]`: reads the previous manifest from the site,
+scans + hashes (rayon), reuses blobs already in previous packs, writes new packs (temp + rename),
+then the manifest, then atomically replaces `channel/stable.json` last. `keygen` writes
+`pack-signing.key` (restricted permissions) and prints the public key. `launcher`: given a Tauri
+bundle dir with `*-setup.exe` and `.sig`, copy under `launcher/<version>/` and write
+`launcher/latest.json` (Tauri v2 static JSON, `windows-x86_64`, URL from `--base-url`). `prune
+--keep N`. Ship `publish.bat`, `Caddyfile.example`, and `docs/hosting-windows.md`. Tests: site
+round-trip, second publish writes only changed blobs, dry-run writes nothing, interrupted publish
+(fail before channel swap) leaves the old channel valid, prune keeps everything the newest N need.
 
 ## Task 3: launcher sync engine (`src-tauri/src/sync/`)
 
 Channel fetch/verify, manifest fetch/verify/parse with limits, local index (`<root>/.pack/index.json`),
-planning via pack-core, ranged downloads with concurrency 8 + retries + resume (staging under
+planning via pack-core, ranged downloads with concurrency 4 + retries + resume (staging under
 `<root>/.pack/staging`), journalled commit (`<root>/.pack/installed.json` with `in_progress`),
 crash recovery, `pack-sync-progress` events (throttled ≤ 10/s), cancel support. All mutations go
 through `paths.rs` reparse-safe helpers under the maintenance lock; refuse while PZ runs. Tests
@@ -114,5 +113,5 @@ generated outside the repo (`~/.config/pz13p-staging/`).
 
 AGENTS.md (new structure, contract changes: install root replaces Workshop, cachedir relative
 path, new commands/events), README (player + owner sections), `docs/publishing.md` (owner guide:
-Cloudflare setup, R2 token, keygen, publish flow, launcher release flow, key custody). Version
+keygen, publish flow, launcher release flow, prune, key custody) and `docs/hosting-windows.md`. Version
 `0.5.0` in all three manifests. Final four-angle review, fix wave, rerun all gates.

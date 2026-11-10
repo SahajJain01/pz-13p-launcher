@@ -1,6 +1,6 @@
 # Self-hosted modpack delivery, delta updates and launcher self-update
 
-Status: approved for build by Sahaj (2026-11-10, "start the work and complete it end to end").
+Status: approved for build (hosting revised 2026-11-11: owner's Windows 10 server instead of R2) by Sahaj (2026-11-10, "start the work and complete it end to end").
 Calls marked **[call]** were made by the agent under that delegation and are listed for review.
 
 ## Intent
@@ -37,7 +37,8 @@ Who it serves:
 - Removing Steam: the game is still launched through Steam.
 - Moving an existing install to another folder after first install (v1: choose at first install;
   documented) **[call]**.
-- Garbage collection of old content on the host (cheap storage; deferred) **[call]**.
+- Automatic garbage collection on the host; the publisher offers a manual `prune --keep N`
+  **[call]** since disk is the owner's.
 
 ## Anti-goals (failure even if it "works")
 
@@ -50,9 +51,18 @@ Who it serves:
 ## Constraints
 
 - Windows production target; development and tests run on Linux with temporary fixtures only.
-- Hosting: Cloudflare R2 behind a custom domain (S3-compatible API for upload, plain HTTPS + Range
-  for download). Must also work from any static host that supports HTTP Range.
-- Credentials (R2 keys, signing private keys) never enter the repo, chat, or launcher binary.
+- Hosting (revised 2026-11-11, owner's choice): the owner's own **Windows 10 server**. Files are
+  served as static files over HTTPS with HTTP Range support; no server-side code. Default web
+  server: **Caddy for Windows** **[call]** (single exe, automatic Let's Encrypt TLS, Range support,
+  runs as a Windows service). IIS is an acceptable alternative. Must keep working from any static
+  host that supports Range (R2/S3 remains possible later without format changes).
+- HTTPS is required (the Tauri updater rejects plain HTTP); a DNS name such as
+  `cdn.13thpandemic.net` must point at the server, with ports 80/443 reachable for certificates.
+- Bandwidth is the owner's upload link. The launcher caps concurrent downloads (4) **[call]** and
+  every full install is ~9-10 GB compressed, so a release day with many fresh installs is bounded by
+  that link, and may compete with the game server if it shares the machine.
+- Credentials: none for upload (publishing writes to a local or network folder). Signing private
+  keys never enter the repo, chat, or launcher binary.
 
 ## Approaches considered
 
@@ -101,6 +111,10 @@ All JSON, UTF-8. Paths are `/`-separated, relative to `<root>`, validated with t
 - `packs/<sha256-of-pack>.pack`: concatenated blobs, immutable.
 - `launcher/latest.json` + installers: Tauri updater format.
 
+The whole tree lives in one folder (the web root). Publishing writes packs and the manifest first,
+then replaces `channel/stable.json` by write-to-temp + atomic rename, so a reader never sees a
+channel that points at missing content.
+
 Trust chain: compiled-in ed25519 public key → signed channel → manifest SHA-256 → per-file
 SHA-256. Blobs are content-addressed by uncompressed SHA-256 and deduplicated across releases.
 
@@ -120,7 +134,7 @@ SHA-256. Blobs are content-addressed by uncompressed SHA-256 and deduplicated ac
 2. Plan: compare manifest to the local state using a local index (`path,size,mtime → sha256`)
    with full rehash of any mismatch. Output: blobs to fetch, files to delete, seeds to write.
 3. Fetch: group needed blobs by pack, merge ranges with gaps ≤ 1 MiB, download with bounded
-   concurrency (8), retries with backoff, resumable. Decompress, verify SHA-256, write into
+   concurrency (4), retries with backoff, resumable. Decompress, verify SHA-256, write into
    `<root>\.pack\staging\` keyed by hash.
 4. Commit: under the existing maintenance lock, journalled (`installed.json` records
    `in_progress` target), move each verified staged file into place (atomic rename, reparse
@@ -145,20 +159,21 @@ root, installed release, channel release, and "Verify files" (full rehash + repa
 `tauri.conf.json`. Checked at startup before pack sync; prompts "Update launcher" and restarts.
 Base URL and pack public key are compiled in from `src-tauri/distribution.json` **[call]**.
 
-### Publisher (`src-tauri/src/bin/pz13p-publish.rs`, same crate) **[call]**
+### Publisher (`src-tauri/crates/pz13p-publish`, workspace member) **[call]**
 
 ```text
-pz13p-publish keygen --out <dir>                  ed25519 pack-signing keypair
-pz13p-publish publish --pack <folder> --config publish.toml [--dry-run]
-pz13p-publish publish --pack <folder> --out <dir>  write bucket tree locally (tests / rclone)
-pz13p-publish launcher --bundle <dir> --notes …    upload installer + .sig, write latest.json
+pz13p-publish keygen --out <dir>                         ed25519 pack-signing keypair
+pz13p-publish publish --pack <folder> --site <webroot> --signing-key <file> [--dry-run]
+pz13p-publish launcher --bundle <dir> --site <webroot> --notes <text>
+pz13p-publish prune --site <webroot> --keep <N>
 ```
 
-`--pack` points at a folder laid out like `<root>` (`mods/13thPandemic/...`). Publish reads the
-live manifest, hashes the folder, packs and uploads only new blobs, uploads the manifest, then
-replaces the channel object last. Credentials come from environment variables
-(`PZ13P_R2_ACCESS_KEY_ID`, `PZ13P_R2_SECRET_ACCESS_KEY`) and the signing key from a file path,
-never from command-line arguments. A `publish.bat` wrapper gives the owner a double-click flow.
+`--pack` points at a folder laid out like `<root>` (`mods/13thPandemic/...`). `--site` is the web
+root folder Caddy serves, normally on the server itself (a UNC path to it also works). Publish reads
+the live manifest from `--site`, hashes the pack folder, writes only new packs, writes the manifest,
+then atomically replaces the channel last. `prune` deletes packs and manifests not referenced by
+the newest N releases. `publish.bat` gives the owner a double-click flow. `docs/hosting-windows.md`
+covers Caddy install, the Caddyfile, running it as a service, firewall and DNS.
 
 ### Migration from Workshop
 
