@@ -159,6 +159,7 @@ enum HistoryFile {
 
 pub const HISTORY_MISSING: &str = "release history was missing";
 pub const HISTORY_UNREADABLE: &str = "release history was unreadable";
+pub const HISTORY_EMPTY: &str = "release history was empty";
 
 /// Why [`load_history`] returned an empty history.
 #[derive(Debug)]
@@ -246,6 +247,37 @@ pub enum Reconciled {
     Lost(String),
 }
 
+/// Decides whether the history as read can be trusted as complete. The single rule for
+/// publish and prune: returns the reason it cannot, or `None` when it can.
+///
+/// - an unreadable file is a loss;
+/// - a history that lists no release (no file, a legacy `[]`, or `"releases": []`) while
+///   manifests exist on disk cannot say which of them are real, with or without a live
+///   channel, so it is a loss too. An empty history never describes a site with releases.
+///
+/// A history already marked incomplete stays so ([`History::mark_incomplete`] keeps the first
+/// reason); that is not decided here.
+pub fn history_gap(
+    history: &History,
+    loss: Option<&HistoryLoss>,
+    on_disk: &BTreeSet<String>,
+) -> Option<String> {
+    match loss {
+        Some(HistoryLoss::Unreadable { error, .. }) => {
+            Some(format!("{HISTORY_UNREADABLE} ({error})"))
+        }
+        _ if history.releases.is_empty() && !on_disk.is_empty() => Some(
+            if matches!(loss, Some(HistoryLoss::Missing)) {
+                HISTORY_MISSING
+            } else {
+                HISTORY_EMPTY
+            }
+            .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
 /// Brings the history in line with the live channel.
 ///
 /// A publish that dies after its channel swap but before its history write leaves a live
@@ -253,21 +285,17 @@ pub enum Reconciled {
 /// channel and prune would then delete it as a never-published orphan. The missing live release
 /// is appended (it is the newest publish) with the channel's hash and publish time.
 ///
-/// A lost history (missing while a channel exists, or unreadable) is never rebuilt from the
-/// manifests on disk: only the live release is recorded and the history is marked incomplete,
-/// so prune deletes nothing until the owner runs `prune --accept-history`.
+/// A lost history (see [`history_gap`]: unreadable, or listing no release while manifests are
+/// on disk) is never rebuilt from the manifests on disk: only the live release is recorded and
+/// the history is marked incomplete, so prune deletes nothing until the owner runs
+/// `prune --accept-history`. Publish and prune both call this, so they agree.
 pub fn reconcile_history(
     history: &mut History,
     loss: Option<&HistoryLoss>,
     live: Option<&Channel>,
+    on_disk: &BTreeSet<String>,
 ) -> Reconciled {
-    let lost = match loss {
-        Some(HistoryLoss::Unreadable { error, .. }) => {
-            Some(format!("{HISTORY_UNREADABLE} ({error})"))
-        }
-        Some(HistoryLoss::Missing) if live.is_some() => Some(HISTORY_MISSING.to_owned()),
-        _ => None,
-    };
+    let lost = history_gap(history, loss, on_disk);
     if let Some(reason) = &lost {
         history.mark_incomplete(reason);
     }

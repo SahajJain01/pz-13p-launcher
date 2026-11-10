@@ -20,7 +20,7 @@ use anyhow::{bail, Context, Result};
 use pack_core::is_sha256_hex;
 
 use crate::fsutil::{is_temp_name, remove_file_retry, SiteLock};
-use crate::site::{self, History, HistoryLoss, HISTORY_MISSING};
+use crate::site::{self, History, HistoryLoss};
 
 #[derive(Clone, Debug, Default)]
 pub struct PruneSummary {
@@ -41,6 +41,10 @@ pub struct PruneSummary {
     pub unlisted_releases: Vec<String>,
     /// `--accept-history` cleared an incomplete history in this run.
     pub accepted_history: bool,
+    /// `--accept-history` was given but ignored: the history was found incomplete only in this
+    /// run, so the owner has not seen the list yet. The flag is saved (unless a dry run) and
+    /// nothing is deleted; the owner re-runs with `--accept-history` after checking.
+    pub accept_refused: bool,
     /// The `--keep` value, for the message printed while the history is incomplete.
     pub keep: usize,
     /// Files that could not be deleted (usually in use by the web server), with the error.
@@ -143,15 +147,14 @@ pub fn prune(
     let channel = site::read_channel_unverified(site_dir)?;
     let live = channel.as_ref().map(|c| c.release.as_str());
     let (mut history, loss) = site::load_history(site_dir)?;
+    // `--accept-history` only counts once an earlier run saved the incomplete flag (and so
+    // printed the list the owner is accepting).
+    let flag_was_saved = history.incomplete;
+    let on_disk = site::manifests_on_disk(site_dir)?;
     // A live release missing from the history (publish died after its channel swap) is a real
     // release: put it back before ranking, or it would be taken for an orphan once it is no
     // longer live. A lost history keeps only the live release and is marked incomplete.
-    site::reconcile_history(&mut history, loss.as_ref(), channel.as_ref());
-    let on_disk = site::manifests_on_disk(site_dir)?;
-    // No history and no channel, but manifests on disk: nothing says which are real.
-    if matches!(loss, Some(HistoryLoss::Missing)) && !on_disk.is_empty() {
-        history.mark_incomplete(HISTORY_MISSING);
-    }
+    site::reconcile_history(&mut history, loss.as_ref(), channel.as_ref(), &on_disk);
     let ranking = rank(&on_disk, &history, live);
     let temp = temp_files(site_dir);
     let mut summary = PruneSummary {
@@ -159,13 +162,18 @@ pub fn prune(
         ..PruneSummary::default()
     };
 
-    if history.incomplete && !accept_history {
+    let accept_refused = history.incomplete && accept_history && !flag_was_saved;
+    if history.incomplete && (!accept_history || accept_refused) {
         // Delete no release or pack: an unlisted manifest may be a real release whose history
-        // entry was lost. Only temp leftovers go. The reconciled history is persisted.
+        // entry was lost. Only temp leftovers go (and nothing at all when `--accept-history`
+        // is refused). The reconciled history is persisted.
         summary.history_incomplete = Some(history.reason().to_owned());
         summary.kept_releases = ranking.ranked;
         summary.unlisted_releases = ranking.orphans;
-        delete_temp_files(temp, dry_run, &mut summary);
+        summary.accept_refused = accept_refused;
+        if !accept_refused {
+            delete_temp_files(temp, dry_run, &mut summary);
+        }
         persist(site_dir, &history, loss.as_ref(), dry_run)?;
         return Ok(summary);
     }
@@ -329,11 +337,25 @@ impl PruneSummary {
                     self.kept_releases.join(", ")
                 }
             );
-            eprintln!(
-                "  If none of them is a real release players may still need (or after restoring \
-                 history.json from a backup), run: prune --keep {} --accept-history",
-                self.keep
-            );
+            if self.accept_refused {
+                eprintln!(
+                    "  --accept-history was ignored: the history was found incomplete only in \
+                     this run, so nothing was deleted. {}Check the list above, then re-run: \
+                     prune --keep {} --accept-history",
+                    if dry_run {
+                        "Run prune once without --dry-run to record this, then check the list. "
+                    } else {
+                        "The incomplete mark is now saved. "
+                    },
+                    self.keep
+                );
+            } else {
+                eprintln!(
+                    "  If none of them is a real release players may still need (or after \
+                     restoring history.json from a backup), run: prune --keep {} --accept-history",
+                    self.keep
+                );
+            }
         }
         if self.accepted_history {
             println!(

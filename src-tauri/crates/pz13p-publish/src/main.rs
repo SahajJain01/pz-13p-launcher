@@ -45,7 +45,8 @@ enum Command {
         /// pack-signing.key from `keygen`.
         #[arg(long)]
         signing_key: Option<PathBuf>,
-        /// Release id (default: UTC time, YYYYMMDD-HHMMSS).
+        /// Release id (default: UTC time, YYYYMMDD-HHMMSS). Must be new: an id already published
+        /// or with a manifest on disk is refused.
         #[arg(long)]
         release: Option<String>,
         /// Glob of files installed as `seed` (only when missing); repeat for more. Replaces the
@@ -99,8 +100,9 @@ enum Command {
         /// Report what would be deleted; delete nothing.
         #[arg(long)]
         dry_run: bool,
-        /// Accept an incomplete publish history (lost or unreadable) as complete: releases it
-        /// does not list are treated as never published and deleted. Check the list first.
+        /// Accept an incomplete publish history (lost, unreadable or empty) as complete: releases
+        /// it does not list are treated as never published and deleted. Only takes effect once an
+        /// earlier run saved the incomplete mark (and printed the list); otherwise it is ignored.
         #[arg(long)]
         accept_history: bool,
     },

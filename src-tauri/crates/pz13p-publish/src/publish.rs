@@ -174,14 +174,17 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     };
 
     let live = site::read_live(site_dir, &verifying)?;
+    let on_disk = site::manifests_on_disk(site_dir)?;
     let (mut history, loss) = site::load_history(site_dir)?;
     // A live release missing from the history (an earlier publish died after its channel swap)
     // goes back in before anything else, so it stays a counted release once it is replaced. A
     // lost history records only the live release and is marked incomplete (never guessed).
+    // Same rule as prune (`site::history_gap`).
     let reconciled = site::reconcile_history(
         &mut history,
         loss.as_ref(),
         live.as_ref().map(|l| &l.channel),
+        &on_disk,
     );
     match &reconciled {
         Reconciled::Unchanged => {}
@@ -221,9 +224,24 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
             if published.contains(release.as_str()) {
                 bail!("release {release:?} was already published; choose another --release");
             }
+            // A manifest is never replaced, whatever the history says: an unlisted manifest
+            // may be a real release whose history entry was lost.
+            if on_disk.contains(release) {
+                bail!(
+                    "release {release:?} already has a manifest ({}); choose another --release",
+                    site::manifest_path(site_dir, release).display()
+                );
+            }
             release.clone()
         }
-        None => default_release(&published),
+        // The default id skips published releases and every manifest on disk.
+        None => default_release(
+            &published
+                .iter()
+                .copied()
+                .chain(on_disk.iter().map(String::as_str))
+                .collect(),
+        ),
     };
     let previous = live.as_ref().map(|live| &live.manifest);
     say!(
@@ -577,14 +595,14 @@ fn pack_has_size(path: &Path, size: u64) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
 }
 
-fn default_release(published: &BTreeSet<&str>) -> String {
+fn default_release(taken: &BTreeSet<&str>) -> String {
     let base = fsutil::release_stamp(fsutil::now_secs());
-    if !published.contains(base.as_str()) {
+    if !taken.contains(base.as_str()) {
         return base;
     }
     (2..)
         .map(|n| format!("{base}-{n}"))
-        .find(|candidate| !published.contains(candidate.as_str()))
+        .find(|candidate| !taken.contains(candidate.as_str()))
         .expect("unbounded candidates")
 }
 

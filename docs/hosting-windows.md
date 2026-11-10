@@ -205,7 +205,8 @@ later publishes only compress changed files.
 
 Options (command prompt, `pz13p-publish.exe publish --help`): `--dry-run` reports what would be
 published without writing anything; `--release <id>` sets the release name (default is the UTC
-time, `YYYYMMDD-HHMMSS`); `--force` publishes even if nothing changed.
+time, `YYYYMMDD-HHMMSS`; an id that was already published, or whose `manifests\<id>.json.zst`
+already exists, is refused, because a manifest is never replaced); `--force` publishes even if nothing changed.
 
 Check from outside: `https://cdn.13thpandemic.net/channel/stable.json` shows the new `release`.
 
@@ -251,11 +252,13 @@ interrupted right after its final switch), publish and prune add it back first, 
 mistaken for a "never published" manifest.
 
 **If `history.json` is lost.** When `history.json` is missing (for example the site was copied
-without the `.publisher` folder) or unreadable, the publisher cannot tell older real releases
-from leftovers of failed publishes, and it never guesses from file dates. Publish and prune then
-record only the live release, mark the history incomplete (`"incomplete": true` in
-`history.json`) and print `warning: release history was missing` (or `... was unreadable`; an
-unreadable file is first saved as `.publisher\history.unreadable-<time>.json`). While the
+without the `.publisher` folder), unreadable, or lists no release at all while manifests exist,
+the publisher cannot tell older real releases from leftovers of failed publishes, and it never
+guesses from file dates. This holds whether or not `channel\stable.json` still exists. Publish
+and prune apply the same rule: they record only the live release (if any), mark the history
+incomplete (`"incomplete": true` in `history.json`) and print `warning: release history was
+missing` (or `... was unreadable` / `... was empty`; an unreadable file is first saved as
+`.publisher\history.unreadable-<time>.json`). While the
 history is incomplete, prune deletes **no** release or pack, only leftover temp files. It lists
 the releases in the history and the manifests that are not in it, and prints:
 
@@ -265,7 +268,7 @@ warning: the publish history is incomplete (release history was missing); no rel
 
 To resolve it, best restore `site\.publisher\history.json` from a backup. Otherwise, wait until
 players have moved to a release in the history (normally one or two publishes later), check the
-list, and run:
+list printed by an earlier publish or prune, and run:
 
 ```bat
 pz13p-publish.exe prune --site C:\pz13p\site --keep 3 --accept-history --dry-run
@@ -274,7 +277,12 @@ pz13p-publish.exe prune --site C:\pz13p\site --keep 3 --accept-history
 
 `--accept-history` clears the incomplete mark and treats only the releases listed in the history
 as real: every manifest not in it is deleted as "never published", together with the packs only
-it used. Keep `.publisher\` whenever you copy or move the site (section 11).
+it used. It only takes effect once an earlier run (a publish, or a prune without `--dry-run`)
+has saved the incomplete mark, so you have seen the list first. Given in the same run that
+finds the history incomplete, it is ignored: prune prints the list, saves the mark, deletes
+nothing (not even temp files) and asks you to check the list and run it again. Do not put
+`--accept-history` in a scheduled task. Keep `.publisher\` whenever you copy or move the site
+(section 11).
 
 If Caddy is in the middle of sending a pack, Windows may not let prune delete it. Prune then
 prints `warning: could not delete ...`, carries on with everything else, and exits with an
