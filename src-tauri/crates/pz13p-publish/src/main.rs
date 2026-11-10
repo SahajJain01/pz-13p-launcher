@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use pz13p_publish::config::PublishConfig;
 use pz13p_publish::fsutil::human_bytes;
 use pz13p_publish::launcher::{publish_launcher, LauncherOptions};
-use pz13p_publish::publish::{publish, PublishOptions};
+use pz13p_publish::publish::{publish, LiveButIncomplete, PublishOptions};
 use pz13p_publish::{keygen, prune, verify};
 
 /// Publish the 13th Pandemic pack and launcher updates into a static web root.
@@ -207,7 +207,13 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error:#}");
-            ExitCode::FAILURE
+            // The new release went live but its bookkeeping failed: a distinct code so scripts
+            // do not tell the operator that nothing changed for players.
+            if error.downcast_ref::<LiveButIncomplete>().is_some() {
+                ExitCode::from(LiveButIncomplete::EXIT_CODE)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

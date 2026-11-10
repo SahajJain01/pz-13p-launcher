@@ -173,7 +173,17 @@ After you update the game server's mods:
 3. At the end it prints the release id, how many files were added/changed/removed and how much
    new data was written. If nothing changed it says so and publishes nothing.
 
-If it prints **PUBLISH FAILED**, nothing changed for players: the previous release stays live.
+If it fails, read the `error:` line above the **PUBLISH FAILED** banner:
+
+- If the error says **`release <id> IS LIVE; post-publish bookkeeping failed`**, the new release
+  *did* go live (players get it), but the last step (re-reading the channel or saving
+  `site\.publisher\history.json`) failed, for example because the disk is full or antivirus
+  locked the file. In this case the banner's "nothing they download changed" is wrong. The
+  program exits with code 2 instead of 1. Fix the cause and run `publish.bat` (or `prune`) again;
+  it puts the release back in the history ("note: the live release was missing from the publish
+  history ... added it back"), so a later prune still counts it.
+- Any other error: nothing changed for players; the previous release stays live.
+
 Fix what the message says and run it again. Common messages:
 
 - *path(s) cannot be published*: a file name Windows or the launcher cannot use (for example
@@ -207,9 +217,11 @@ pz13p-publish.exe verify --site C:\pz13p\site --public-key C:\pz13p\keys\pack-si
 manifest hash, every pack's size and SHA-256, and unpacks every file against its hash. It prints
 `Release ... verified` or names the damaged file. It only reads.
 
-Each publish also re-checks the SHA-256 of every pack of the live release before reusing it
-(this adds a read of the existing packs to every publish). A damaged pack is never reused: its
-files are stored again, so publishing again repairs a damaged site.
+When a publish writes a new release, it first re-checks the SHA-256 of every live pack the new
+release reuses (this adds a read of those packs to that publish). A damaged pack is never
+reused: its files are stored again. `--dry-run` and a run that finds no changes check existing
+packs by size only and read none of them, so they stay fast; a pack damaged without a size
+change (bit rot) is caught by `verify`, and `publish --force` then repairs the site.
 
 ## 9. Prune old releases
 
@@ -231,7 +243,9 @@ Only releases that actually went live count toward N (they are listed in
 `site\.publisher\history.json`). A manifest left behind by a publish that failed before its
 final switch was never seen by players; prune reports it as "never published" and deletes it
 without counting it. If `history.json` is missing (for example the site was copied without the
-`.publisher` folder), prune orders releases by file date instead and says so.
+`.publisher` folder), prune orders releases by file date instead and says so. If the live
+release is missing from `history.json` (a publish was interrupted right after its final switch),
+publish and prune add it back first, so it is never mistaken for a "never published" manifest.
 
 If Caddy is in the middle of sending a pack, Windows may not let prune delete it. Prune then
 prints `warning: could not delete ...`, carries on with everything else, and exits with an

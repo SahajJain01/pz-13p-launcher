@@ -947,3 +947,151 @@ fn a_damaged_pack_of_the_same_size_is_never_reused() {
     assert_eq!(files, source_files(&fx.pack));
     crate::verify::verify(&fx.site, &public).unwrap();
 }
+
+// ---- Review round 2 ----
+
+/// N-1 repro: r2 went live but its history entry was never written (publish died after the
+/// channel swap). The next publish must count r2 as a real release, so prune keeps it.
+#[test]
+fn a_live_release_missing_from_history_is_reconciled_and_never_pruned_as_an_orphan() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    put(&fx.pack, "mods/13thPandemic/v2.txt", &noise(70, 9_000));
+    publish(&options(&fx, "r2")).unwrap();
+    let r2 = site::read_manifest(&fx.site, "r2", None).unwrap();
+    // Simulate the crash window: r2 is live, history only has r1.
+    let mut history = site::read_history(&fx.site).unwrap();
+    history.retain(|h| h.release != "r2");
+    site::write_history(&fx.site, &history).unwrap();
+
+    // prune alone (dry run) already counts the live r2 and writes nothing.
+    let dry = prune(&fx.site, 3, true).unwrap();
+    assert_eq!(dry.kept_releases, ["r1", "r2"]);
+    assert!(dry.orphan_releases.is_empty());
+    assert_eq!(history_releases(&fx.site), ["r1"]);
+
+    put(&fx.pack, "mods/13thPandemic/v3.txt", &noise(71, 9_000));
+    publish(&options(&fx, "r3")).unwrap();
+    assert_eq!(history_releases(&fx.site), ["r1", "r2", "r3"]);
+    let entry = site::read_history(&fx.site).unwrap().remove(1);
+    let channel_r2_sha =
+        pack_core::sha256_hex(&fs::read(site::manifest_path(&fx.site, "r2")).unwrap());
+    assert_eq!(entry.manifest_sha256, channel_r2_sha);
+
+    let dry = prune(&fx.site, 3, true).unwrap();
+    assert_eq!(dry.kept_releases, ["r1", "r2", "r3"]);
+    assert!(dry.deleted_releases.is_empty() && dry.orphan_releases.is_empty());
+    let summary = prune(&fx.site, 2, false).unwrap();
+    assert_eq!(summary.kept_releases, ["r2", "r3"]);
+    assert_eq!(summary.deleted_releases, ["r1"]);
+    assert!(summary.orphan_releases.is_empty());
+    rebuild(&fx.site, &r2);
+}
+
+/// prune on its own also puts the missing live release back (non-dry) before ranking.
+#[test]
+fn prune_reconciles_a_live_release_missing_from_history() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    put(&fx.pack, "mods/13thPandemic/v2.txt", &noise(72, 9_000));
+    publish(&options(&fx, "r2")).unwrap();
+    site::write_history(&fx.site, &site::read_history(&fx.site).unwrap()[..1]).unwrap();
+    let summary = prune(&fx.site, 5, false).unwrap();
+    assert_eq!(summary.kept_releases, ["r1", "r2"]);
+    assert_eq!(history_releases(&fx.site), ["r1", "r2"]);
+}
+
+/// A publish whose history was lost keeps every older release counted (rebuilt from file
+/// times), instead of making them all orphans of the one new entry.
+#[test]
+fn publish_rebuilds_a_lost_history_from_the_manifests_on_disk() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    put(&fx.pack, "mods/13thPandemic/v2.txt", &noise(73, 9_000));
+    publish(&options(&fx, "r2")).unwrap();
+    fs::remove_file(site::history_path(&fx.site)).unwrap();
+    put(&fx.pack, "mods/13thPandemic/v3.txt", &noise(74, 9_000));
+    publish(&options(&fx, "r3")).unwrap();
+    assert_eq!(history_releases(&fx.site), ["r1", "r2", "r3"]);
+    let dry = prune(&fx.site, 3, true).unwrap();
+    assert!(
+        dry.deleted_releases.is_empty(),
+        "{:?}",
+        dry.deleted_releases
+    );
+}
+
+/// O-1: a failure after the channel swap says the release IS LIVE, and is repaired next run.
+#[test]
+fn failure_after_channel_swap_reports_the_release_as_live() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    put(&fx.pack, "mods/13thPandemic/v2.txt", &noise(75, 9_000));
+    let mut failing = options(&fx, "r2");
+    failing.fail_after_channel = true;
+    let error = publish(&failing).unwrap_err();
+    let live = error
+        .downcast_ref::<crate::publish::LiveButIncomplete>()
+        .expect("typed post-swap error");
+    assert_eq!(live.release, "r2");
+    let text = error.to_string();
+    assert!(
+        text.contains("release r2 IS LIVE; post-publish bookkeeping failed: injected failure after channel swap; re-run publish or prune to reconcile"),
+        "{text}"
+    );
+    // The channel really is r2, and the history does not have it yet.
+    let (manifest, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(manifest.release, "r2");
+    assert_eq!(files, source_files(&fx.pack));
+    assert_eq!(history_releases(&fx.site), ["r1"]);
+    // The lock was released; the next run (here a no-change publish) reconciles the history.
+    let again = publish(&options(&fx, "r3")).unwrap();
+    assert!(!again.published);
+    assert_eq!(history_releases(&fx.site), ["r1", "r2"]);
+    // An ordinary failure is not the typed error.
+    let mut before = options(&fx, "r4");
+    before.force = true;
+    before.fail_before_channel = true;
+    let error = publish(&before).unwrap_err();
+    assert!(error
+        .downcast_ref::<crate::publish::LiveButIncomplete>()
+        .is_none());
+}
+
+/// O-3: `--dry-run` and the no-change path read no pack bytes. An unreadable live pack (same
+/// size) does not stop them; a real publish that reuses it checks it and re-stores its blobs.
+#[cfg(unix)]
+#[test]
+fn dry_run_and_no_change_never_open_the_live_packs() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    let (first, _) = reconstruct(&fx.site, &fx.verifying);
+    let victim = site::pack_path(&fx.site, &first.packs[0].id);
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&victim).is_ok() {
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        eprintln!("skipped: running with permissions that ignore file modes");
+        return;
+    }
+    // No changes: nothing published, no pack read.
+    let same = publish(&options(&fx, "r2")).unwrap();
+    assert!(!same.published);
+    // Dry run with a change: succeeds and counts every old blob as reused (size check only).
+    put(&fx.pack, "mods/13thPandemic/v2.txt", &noise(76, 9_000));
+    let mut dry = options(&fx, "r2");
+    dry.dry_run = true;
+    let summary = publish(&dry).unwrap();
+    assert_eq!((summary.added, summary.new_blobs), (1, 1));
+    assert!(!site::manifest_path(&fx.site, "r2").exists());
+
+    // A real publish verifies what it reuses: the unreadable pack fails the check and its
+    // blobs are stored again (into a new pack; the unreadable file is left alone or replaced).
+    let summary = publish(&options(&fx, "r2")).unwrap();
+    assert!(summary.published);
+    assert!(summary.new_blobs > 1, "{}", summary.new_blobs);
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+    let (second, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(second.release, "r2");
+    assert_eq!(files, source_files(&fx.pack));
+}

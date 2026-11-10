@@ -5,7 +5,8 @@
 //! or live in the channel. A manifest that is neither is an orphan left by a publish that failed
 //! before its channel swap; no player ever saw it, so it never counts and is deleted. Without
 //! any history (lost, or a site copied without `.publisher/`) the order falls back to manifest
-//! modification times.
+//! modification times. A live release missing from the history (a publish that died after its
+//! channel swap) is added back first; see [`site::reconcile_history`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
-use pack_core::{is_sha256_hex, validate_release_id};
+use pack_core::is_sha256_hex;
 
 use crate::fsutil::{is_temp_name, remove_file_retry, SiteLock};
 use crate::site::{self, HistoryEntry};
@@ -34,36 +35,6 @@ pub struct PruneSummary {
     /// Files that could not be deleted (usually in use by the web server), with the error.
     /// They are left in place; the next prune removes them.
     pub failed: Vec<(PathBuf, String)>,
-}
-
-/// Release ids with a manifest on disk, with the manifest's modification time.
-fn manifests_on_disk(site_dir: &Path) -> Result<BTreeMap<String, SystemTime>> {
-    let dir = site_dir.join("manifests");
-    let mut out = BTreeMap::new();
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(release) = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".json.zst"))
-        else {
-            continue;
-        };
-        if validate_release_id(release).is_err() {
-            continue;
-        }
-        let modified = entry
-            .metadata()?
-            .modified()
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        out.insert(release.to_owned(), modified);
-    }
-    Ok(out)
 }
 
 /// Releases that count toward `--keep`, oldest first, and the orphan manifests.
@@ -136,9 +107,15 @@ pub fn prune(site_dir: &Path, keep: usize, dry_run: bool) -> Result<PruneSummary
     };
     let channel = site::read_channel_unverified(site_dir)?;
     let live = channel.as_ref().map(|c| c.release.as_str());
-    let history = site::read_history(site_dir)?;
-    let on_disk = manifests_on_disk(site_dir)?;
-    let ranking = rank(&on_disk, &history, live);
+    let mut history = site::read_history(site_dir)?;
+    let history_missing = history.is_empty();
+    // A live release missing from the history (publish died after its channel swap) is a real
+    // release: put it back before ranking, or it would be taken for an orphan once it is no
+    // longer live. Persisted with the history write below (not in a dry run).
+    site::reconcile_history(site_dir, &mut history, channel.as_ref())?;
+    let on_disk = site::manifests_on_disk(site_dir)?;
+    let mut ranking = rank(&on_disk, &history, live);
+    ranking.history_missing |= history_missing;
 
     let mut keep_set: BTreeSet<String> = ranking.ranked.iter().rev().take(keep).cloned().collect();
     if let Some(live) = live {

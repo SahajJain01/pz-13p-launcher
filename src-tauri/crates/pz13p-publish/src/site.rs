@@ -9,19 +9,21 @@
 //! <site>/.publisher/                   lock + history (not needed by clients; hidden by Caddy)
 //! ```
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use pack_core::limits::CHANNEL_NAME;
 use pack_core::{
     channel_object_path, decode_manifest, manifest_object_path, pack_object_path, parse_channel,
-    sha256_hex, Channel, Manifest, ValidatedManifest, VerifyingKey,
+    sha256_hex, validate_release_id, Channel, Manifest, ValidatedManifest, VerifyingKey,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::fsutil::{write_atomic, PUBLISHER_DIR};
+use crate::fsutil::{rfc3339, write_atomic, PUBLISHER_DIR};
 
 pub const HISTORY_FILE: &str = "history.json";
 
@@ -119,6 +121,88 @@ pub fn read_history(site: &Path) -> Result<Vec<HistoryEntry>> {
             serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
         }
     }
+}
+
+/// Release ids with a manifest on disk, with the manifest's modification time.
+pub fn manifests_on_disk(site: &Path) -> Result<BTreeMap<String, SystemTime>> {
+    let dir = site.join("manifests");
+    let mut out = BTreeMap::new();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(out),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(release) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json.zst"))
+        else {
+            continue;
+        };
+        if validate_release_id(release).is_err() {
+            continue;
+        }
+        let modified = entry
+            .metadata()?
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        out.insert(release.to_owned(), modified);
+    }
+    Ok(out)
+}
+
+/// Brings the history in line with the live channel; returns true when it changed.
+///
+/// A publish that dies (crash, kill, disk full) after its channel swap but before its history
+/// write leaves a live release missing from the history. Without this, the next publish would
+/// push it out of the channel and prune would then treat it as a never-published orphan and
+/// delete it while players may still be updating from it. The missing live release is
+/// appended (it is the newest publish), with the channel's hash and publish time.
+///
+/// An empty history with a live channel (history lost, or a site copied without `.publisher/`)
+/// is not given just the live entry, which would turn every other release into an orphan.
+/// Instead it is rebuilt from the manifests on disk, oldest file time first, live last: the
+/// same order prune falls back to without a history.
+pub fn reconcile_history(
+    site: &Path,
+    history: &mut Vec<HistoryEntry>,
+    live: Option<&Channel>,
+) -> Result<bool> {
+    let Some(live) = live else {
+        return Ok(false);
+    };
+    if history.iter().any(|entry| entry.release == live.release) {
+        return Ok(false);
+    }
+    if history.is_empty() {
+        let mut by_time: Vec<(SystemTime, String)> = manifests_on_disk(site)?
+            .into_iter()
+            .filter(|(release, _)| *release != live.release)
+            .map(|(release, time)| (time, release))
+            .collect();
+        by_time.sort();
+        for (time, release) in by_time {
+            let path = manifest_path(site, &release);
+            // The hash is informational; an unreadable manifest is still a release to rank.
+            let manifest_sha256 = fs::read(&path).map(|b| sha256_hex(&b)).unwrap_or_default();
+            let secs = time
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs());
+            history.push(HistoryEntry {
+                release,
+                manifest_sha256,
+                published_at: rfc3339(secs),
+            });
+        }
+    }
+    history.push(HistoryEntry {
+        release: live.release.clone(),
+        manifest_sha256: live.manifest_sha256.clone(),
+        published_at: live.published_at.clone(),
+    });
+    Ok(true)
 }
 
 pub fn write_history(site: &Path, history: &[HistoryEntry]) -> Result<()> {
