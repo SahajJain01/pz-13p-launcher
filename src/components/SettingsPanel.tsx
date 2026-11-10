@@ -25,6 +25,8 @@ export type LauncherSettings = { readonly useAgent: boolean; readonly allocation
 type SettingsPanelProps = {
   readonly archivePath: string;
   readonly optimizationError: string | null;
+  /** The launcher's current operation error; shown here while Settings is open. */
+  readonly lastError: string | null;
   readonly dataPath: string;
   readonly gamePath: string;
   readonly log: readonly string[];
@@ -71,6 +73,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
         </div>
         <ActionButton autoFocus aria-label="Close Settings" onClick={props.onClose}>Close</ActionButton>
       </header>
+
+      {props.lastError ? <p className="main-alert settings-panel__alert" role="alert">{props.lastError}</p> : null}
 
       <SettingsSection title="Folders" description="Detected locations used by the launcher.">
         <div className="path-list">

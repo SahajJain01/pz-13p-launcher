@@ -21,7 +21,8 @@ mockIPC(async (command, args) => {
     }
     case "get_optimization_status": return { state: applied ? "applied" : "not_applied", files: applied ? 125 : 0, destination_root: "D:\\SteamLibrary\\steamapps\\common\\ProjectZomboid", available_allocations: available };
     case "apply_optimizations": applied = true; return { already: false, applied: true, copied: 100, replaced: 25, source: "QA archive", dest: "QA game" };
-    case "delete_data": throw new Error("QA native cancellation — no files changed");
+    // Exact native BackendError::Cancelled text, rejected as a raw string like Tauri does.
+    case "delete_data": throw "Operation cancelled; no files were changed";
     case "delete_everything": applied = false; return { removed: 4 };
     case "play": throw new Error("QA fixture: game launch disabled");
     default: return undefined;

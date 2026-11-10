@@ -50,6 +50,9 @@ const SETTINGS_PANEL_ID = "settings-panel";
 const DATA_SUFFIX = "\\mods\\13thPandemic\\Zomboid";
 const ARCHIVE_SUFFIX = "\\mods\\13thPandemic\\Launcher.xml";
 
+// Pinned by the native BackendError::Cancelled Display test (src-tauri/src/error.rs).
+const NATIVE_CANCELLED = "Operation cancelled; no files were changed";
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -251,7 +254,9 @@ function App() {
         : label + " completed. Removed " + result.removed + " items.");
       await refreshOptimizationStatus(workshopPath);
     } catch (error) {
-      reportError(label + " failed: " + errorMessage(error));
+      // Native cancellation is a deliberate no-op: log it, never alert.
+      if (errorMessage(error) === NATIVE_CANCELLED) addLog(label + " cancelled; no files were changed.");
+      else reportError(label + " failed: " + errorMessage(error));
       // A failure may follow partial mutation (FE-6); cancellation mutates nothing, so the
       // refresh is harmless there. Still inside the operation lock.
       await refreshOptimizationStatus(workshopPath);
@@ -283,7 +288,9 @@ function App() {
       <section className="main-panel" aria-labelledby="launcher-title">
         <h1 className="title" id="launcher-title">PZ 13th Pandemic</h1>
         <p className="message" aria-live="polite">{USER_MESSAGES[messageKey(status, launcherSettings, sessionTracking)]}</p>
-        {lastError ? <p className="main-alert" role="alert">{lastError}</p> : null}
+        {/* At <=1200px the main panel is hidden while Settings is open, so Settings renders
+            the alert instead: exactly one alert at a time. */}
+        {lastError && !showSettings ? <p className="main-alert" role="alert">{lastError}</p> : null}
         <ActionButton variant="primary" size="main"
           busy={operation === "play" || operation === "refresh" || operation === "openWorkshop" || status === "waiting"}
           disabled={disabled} onClick={handleMainButton}>
@@ -313,6 +320,7 @@ function App() {
           <SettingsPanel
             archivePath={packPath(workshopPath, ARCHIVE_SUFFIX)}
             optimizationError={optimizationError}
+            lastError={lastError}
             dataPath={dataPath}
             gamePath={gamePath}
             log={log}

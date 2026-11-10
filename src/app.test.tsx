@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -367,6 +367,7 @@ describe("App", () => {
         <SettingsPanel
           archivePath="C:\\Workshop\\mods\\13thPandemic\\Launcher.xml"
           optimizationError={null}
+          lastError={null}
           dataPath="C:\\Data"
           gamePath="C:\\ProjectZomboid"
           isPlaying
@@ -603,9 +604,43 @@ describe("App", () => {
     invokeMock.mockClear();
 
     fireEvent.click(screen.getByRole("button", { name: "Delete Data" }));
-    await waitFor(() => expect(logText()).toMatch(/Delete Data failed: Operation cancelled; no files were changed/i));
+    await waitFor(() => expect(logText()).toContain("Delete Data cancelled; no files were changed."));
     expect(invokeMock).toHaveBeenCalledWith("delete_data", { workshopPath: detectedPaths.workshop_path });
+    // Status is still refreshed inside the lock after cancellation.
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled());
     expect(screen.queryByText(/Delete Data completed/i)).not.toBeInTheDocument();
+    expect(logText()).not.toMatch(/Delete Data failed/i);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("treats a raw-string native cancellation from Delete Everything as a no-op without an alert", async () => {
+    mockWith({ delete_everything: () => Promise.reject("Operation cancelled; no files were changed") });
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Delete Everything" }));
+    await waitFor(() => expect(logText()).toContain("Delete Everything cancelled; no files were changed."));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete Everything" })).toBeEnabled());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
+    await waitFor(() => expect(screen.queryByRole("complementary")).not.toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("FE-2: with Settings open, a failed Delete yields exactly one alert inside the complementary landmark", async () => {
+    mockWith({ delete_data: () => Promise.reject(new Error("locked file")) });
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Delete Data" }));
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(1));
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Delete Data failed: locked file");
+    expect(within(screen.getByRole("complementary")).getByRole("alert")).toBe(alert);
+    // Closing Settings moves the single alert back to the main panel.
+    fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
+    await waitFor(() => expect(screen.queryByRole("complementary")).not.toBeInTheDocument());
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("alert")).toHaveTextContent("Delete Data failed: locked file");
   });
 
   it("guards rapid destructive clicks while native confirmation and mutation are unresolved", async () => {

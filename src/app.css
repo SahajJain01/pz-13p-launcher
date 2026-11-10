@@ -172,6 +172,10 @@ summary:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.settings-panel__alert {
+  text-align: start;
+}
+
 .action-button {
   border: var(--border-thin) solid var(--color-surface-raised);
   border-radius: var(--radius-utility);
