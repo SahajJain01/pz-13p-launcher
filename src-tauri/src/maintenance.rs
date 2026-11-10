@@ -59,9 +59,11 @@ pub(crate) fn execute_if_confirmed<T>(
 
 pub(crate) fn restore_optimizations_at_path(
     _confirmed: &Confirmed,
+    config: &Path,
     workshop_path: &str,
 ) -> Result<RestoreResult, String> {
-    let pack = roots::trusted_pack_root(workshop_path)?;
+    // The legacy Workshop copy is accepted too (migration step 1: undo its optimizations).
+    let pack = roots::trusted_maintenance_root(config, workshop_path)?;
     let maintenance =
         lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
     lock::ensure_no_interrupted_delete_locked(&maintenance).map_err(|error| error.to_string())?;
@@ -81,9 +83,10 @@ pub(crate) fn restore_optimizations_at_path(
 
 pub(crate) fn delete_data_at_path(
     confirmed: &Confirmed,
+    config: &Path,
     workshop_path: &str,
 ) -> Result<CleanupResult, String> {
-    let pack = roots::trusted_pack_root(workshop_path)?;
+    let pack = roots::trusted_pack_root(config, workshop_path)?;
     delete_data_resolving_game_root(confirmed, pack.root(), roots::game_root)
         .map_err(|error| error.to_string())
 }
@@ -130,9 +133,11 @@ pub(crate) fn delete_data_resolving_game_root(
 
 pub(crate) fn delete_everything_at_path(
     _confirmed: &Confirmed,
+    config: &Path,
     workshop_path: &str,
 ) -> Result<CleanupResult, String> {
-    let pack = roots::trusted_pack_root(workshop_path)?;
+    // The legacy Workshop copy is accepted too (migration step 1, as the spec names it).
+    let pack = roots::trusted_maintenance_root(config, workshop_path)?;
     let maintenance =
         lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
     delete_everything_locked_with_hook(&maintenance, roots::game_root, || Ok(()))

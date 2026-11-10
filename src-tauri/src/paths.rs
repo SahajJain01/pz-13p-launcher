@@ -71,7 +71,9 @@ impl PackRoot {
         &self.root
     }
 
-    fn pack_dir(&self) -> PathBuf {
+    /// `<root>/mods/13thPandemic`: the tree a release manifest addresses (and the Workshop
+    /// import copies).
+    pub(crate) fn pack_dir(&self) -> PathBuf {
         self.root.join("mods").join(MODPACK_DIR)
     }
 

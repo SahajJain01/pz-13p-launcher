@@ -31,14 +31,16 @@
 //! exposes the Rust API below.
 
 mod commit;
+mod estimate;
 mod fetch;
 mod http;
 mod progress;
 mod scan;
 mod state;
 
+// `pub(crate)` so the Task 4 command tests reuse the range server and fixture site.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,6 +55,7 @@ use pack_core::{
     VerifyingKey,
 };
 
+pub(crate) use estimate::check_update;
 pub(crate) use fetch::RetrySettings;
 pub(crate) use http::HttpTimeouts;
 // `NoProgress` and `SyncProgressReport` are for callers (tests now, Tauri commands in Task 4).

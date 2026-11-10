@@ -29,6 +29,10 @@ pub(crate) enum BackendError {
     /// Files on disk block the release layout (a folder where a file goes, or a player file
     /// where a folder goes). Detected before any change.
     PackConflict(String),
+    /// A pack-state refusal worded for the player, shown as is: Play while the pack is not
+    /// installed, an update was interrupted or the install is behind the reachable channel;
+    /// a Workshop import that cannot run.
+    Refused(String),
     Io {
         operation: &'static str,
         path: String,
@@ -97,6 +101,7 @@ impl fmt::Display for BackendError {
                 "The published pack ({channel}) is older than the installed pack ({installed}); refusing to downgrade"
             ),
             Self::PackConflict(message) => write!(formatter, "Pack files are blocked: {message}"),
+            Self::Refused(message) => formatter.write_str(message),
             Self::Io {
                 operation,
                 path,
@@ -125,7 +130,8 @@ impl std::error::Error for BackendError {
             | Self::Network(_)
             | Self::PackIntegrity(_)
             | Self::PackDowngrade { .. }
-            | Self::PackConflict(_) => None,
+            | Self::PackConflict(_)
+            | Self::Refused(_) => None,
         }
     }
 }

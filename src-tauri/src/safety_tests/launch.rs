@@ -241,7 +241,7 @@ fn normal_session_emits_one_end_after_releasing_the_lease() {
 }
 
 #[test]
-fn open_path_accepts_only_detected_game_workshop_and_data_roots() {
+fn open_path_accepts_only_game_install_and_data_roots() {
     let temp = TempDir::new().expect("temporary fixture should be created");
     let game = temp.path().join("game");
     let workshop = temp.path().join("workshop");
@@ -251,17 +251,20 @@ fn open_path_accepts_only_detected_game_workshop_and_data_roots() {
         fs::create_dir_all(path).expect("fixture root should be created");
     }
 
-    assert!(trusted_open_path_from_roots(&game, &game, &workshop).is_ok());
-    assert!(trusted_open_path_from_roots(&workshop, &game, &workshop).is_ok());
-    assert!(trusted_open_path_from_roots(&data, &game, &workshop).is_ok());
-    assert!(trusted_open_path_from_roots(&arbitrary, &game, &workshop).is_err());
-    assert!(
-        trusted_open_path_from_roots(Path::new("https://example.com"), &game, &workshop).is_err()
-    );
+    assert!(trusted_open_path_from_roots(&game, Some(&game), Some(&workshop)).is_ok());
+    assert!(trusted_open_path_from_roots(&workshop, Some(&game), Some(&workshop)).is_ok());
+    assert!(trusted_open_path_from_roots(&data, Some(&game), Some(&workshop)).is_ok());
+    assert!(trusted_open_path_from_roots(&arbitrary, Some(&game), Some(&workshop)).is_err());
+    assert!(trusted_open_path_from_roots(
+        Path::new("https://example.com"),
+        Some(&game),
+        Some(&workshop)
+    )
+    .is_err());
 }
 
 #[test]
-fn open_path_accepts_game_and_workshop_roots_before_data_exists() {
+fn open_path_accepts_game_and_install_roots_before_data_exists() {
     let temp = TempDir::new().expect("temporary fixture should be created");
     let game = temp.path().join("game");
     let workshop = temp.path().join("workshop");
@@ -270,12 +273,12 @@ fn open_path_accepts_game_and_workshop_roots_before_data_exists() {
     }
 
     // Before the first Play there is no Data folder; the other roots must still open (NS-21).
-    assert!(trusted_open_path_from_roots(&game, &game, &workshop).is_ok());
-    assert!(trusted_open_path_from_roots(&workshop, &game, &workshop).is_ok());
+    assert!(trusted_open_path_from_roots(&game, Some(&game), Some(&workshop)).is_ok());
+    assert!(trusted_open_path_from_roots(&workshop, Some(&game), Some(&workshop)).is_ok());
     assert!(trusted_open_path_from_roots(
         &workshop.join("mods/13thPandemic/Zomboid"),
-        &game,
-        &workshop
+        Some(&game),
+        Some(&workshop)
     )
     .is_err());
 }

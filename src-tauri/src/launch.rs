@@ -10,7 +10,7 @@ use sysinfo::System;
 use tauri::Emitter;
 
 use crate::{
-    discovery,
+    discovery, distribution,
     error::{BackendError, BackendResult},
     lock::{self, MaintenanceLock},
     optimization,
@@ -18,7 +18,10 @@ use crate::{
     roots,
     settings::{self, LauncherSettings},
     steam,
+    sync::{self, InstalledState},
 };
+/// How long Play waits for the channel pointer before treating the server as offline.
+pub(crate) const PLAY_CHANNEL_TIMEOUT: Duration = Duration::from_secs(5);
 // Steam may update or bootstrap PZ before creating its process. Keep the UI locked for a
 // bounded two-minute startup window, then emit the existing found=false fallback payload.
 pub(crate) const SESSION_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -157,11 +160,102 @@ pub(crate) struct PreparedSession {
     pub(crate) cachedir: PathBuf,
 }
 
-/// Everything Play does between root trust and Steam (AR-11): take the maintenance lease,
-/// refuse after an interrupted Delete Everything, load preferences, roll back a pending
-/// Apply (resolving the Game root only then), and create the Data folder.
+/// What the channel pointer said when Play checked it (before taking the lease).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ChannelCheck {
+    /// The server could not be reached: Play uses the last complete install (spec Goal 3; the
+    /// UI shows the offline warning).
+    Offline,
+    /// The verified channel release.
+    Release {
+        release: String,
+        manifest_sha256: String,
+    },
+    /// Pre-v0.5.0 session tests that exercise only the lock/recovery pipeline.
+    #[cfg(test)]
+    NotChecked,
+}
+
+/// Play gating (spec Goal 3): the install must be complete (no interrupted update) and, when
+/// the channel was reachable, equal to the channel release.
+pub(crate) fn ensure_playable(
+    installed: Option<&InstalledState>,
+    channel: &ChannelCheck,
+) -> BackendResult<()> {
+    #[cfg(test)]
+    if *channel == ChannelCheck::NotChecked {
+        return Ok(());
+    }
+    let Some(installed) = installed else {
+        return Err(BackendError::Refused(
+            "The modpack is not installed yet. Install it before playing.".to_owned(),
+        ));
+    };
+    if installed.in_progress.is_some() || !installed.interrupted.is_empty() {
+        return Err(BackendError::Refused(
+            "The last modpack update did not finish. Update the modpack before playing.".to_owned(),
+        ));
+    }
+    let Some(release) = &installed.release else {
+        return Err(BackendError::Refused(
+            "The modpack is not installed yet. Install it before playing.".to_owned(),
+        ));
+    };
+    match channel {
+        ChannelCheck::Release {
+            release: channel_release,
+            manifest_sha256,
+        } if *manifest_sha256 != release.manifest_sha256 => {
+            Err(BackendError::Refused(format!(
+                "A modpack update is available ({} installed, {channel_release} published). Update before playing.",
+                release.release
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks the channel for Play with a short timeout; unreachable means [`ChannelCheck::Offline`].
+/// A channel that is reachable but fails verification refuses Play.
+pub(crate) fn check_channel_for_play() -> BackendResult<ChannelCheck> {
+    channel_check(&distribution::load()?.quick_check_config(PLAY_CHANNEL_TIMEOUT)?)
+}
+
+/// [`check_channel_for_play`] for an explicit configuration.
+pub(crate) fn channel_check(config: &sync::SyncConfig) -> BackendResult<ChannelCheck> {
+    match sync::fetch_channel(config) {
+        Ok(channel) => Ok(ChannelCheck::Release {
+            release: channel.release,
+            manifest_sha256: channel.manifest_sha256,
+        }),
+        Err(BackendError::Network(_)) => Ok(ChannelCheck::Offline),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`prepare_play_session`] without pack gating, for the pre-v0.5.0 session tests.
+#[cfg(test)]
 pub(crate) fn prepare_session(
     pack: &PackRoot,
+    load_settings: impl FnOnce(&Path) -> BackendResult<LauncherSettings>,
+    resolve_game_root: impl FnOnce() -> Option<PathBuf>,
+) -> BackendResult<PreparedSession> {
+    prepare_play_session(
+        pack,
+        &ChannelCheck::NotChecked,
+        load_settings,
+        resolve_game_root,
+    )
+}
+
+/// Everything Play does between root trust and Steam (AR-11): take the maintenance lease,
+/// refuse after an interrupted Delete Everything, refuse unless the pack is playable
+/// ([`ensure_playable`], read under the lease so no sync can change it meanwhile), load
+/// preferences, roll back a pending Apply (resolving the Game root only then), and create the
+/// Data folder.
+pub(crate) fn prepare_play_session(
+    pack: &PackRoot,
+    channel: &ChannelCheck,
     load_settings: impl FnOnce(&Path) -> BackendResult<LauncherSettings>,
     resolve_game_root: impl FnOnce() -> Option<PathBuf>,
 ) -> BackendResult<PreparedSession> {
@@ -170,6 +264,14 @@ pub(crate) fn prepare_session(
     let maintenance =
         lock::acquire_maintenance_lock(pack.root()).map_err(BackendError::for_play)?;
     lock::ensure_no_interrupted_delete_locked(&maintenance)?;
+    #[cfg(test)]
+    let gated = *channel != ChannelCheck::NotChecked;
+    #[cfg(not(test))]
+    let gated = true;
+    if gated {
+        let installed = sync::installed_release(maintenance.pack().root())?;
+        ensure_playable(installed.as_ref(), channel)?;
+    }
     let settings = load_settings(pack.root())?;
     if optimization::recover_and_check_pending_locked(&maintenance)? {
         let destination = resolve_game_root().ok_or_else(|| {
@@ -187,8 +289,8 @@ pub(crate) fn prepare_session(
     })
 }
 
-/// The `play` command: validate ids → trust the root → [`prepare_session`] →
-/// [`steam::launch`] → watch the session.
+/// The `play` command: validate ids → trust the root → check the channel →
+/// [`prepare_play_session`] → [`steam::launch`] → watch the session.
 pub(crate) fn play(
     app_handle: tauri::AppHandle,
     appid: &str,
@@ -206,10 +308,13 @@ pub(crate) fn play(
     // `appid`, not the Workshop id). Rejecting any other id keeps the IPC payload honest.
     let _validated_supported_workshop_id: discovery::WorkshopId<'_> =
         roots::trusted_workshop_id(workshop_id).map_err(|error| error.to_string())?;
-    let pack = roots::trusted_pack_root(workshop_path)?;
-    let session = prepare_session(
+    let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+    let pack = roots::trusted_pack_root(&config, workshop_path)?;
+    let channel = check_channel_for_play().map_err(|error| error.to_string())?;
+    let session = prepare_play_session(
         &pack,
-        |root| settings::read_at(&settings::config_root(&app_handle)?, root),
+        &channel,
+        |root| settings::read_at(&config, root),
         roots::game_root,
     )
     .map_err(|error| error.to_string())?;

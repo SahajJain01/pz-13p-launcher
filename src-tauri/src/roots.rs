@@ -1,48 +1,93 @@
 //! The only place that decides which roots an IPC call may touch (AR-3, SEAM-2).
 //!
-//! Every command and `play` resolve the supplied `workshopPath` through [`trusted_pack_root`],
-//! and discover the Game root through [`game_root`] / [`discovered_game_root`]. Today the
-//! trust anchor is the detected Steam Workshop item; the self-hosted pack swaps it for the
-//! configured install root here without touching the callers.
+//! Every command and `play` resolve the supplied `workshopPath` through [`trusted_pack_root`]:
+//! since v0.5.0 the trust anchor is the configured install root (`installRoot` in the
+//! launcher settings, compared by canonical identity). The IPC field keeps its name and now
+//! carries the install root. The detected Steam Workshop item is trusted only for the
+//! one-time migration: [`trusted_maintenance_root`] (optimization status, restore and Delete
+//! Everything, so applied optimization state on the old copy can be undone with the existing
+//! code before importing) and the import itself. The Game root comes from [`game_root`] /
+//! [`discovered_game_root`].
 use std::path::{Path, PathBuf};
 
 use crate::{
     discovery,
     error::{BackendError, BackendResult},
     paths::{canonical_directory, identities_match, PackRoot},
+    settings,
 };
 
-const WORKSHOP_UNAVAILABLE: &str = "Detected Steam Workshop item is unavailable";
+const NO_INSTALL_ROOT: &str = "No install folder has been chosen yet";
 
-/// Validates a non-empty IPC `workshopPath` against the detected Workshop item and returns
+/// Validates a non-empty IPC `workshopPath` against the configured install root and returns
 /// the pack rooted at its canonical form.
-pub(crate) fn trusted_pack_root(workshop_path: &str) -> Result<PackRoot, String> {
-    if workshop_path.is_empty() {
+pub(crate) fn trusted_pack_root(config: &Path, supplied: &str) -> Result<PackRoot, String> {
+    if supplied.is_empty() {
         return Err("Workshop path is empty".to_owned());
     }
-    let detected = detected_workshop()?;
-    validate_workshop_path(Path::new(workshop_path), &detected)
-        .map(|workshop| PackRoot::from_workshop(&workshop))
+    let configured = configured_install_root(config)?;
+    validate_install_path(Path::new(supplied), &configured)
+        .map(|root| PackRoot::from_workshop(&root))
         .map_err(|error| error.to_string())
 }
 
-fn detected_workshop() -> Result<PathBuf, String> {
-    let workshop_id =
-        discovery::WorkshopId::parse(discovery::WORKSHOP_ID).map_err(|error| error.to_string())?;
+/// [`trusted_pack_root`], or the detected Steam Workshop item (legacy copy, migration only).
+/// Used by optimization status, restore and Delete Everything; never by Apply, Play, sync or
+/// preference writes, so no new state is ever created on the Workshop copy.
+pub(crate) fn trusted_maintenance_root(config: &Path, supplied: &str) -> Result<PackRoot, String> {
+    if supplied.is_empty() {
+        return Err("Workshop path is empty".to_owned());
+    }
+    let configured = settings::install_root(config).map_err(|error| error.to_string())?;
+    if let Some(configured) = &configured {
+        if let Ok(root) = validate_install_path(Path::new(supplied), configured) {
+            return Ok(PackRoot::from_workshop(&root));
+        }
+    }
+    if let Some(workshop) = detected_workshop() {
+        if let Ok(root) = validate_workshop_path(Path::new(supplied), &workshop) {
+            return Ok(PackRoot::from_workshop(&root));
+        }
+    }
+    Err(if configured.is_some() {
+        "supplied path is neither the configured install folder nor the detected Steam Workshop item"
+            .to_owned()
+    } else {
+        NO_INSTALL_ROOT.to_owned()
+    })
+}
+
+/// The configured install root (as stored; it may not exist yet).
+pub(crate) fn configured_install_root(config: &Path) -> Result<PathBuf, String> {
+    settings::install_root(config)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| NO_INSTALL_ROOT.to_owned())
+}
+
+/// The detected Steam Workshop item of the release's Workshop id (migration source).
+pub(crate) fn detected_workshop() -> Option<PathBuf> {
+    let workshop_id = discovery::WorkshopId::parse(discovery::WORKSHOP_ID).ok()?;
     discovery::find_workshop_item(&discovery::steam_root(), workshop_id)
-        .ok_or_else(|| WORKSHOP_UNAVAILABLE.to_owned())
+}
+
+fn match_root(supplied: &Path, trusted: &Path, what: &str) -> BackendResult<PathBuf> {
+    let supplied = canonical_directory(supplied)?;
+    let trusted = canonical_directory(trusted)?;
+    if identities_match(&supplied.to_string_lossy(), &trusted.to_string_lossy()) {
+        Ok(supplied)
+    } else {
+        Err(BackendError::InvalidPath(format!(
+            "supplied path does not match {what}"
+        )))
+    }
+}
+
+pub(crate) fn validate_install_path(supplied: &Path, configured: &Path) -> BackendResult<PathBuf> {
+    match_root(supplied, configured, "the configured install folder")
 }
 
 pub(crate) fn validate_workshop_path(supplied: &Path, detected: &Path) -> BackendResult<PathBuf> {
-    let supplied = canonical_directory(supplied)?;
-    let detected = canonical_directory(detected)?;
-    if identities_match(&supplied.to_string_lossy(), &detected.to_string_lossy()) {
-        Ok(supplied)
-    } else {
-        Err(BackendError::InvalidPath(
-            "supplied Workshop path does not match the detected Steam Workshop item".to_owned(),
-        ))
-    }
+    match_root(supplied, detected, "the detected Steam Workshop item")
 }
 
 /// Accepts only the release's Workshop item id from IPC.
@@ -73,29 +118,40 @@ pub(crate) fn discovered_game_root() -> Result<PathBuf, String> {
     game_root().ok_or_else(|| "Could not locate ProjectZomboid install directory".to_owned())
 }
 
-/// Resolves an `open_path` request against the detected Game, Workshop and Data roots.
-pub(crate) fn trusted_open_path(path: &str) -> Result<PathBuf, String> {
+/// Resolves an `open_path` request against the Game root, the configured install root and
+/// its Data root (whichever exist).
+pub(crate) fn trusted_open_path(config: &Path, path: &str) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("Empty path".to_owned());
     }
-    let workshop = detected_workshop()?;
-    let game = game_root().ok_or_else(|| "Project Zomboid install not found".to_owned())?;
-    trusted_open_path_from_roots(Path::new(path), &game, &workshop)
+    let install = settings::install_root(config).map_err(|error| error.to_string())?;
+    let game = game_root();
+    trusted_open_path_from_roots(Path::new(path), game.as_deref(), install.as_deref())
         .map_err(|error| error.to_string())
 }
 
 pub(crate) fn trusted_open_path_from_roots(
     supplied: &Path,
-    game: &Path,
-    workshop: &Path,
+    game: Option<&Path>,
+    install: Option<&Path>,
 ) -> BackendResult<PathBuf> {
     let supplied = canonical_directory(supplied)?;
-    let mut allowed = vec![canonical_directory(game)?, canonical_directory(workshop)?];
-    // The Data root is created by the first Play; before that it is simply not offered (NS-21).
-    let data = PackRoot::from_workshop(workshop).data_root();
-    match std::fs::symlink_metadata(&data) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        _ => allowed.push(canonical_directory(&data)?),
+    let mut allowed = Vec::new();
+    if let Some(game) = game {
+        allowed.push(canonical_directory(game)?);
+    }
+    if let Some(install) = install {
+        // A configured root that is gone (or not created yet) is simply not offered.
+        if std::fs::symlink_metadata(install).is_ok() {
+            allowed.push(canonical_directory(install)?);
+            // The Data root is created by the first sync or Play; before that it is not
+            // offered (NS-21).
+            let data = PackRoot::from_workshop(install).data_root();
+            match std::fs::symlink_metadata(&data) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => allowed.push(canonical_directory(&data)?),
+            }
+        }
     }
     if allowed
         .iter()
@@ -104,7 +160,7 @@ pub(crate) fn trusted_open_path_from_roots(
         Ok(supplied)
     } else {
         Err(BackendError::InvalidPath(
-            "open_path accepts only the detected Game, Workshop, or Data root".to_owned(),
+            "open_path accepts only the Game, install, or Data root".to_owned(),
         ))
     }
 }

@@ -34,11 +34,11 @@ const PREFIX: &str = "mods/13thPandemic/";
 // ---------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Served {
-    path: String,
-    range: Option<(u64, u64)>,
-    status: u16,
-    bytes: u64,
+pub(crate) struct Served {
+    pub(crate) path: String,
+    pub(crate) range: Option<(u64, u64)>,
+    pub(crate) status: u16,
+    pub(crate) bytes: u64,
 }
 
 /// How the server misbehaves for requests matching the fault prefix (packs by default).
@@ -82,8 +82,8 @@ struct Knobs {
     redirect: Option<String>,
 }
 
-struct RangeServer {
-    url: String,
+pub(crate) struct RangeServer {
+    pub(crate) url: String,
     log: Arc<Mutex<Vec<Served>>>,
     knobs: Arc<Mutex<Knobs>>,
     /// Upcoming pack requests to answer with 503.
@@ -93,7 +93,7 @@ struct RangeServer {
 }
 
 impl RangeServer {
-    fn start(site: &Path) -> Self {
+    pub(crate) fn start(site: &Path) -> Self {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind test server"));
         let port = server.server_addr().to_ip().expect("ip address").port();
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -152,7 +152,7 @@ impl RangeServer {
         self.knobs.lock().unwrap().redirect = template.map(str::to_owned);
     }
 
-    fn take_log(&self) -> Vec<Served> {
+    pub(crate) fn take_log(&self) -> Vec<Served> {
         std::mem::take(&mut *self.log.lock().unwrap())
     }
 }
@@ -323,22 +323,22 @@ fn serve(
 // Fixture site (publisher behaviour replicated with pack-core)
 // ---------------------------------------------------------------------------------------
 
-struct Site {
+pub(crate) struct Site {
     dir: PathBuf,
-    key: SigningKey,
+    pub(crate) key: SigningKey,
     blobs: BTreeMap<String, BlobRef>,
     pack_sizes: BTreeMap<String, u64>,
     pack_target: u64,
 }
 
 #[derive(Clone)]
-struct Spec {
+pub(crate) struct Spec {
     path: String,
     content: Vec<u8>,
     mode: Mode,
 }
 
-fn managed(path: &str, content: impl Into<Vec<u8>>) -> Spec {
+pub(crate) fn managed(path: &str, content: impl Into<Vec<u8>>) -> Spec {
     Spec {
         path: format!("{PREFIX}{path}"),
         content: content.into(),
@@ -346,7 +346,7 @@ fn managed(path: &str, content: impl Into<Vec<u8>>) -> Spec {
     }
 }
 
-fn seed(path: &str, content: impl Into<Vec<u8>>) -> Spec {
+pub(crate) fn seed(path: &str, content: impl Into<Vec<u8>>) -> Spec {
     Spec {
         mode: Mode::Seed,
         ..managed(path, content)
@@ -354,7 +354,7 @@ fn seed(path: &str, content: impl Into<Vec<u8>>) -> Spec {
 }
 
 /// Deterministic incompressible bytes (stored `raw`).
-fn noise(seed: u64, len: usize) -> Vec<u8> {
+pub(crate) fn noise(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
     (0..len)
         .map(|_| {
@@ -367,7 +367,7 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// Compressible text (stored `zstd`).
-fn text(label: &str, lines: usize) -> Vec<u8> {
+pub(crate) fn text(label: &str, lines: usize) -> Vec<u8> {
     (0..lines)
         .map(|n| format!("{label} line {n}: the quick brown fox jumps over the lazy dog\n"))
         .collect::<String>()
@@ -391,13 +391,13 @@ fn encode_fast(raw: &[u8]) -> EncodedBlob {
     }
 }
 
-struct Published {
-    manifest: Manifest,
-    new_packs: Vec<String>,
+pub(crate) struct Published {
+    pub(crate) manifest: Manifest,
+    pub(crate) new_packs: Vec<String>,
 }
 
 impl Site {
-    fn new(dir: PathBuf) -> Self {
+    pub(crate) fn new(dir: PathBuf) -> Self {
         Self {
             dir,
             key: generate_signing_key(),
@@ -426,7 +426,12 @@ impl Site {
     }
 
     /// Publishes `files` as `release`: only new content goes into new packs.
-    fn publish(&mut self, release: &str, published_at: &str, files: &[Spec]) -> Published {
+    pub(crate) fn publish(
+        &mut self,
+        release: &str,
+        published_at: &str,
+        files: &[Spec],
+    ) -> Published {
         let mut files = files.to_vec();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let mut writer = PackWriter::with_target_size(self.pack_target);

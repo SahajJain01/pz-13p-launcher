@@ -184,17 +184,19 @@ fn confirmation_token_is_issued_only_for_an_approved_dialog() {
 #[test]
 fn confirmed_entry_points_still_validate_the_workshop_path_first() {
     let confirmed = crate::maintenance::Confirmed::for_test();
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = temp.path();
 
     assert_eq!(
-        crate::maintenance::delete_data_at_path(&confirmed, "").err(),
+        crate::maintenance::delete_data_at_path(&confirmed, config, "").err(),
         Some("Workshop path is empty".to_owned())
     );
     assert_eq!(
-        crate::maintenance::delete_everything_at_path(&confirmed, "").err(),
+        crate::maintenance::delete_everything_at_path(&confirmed, config, "").err(),
         Some("Workshop path is empty".to_owned())
     );
     assert_eq!(
-        crate::maintenance::restore_optimizations_at_path(&confirmed, "").err(),
+        crate::maintenance::restore_optimizations_at_path(&confirmed, config, "").err(),
         Some("Workshop path is empty".to_owned())
     );
 }

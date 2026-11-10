@@ -18,12 +18,24 @@ pub(crate) struct LauncherSettings {
     pub(crate) allocation_gb: Option<u32>,
 }
 
+/// `launcher-settings.json`. Version 1 (v0.4.x) has only `installations`; version 2 adds the
+/// global `installRoot` (the launcher-owned pack root, v0.5.0). A version 1 file is upgraded
+/// in memory and written back as version 2 on the next save; any other version, unknown
+/// field or malformed value fails closed.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsFile {
     version: u32,
+    #[serde(
+        rename = "installRoot",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    install_root: Option<String>,
     installations: BTreeMap<String, LauncherSettings>,
 }
+
+const SETTINGS_VERSION: u32 = 2;
 
 pub(crate) fn config_root(app: &tauri::AppHandle) -> BackendResult<PathBuf> {
     app.path()
@@ -65,7 +77,8 @@ fn with_file<T>(
     paths::ensure_existing_components_safe(&root, &path)?;
     let mut settings = match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => SettingsFile {
-            version: 1,
+            version: SETTINGS_VERSION,
+            install_root: None,
             installations: BTreeMap::new(),
         },
         Err(error) => return Err(BackendError::io("inspect preferences", &path, error)),
@@ -85,7 +98,15 @@ fn with_file<T>(
             })?
         }
     };
-    if settings.version != 1
+    let supported = match settings.version {
+        1 => settings.install_root.is_none(),
+        SETTINGS_VERSION => settings
+            .install_root
+            .as_deref()
+            .is_none_or(|root| !root.is_empty() && Path::new(root).is_absolute()),
+        _ => false,
+    };
+    if !supported
         || settings
             .installations
             .values()
@@ -95,6 +116,7 @@ fn with_file<T>(
             "Unsupported or invalid preferences".into(),
         ));
     }
+    settings.version = SETTINGS_VERSION;
     action(&root, &mut settings)
 }
 
@@ -188,5 +210,46 @@ pub(crate) fn reconcile_at(
             persist(root, file)?;
         }
         Ok(value)
+    })
+}
+
+/// The configured install root (`installRoot`), if one was chosen.
+pub(crate) fn install_root(config: &Path) -> BackendResult<Option<PathBuf>> {
+    with_file(config, |_, file| {
+        Ok(file.install_root.as_ref().map(PathBuf::from))
+    })
+}
+
+/// Replaces `installRoot` while holding the settings lock: `choose` receives the current
+/// value, validates/creates the new root and returns it, and only then is the file written.
+/// Any error leaves the file unchanged.
+pub(crate) fn update_install_root(
+    config: &Path,
+    choose: impl FnOnce(Option<&Path>) -> BackendResult<PathBuf>,
+) -> BackendResult<PathBuf> {
+    with_file(config, |root, file| {
+        let current = file.install_root.as_ref().map(PathBuf::from);
+        let chosen = choose(current.as_deref())?;
+        file.install_root = Some(chosen.to_string_lossy().into_owned());
+        persist(root, file)?;
+        Ok(chosen)
+    })
+}
+
+/// Migration (spec step 3): copies the preferences saved for `from` (the Workshop item) to
+/// `to` (the install root) unless `to` already has its own. Returns whether anything moved.
+pub(crate) fn copy_preferences(config: &Path, from: &Path, to: &Path) -> BackendResult<bool> {
+    let from = key(from)?;
+    let to = key(to)?;
+    with_file(config, |root, file| {
+        if from == to || file.installations.contains_key(&to) {
+            return Ok(false);
+        }
+        let Some(value) = file.installations.get(&from).cloned() else {
+            return Ok(false);
+        };
+        file.installations.insert(to, value);
+        persist(root, file)?;
+        Ok(true)
     })
 }
