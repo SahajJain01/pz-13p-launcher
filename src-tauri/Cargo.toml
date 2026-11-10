@@ -1,3 +1,10 @@
+# Workspace root (v0.5.0): the launcher package lives here; shared crates live under
+# `crates/`. One Cargo.lock and one target directory (src-tauri/target) for all members.
+# The publisher crate (`crates/pz13p-publish`) joins the members list when it is added.
+[workspace]
+members = [".", "crates/pack-core"]
+resolver = "2"
+
 [package]
 name = "tauri-app"
 version = "0.4.2"
@@ -31,6 +38,9 @@ open = "5"
 
 tempfile = "3"
 zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Self-hosted pack release format (types, signing, hashing, pack codec, sync planning).
+pack-core = { path = "crates/pack-core" }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

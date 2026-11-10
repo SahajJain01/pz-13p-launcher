@@ -1,0 +1,608 @@
+//! Blob codec, pack writer/reader, and manifest encoding.
+//!
+//! A pack is the plain concatenation of encoded blobs; its id is the SHA-256 of its bytes. A
+//! blob is either zstd (level 19) or `raw`, chosen per blob: `raw` when the zstd output is at
+//! least 95 % of the raw size. Blobs are identified by the SHA-256 of their uncompressed
+//! content, which is what every read verifies.
+
+use std::io::{Read, Write};
+
+use crate::error::{PackError, PackResult};
+use crate::hash::{require_sha256_hex, sha256_hex, verify_bytes, Sha256Stream};
+use crate::limits::{
+    MAX_MANIFEST_JSON_BYTES, PACK_TARGET_BYTES, RAW_THRESHOLD_PERCENT, ZSTD_LEVEL,
+};
+use crate::model::{BlobRef, Codec, Manifest};
+use crate::plan::FetchRange;
+
+fn codec_error(error: impl std::fmt::Display) -> PackError {
+    PackError::Codec(error.to_string())
+}
+
+/// One blob ready to be placed in a pack. Encoding is independent of placement, so callers
+/// may encode in parallel and append sequentially.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncodedBlob {
+    /// SHA-256 of the uncompressed content.
+    pub sha256: String,
+    /// Uncompressed size.
+    pub size: u64,
+    pub codec: Codec,
+    /// Bytes as stored in the pack.
+    pub data: Vec<u8>,
+}
+
+impl EncodedBlob {
+    /// Hashes and encodes `raw` with the codec rule.
+    pub fn encode(raw: &[u8]) -> PackResult<Self> {
+        let (codec, data) = encode_blob_bytes(raw)?;
+        Ok(Self {
+            sha256: sha256_hex(raw),
+            size: raw.len() as u64,
+            codec,
+            data,
+        })
+    }
+}
+
+/// Applies the codec rule: zstd level 19, unless the result is ≥ 95 % of the raw size.
+pub fn encode_blob_bytes(raw: &[u8]) -> PackResult<(Codec, Vec<u8>)> {
+    let compressed = zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(codec_error)?;
+    let raw_len = raw.len() as u128;
+    if (compressed.len() as u128) * 100 >= raw_len * u128::from(RAW_THRESHOLD_PERCENT) {
+        Ok((Codec::Raw, raw.to_vec()))
+    } else {
+        Ok((Codec::Zstd, compressed))
+    }
+}
+
+/// A finished pack: write `bytes` to `packs/<id>.pack`. `blobs` lists where each appended
+/// blob ended up, in append order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealedPack {
+    pub id: String,
+    pub bytes: Vec<u8>,
+    pub blobs: Vec<PlacedBlob>,
+}
+
+/// An appended blob and its final location.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlacedBlob {
+    pub sha256: String,
+    pub size: u64,
+    pub blob: BlobRef,
+}
+
+struct PendingBlob {
+    sha256: String,
+    size: u64,
+    offset: u64,
+    length: u64,
+    codec: Codec,
+}
+
+/// Appends encoded blobs into packs of about [`PACK_TARGET_BYTES`].
+///
+/// Rolling rule: a blob that would push a non-empty pack past the target starts a new pack,
+/// and a pack is sealed as soon as it reaches the target. A single blob larger than the target
+/// gets a pack of its own. The writer does not deduplicate; callers skip hashes they already
+/// have.
+pub struct PackWriter {
+    target: u64,
+    current: Vec<u8>,
+    pending: Vec<PendingBlob>,
+}
+
+impl Default for PackWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PackWriter {
+    pub fn new() -> Self {
+        Self::with_target_size(PACK_TARGET_BYTES)
+    }
+
+    /// Custom roll size (tests use small targets).
+    pub fn with_target_size(target: u64) -> Self {
+        Self {
+            target: target.max(1),
+            current: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Encodes and appends `raw`; returns any packs sealed by this call (zero, one or two).
+    pub fn append(&mut self, raw: &[u8]) -> PackResult<Vec<SealedPack>> {
+        Ok(self.append_encoded(EncodedBlob::encode(raw)?))
+    }
+
+    /// Appends an already-encoded blob; returns any packs sealed by this call.
+    pub fn append_encoded(&mut self, blob: EncodedBlob) -> Vec<SealedPack> {
+        let mut sealed = Vec::new();
+        let length = blob.data.len() as u64;
+        if !self.pending.is_empty() && self.current.len() as u64 + length > self.target {
+            sealed.extend(self.seal());
+        }
+        self.pending.push(PendingBlob {
+            sha256: blob.sha256,
+            size: blob.size,
+            offset: self.current.len() as u64,
+            length,
+            codec: blob.codec,
+        });
+        self.current.extend_from_slice(&blob.data);
+        if self.current.len() as u64 >= self.target {
+            sealed.extend(self.seal());
+        }
+        sealed
+    }
+
+    /// Bytes in the open (unsealed) pack.
+    pub fn pending_bytes(&self) -> u64 {
+        self.current.len() as u64
+    }
+
+    /// Seals the open pack, if it holds any blob.
+    pub fn finish(mut self) -> Option<SealedPack> {
+        self.seal()
+    }
+
+    fn seal(&mut self) -> Option<SealedPack> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let bytes = std::mem::take(&mut self.current);
+        let id = sha256_hex(&bytes);
+        let blobs = std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|pending| PlacedBlob {
+                sha256: pending.sha256,
+                size: pending.size,
+                blob: BlobRef {
+                    pack: id.clone(),
+                    offset: pending.offset,
+                    length: pending.length,
+                    codec: pending.codec,
+                },
+            })
+            .collect();
+        Some(SealedPack { id, bytes, blobs })
+    }
+}
+
+/// Decodes one blob out of fetched range bytes and verifies size and SHA-256.
+///
+/// `range` holds the pack bytes starting at pack offset `range_start`; `blob` must lie inside
+/// it. Decompression is bounded by `size`, so a hostile blob cannot expand without limit.
+pub fn read_blob(
+    range: &[u8],
+    range_start: u64,
+    blob: &BlobRef,
+    size: u64,
+    sha256: &str,
+) -> PackResult<Vec<u8>> {
+    require_sha256_hex(sha256, "expected sha256")?;
+    let stored = slice_blob(range, range_start, blob)?;
+    let content = match blob.codec {
+        Codec::Raw => stored.to_vec(),
+        Codec::Zstd => decompress_bounded(stored, size)?,
+    };
+    verify_bytes(&content, size, sha256)?;
+    Ok(content)
+}
+
+fn slice_blob<'a>(range: &'a [u8], range_start: u64, blob: &BlobRef) -> PackResult<&'a [u8]> {
+    let out_of_range = || {
+        PackError::OutOfRange(format!(
+            "blob {}+{} not inside range {}+{}",
+            blob.offset,
+            blob.length,
+            range_start,
+            range.len()
+        ))
+    };
+    let start = blob
+        .offset
+        .checked_sub(range_start)
+        .ok_or_else(out_of_range)?;
+    let end = start.checked_add(blob.length).ok_or_else(out_of_range)?;
+    if end > range.len() as u64 {
+        return Err(out_of_range());
+    }
+    Ok(&range[start as usize..end as usize])
+}
+
+/// Decompresses a zstd frame, failing if the output would exceed `limit` bytes.
+fn decompress_bounded(stored: &[u8], limit: u64) -> PackResult<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::with_buffer(stored).map_err(codec_error)?;
+    let mut out = Vec::new();
+    decoder
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(codec_error)?;
+    if out.len() as u64 > limit {
+        return Err(PackError::SizeMismatch {
+            expected: limit,
+            actual: out.len() as u64,
+        });
+    }
+    Ok(out)
+}
+
+/// One verified file content produced by [`PackReader`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedBlob<'p> {
+    pub sha256: &'p str,
+    /// Install paths that receive this content.
+    pub paths: &'p [String],
+    pub content: Vec<u8>,
+}
+
+/// Reads every blob of one merged [`FetchRange`] from the bytes fetched for it.
+pub struct PackReader<'a> {
+    range_start: u64,
+    bytes: &'a [u8],
+}
+
+impl<'a> PackReader<'a> {
+    /// `bytes` are pack bytes starting at pack offset `range_start`.
+    pub fn new(range_start: u64, bytes: &'a [u8]) -> Self {
+        Self { range_start, bytes }
+    }
+
+    /// Checks that `bytes` are exactly the planned range, then yields each blob decoded and
+    /// verified. Iteration stops at the first error; the caller must discard the whole range.
+    pub fn read_range<'p>(
+        &self,
+        range: &'p FetchRange,
+    ) -> PackResult<impl Iterator<Item = PackResult<VerifiedBlob<'p>>> + 'p>
+    where
+        'a: 'p,
+    {
+        if range.start != self.range_start || range.len() != self.bytes.len() as u64 {
+            return Err(PackError::OutOfRange(format!(
+                "got {} bytes at {}, planned {}..{}",
+                self.bytes.len(),
+                self.range_start,
+                range.start,
+                range.end
+            )));
+        }
+        let bytes = self.bytes;
+        let start = self.range_start;
+        Ok(range.blobs.iter().map(move |fetch| {
+            let content = read_blob(bytes, start, &fetch.blob, fetch.size, &fetch.sha256)?;
+            Ok(VerifiedBlob {
+                sha256: &fetch.sha256,
+                paths: &fetch.paths,
+                content,
+            })
+        }))
+    }
+}
+
+/// Encodes a manifest for `manifests/<release>.json.zst`: compact JSON, zstd level 19.
+/// Returns `(bytes, sha256 of bytes)`; the hash goes into the channel's `manifest_sha256`.
+pub fn encode_manifest(manifest: &Manifest) -> PackResult<(Vec<u8>, String)> {
+    manifest.validate()?;
+    let json = serde_json::to_vec(manifest)?;
+    if json.len() as u64 > MAX_MANIFEST_JSON_BYTES {
+        return Err(PackError::Limit("manifest JSON too large".to_owned()));
+    }
+    let bytes = zstd::bulk::compress(&json, ZSTD_LEVEL).map_err(codec_error)?;
+    let sha256 = sha256_hex(&bytes);
+    Ok((bytes, sha256))
+}
+
+/// Verifies the `.json.zst` bytes against the channel's `manifest_sha256` before touching
+/// them, decompresses within [`MAX_MANIFEST_JSON_BYTES`], parses and fully validates.
+pub fn decode_manifest(bytes: &[u8], expected_sha256: &str) -> PackResult<Manifest> {
+    let actual = sha256_hex(bytes);
+    if actual != expected_sha256 {
+        return Err(PackError::HashMismatch {
+            expected: expected_sha256.to_owned(),
+            actual,
+        });
+    }
+    let json = decompress_bounded(bytes, MAX_MANIFEST_JSON_BYTES).map_err(|error| match error {
+        PackError::SizeMismatch { .. } => PackError::Limit(format!(
+            "manifest JSON larger than {MAX_MANIFEST_JSON_BYTES} bytes"
+        )),
+        other => other,
+    })?;
+    let manifest: Manifest = serde_json::from_slice(&json)?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+/// Copies `reader` to `writer` while hashing; returns `(size, sha256)`. Convenience for
+/// callers that stream files into staging.
+pub fn copy_hashed<R: Read, W: Write>(
+    mut reader: R,
+    mut writer: W,
+) -> std::io::Result<(u64, String)> {
+    let mut hasher = Sha256Stream::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        writer.write_all(&buffer[..read])?;
+    }
+    writer.flush()?;
+    Ok(hasher.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{FileEntry, Mode, PackRef};
+
+    fn compressible(n: usize) -> Vec<u8> {
+        b"zombies ".iter().copied().cycle().take(n).collect()
+    }
+
+    /// Deterministic incompressible bytes (xorshift).
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn codec_rule_picks_zstd_or_raw() {
+        let (codec, data) = encode_blob_bytes(&compressible(10_000)).unwrap();
+        assert_eq!(codec, Codec::Zstd);
+        assert!(data.len() < 1000);
+        let random = noise(10_000, 3);
+        assert_eq!(encode_blob_bytes(&random).unwrap(), (Codec::Raw, random));
+        assert_eq!(encode_blob_bytes(b"").unwrap(), (Codec::Raw, Vec::new()));
+        assert_eq!(encode_blob_bytes(b"x").unwrap().0, Codec::Raw);
+    }
+
+    #[test]
+    fn writer_rolls_at_target_and_reader_round_trips() {
+        let contents = [
+            compressible(5000),
+            noise(400, 1),
+            noise(700, 2),
+            noise(300, 4),
+            b"".to_vec(),
+            noise(2000, 5),
+        ];
+        let mut writer = PackWriter::with_target_size(1000);
+        let mut packs = Vec::new();
+        for content in &contents {
+            packs.extend(writer.append(content).unwrap());
+        }
+        packs.extend(writer.finish());
+        assert!(
+            packs.len() >= 3,
+            "expected rolling, got {} packs",
+            packs.len()
+        );
+
+        for pack in &packs {
+            assert_eq!(pack.id, sha256_hex(&pack.bytes));
+            for placed in &pack.blobs {
+                assert_eq!(placed.blob.pack, pack.id);
+            }
+        }
+        // Sizes: [zstd(5000) ~small + 400 + ...] — every sealed pack but the last reaches the
+        // target unless the next blob would have overflowed it; none exceeds it except a
+        // single oversized blob.
+        for pack in &packs {
+            assert!(
+                pack.bytes.len() <= 1000 || pack.blobs.len() == 1,
+                "{}",
+                pack.bytes.len()
+            );
+        }
+        let placed: Vec<&PlacedBlob> = packs.iter().flat_map(|pack| &pack.blobs).collect();
+        assert_eq!(placed.len(), contents.len());
+        for (content, placed) in contents.iter().zip(placed) {
+            let pack = packs
+                .iter()
+                .find(|pack| pack.id == placed.blob.pack)
+                .unwrap();
+            let decoded =
+                read_blob(&pack.bytes, 0, &placed.blob, placed.size, &placed.sha256).unwrap();
+            assert_eq!(&decoded, content);
+            assert_eq!(placed.sha256, sha256_hex(content));
+        }
+        // The 2000-byte random blob is alone in its own pack.
+        let big = packs.iter().find(|pack| pack.bytes.len() == 2000).unwrap();
+        assert_eq!(big.blobs.len(), 1);
+    }
+
+    #[test]
+    fn default_target_is_32_mib() {
+        let mut writer = PackWriter::new();
+        let chunk = noise(8 * 1024 * 1024, 9);
+        for _ in 0..3 {
+            assert!(writer.append_encoded(raw_encoded(&chunk)).is_empty());
+        }
+        let sealed = writer.append_encoded(raw_encoded(&chunk));
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(sealed[0].bytes.len(), 32 * 1024 * 1024);
+        assert_eq!(writer.pending_bytes(), 0);
+        assert!(writer.finish().is_none());
+    }
+
+    fn raw_encoded(raw: &[u8]) -> EncodedBlob {
+        EncodedBlob {
+            sha256: sha256_hex(raw),
+            size: raw.len() as u64,
+            codec: Codec::Raw,
+            data: raw.to_vec(),
+        }
+    }
+
+    #[test]
+    fn read_blob_rejects_wrong_hash_size_and_corruption() {
+        let content = compressible(4000);
+        let mut writer = PackWriter::new();
+        writer.append(b"prefix").unwrap();
+        writer.append(&content).unwrap();
+        let pack = writer.finish().unwrap();
+        let placed = &pack.blobs[1];
+        assert_eq!(placed.blob.codec, Codec::Zstd);
+
+        let ok = read_blob(&pack.bytes, 0, &placed.blob, 4000, &placed.sha256).unwrap();
+        assert_eq!(ok, content);
+        assert!(matches!(
+            read_blob(&pack.bytes, 0, &placed.blob, 4000, &sha256_hex(b"other")),
+            Err(PackError::HashMismatch { .. })
+        ));
+        // Claimed size too small: bounded decompression refuses to inflate past it.
+        assert!(matches!(
+            read_blob(&pack.bytes, 0, &placed.blob, 100, &placed.sha256),
+            Err(PackError::SizeMismatch { .. })
+        ));
+        assert!(matches!(
+            read_blob(&pack.bytes, 0, &placed.blob, 5000, &placed.sha256),
+            Err(PackError::SizeMismatch { .. })
+        ));
+        // Corrupted stored bytes never yield content.
+        let mut corrupt = pack.bytes.clone();
+        let middle = (placed.blob.offset + placed.blob.length / 2) as usize;
+        corrupt[middle] ^= 0xff;
+        assert!(read_blob(&corrupt, 0, &placed.blob, 4000, &placed.sha256).is_err());
+        // Raw blob with one flipped byte.
+        let raw = &pack.blobs[0];
+        let mut corrupt = pack.bytes.clone();
+        corrupt[0] ^= 1;
+        assert!(matches!(
+            read_blob(&corrupt, 0, &raw.blob, raw.size, &raw.sha256),
+            Err(PackError::HashMismatch { .. })
+        ));
+        assert!(read_blob(&pack.bytes, 0, &raw.blob, raw.size, "XYZ").is_err());
+    }
+
+    #[test]
+    fn read_blob_checks_range_bounds() {
+        let blob = BlobRef {
+            pack: sha256_hex(b"p"),
+            offset: 100,
+            length: 10,
+            codec: Codec::Raw,
+        };
+        let sha = sha256_hex(&[7u8; 10]);
+        let range = [7u8; 10];
+        read_blob(&range, 100, &blob, 10, &sha).unwrap();
+        for (bytes, start) in [(&range[..], 101u64), (&range[..9], 100), (&range[..], 0)] {
+            assert!(matches!(
+                read_blob(bytes, start, &blob, 10, &sha),
+                Err(PackError::OutOfRange(_))
+            ));
+        }
+        let overflow = BlobRef {
+            offset: u64::MAX,
+            ..blob
+        };
+        assert!(matches!(
+            read_blob(&range, 1, &overflow, 10, &sha),
+            Err(PackError::OutOfRange(_))
+        ));
+    }
+
+    fn manifest_for(pack: &SealedPack, paths: &[&str]) -> Manifest {
+        Manifest {
+            format: 1,
+            release: "r1".to_owned(),
+            files: pack
+                .blobs
+                .iter()
+                .zip(paths)
+                .map(|(placed, path)| FileEntry {
+                    path: format!("mods/13thPandemic/{path}"),
+                    size: placed.size,
+                    sha256: placed.sha256.clone(),
+                    mode: Mode::Managed,
+                    blob: placed.blob.clone(),
+                })
+                .collect(),
+            packs: vec![PackRef {
+                id: pack.id.clone(),
+                size: pack.bytes.len() as u64,
+            }],
+        }
+    }
+
+    #[test]
+    fn manifest_round_trip_and_hash_gate() {
+        let mut writer = PackWriter::new();
+        writer.append(b"one").unwrap();
+        writer.append(&compressible(3000)).unwrap();
+        let pack = writer.finish().unwrap();
+        let manifest = manifest_for(&pack, &["a", "b/c"]);
+        let (bytes, sha) = encode_manifest(&manifest).unwrap();
+        assert_eq!(sha, sha256_hex(&bytes));
+        assert_eq!(decode_manifest(&bytes, &sha).unwrap(), manifest);
+
+        assert!(matches!(
+            decode_manifest(&bytes, &sha256_hex(b"other")),
+            Err(PackError::HashMismatch { .. })
+        ));
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(matches!(
+            decode_manifest(&tampered, &sha),
+            Err(PackError::HashMismatch { .. })
+        ));
+        // Correct hash over bytes that are not a valid manifest is still refused.
+        let garbage = zstd::bulk::compress(b"{\"format\":1}", 3).unwrap();
+        assert!(decode_manifest(&garbage, &sha256_hex(&garbage)).is_err());
+        let not_zstd = b"plain".to_vec();
+        assert!(matches!(
+            decode_manifest(&not_zstd, &sha256_hex(&not_zstd)),
+            Err(PackError::Codec(_))
+        ));
+        // Validation runs on decode: an attack path signed into a manifest is refused.
+        let mut evil = manifest.clone();
+        evil.files[0].path = "mods/13thPandemic/../../evil.dll".to_owned();
+        let json = serde_json::to_vec(&evil).unwrap();
+        let evil_bytes = zstd::bulk::compress(&json, 3).unwrap();
+        assert!(matches!(
+            decode_manifest(&evil_bytes, &sha256_hex(&evil_bytes)),
+            Err(PackError::Path { .. })
+        ));
+        assert!(encode_manifest(&evil).is_err());
+    }
+
+    #[test]
+    fn manifest_decompression_is_bounded() {
+        // A zstd bomb larger than the JSON limit (zeros compress ~ 30000:1).
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..=(MAX_MANIFEST_JSON_BYTES / zeros.len() as u64) {
+            encoder.write_all(&zeros).unwrap();
+        }
+        let bomb = encoder.finish().unwrap();
+        assert!(matches!(
+            decode_manifest(&bomb, &sha256_hex(&bomb)),
+            Err(PackError::Limit(_))
+        ));
+    }
+
+    #[test]
+    fn copy_hashed_streams() {
+        let mut out = Vec::new();
+        let (size, sha) = copy_hashed(&b"abc"[..], &mut out).unwrap();
+        assert_eq!(
+            (size, sha.as_str(), out.as_slice()),
+            (3, sha256_hex(b"abc").as_str(), &b"abc"[..])
+        );
+    }
+}
