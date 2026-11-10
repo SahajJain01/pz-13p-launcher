@@ -98,7 +98,7 @@ pub(crate) fn process_snapshot() -> System {
     system
 }
 
-fn ensure_project_zomboid_not_running() -> BackendResult<()> {
+pub(crate) fn ensure_project_zomboid_not_running() -> BackendResult<()> {
     let system = process_snapshot();
     ensure_process_names_allow_maintenance(
         system.processes().values().map(|process| process.name()),

@@ -8,6 +8,7 @@ use crate::error::{BackendError, BackendResult};
 
 const MODPACK_DIR: &str = "13thPandemic";
 const LAUNCHER_DIR: &str = "Launcher";
+const SYNC_STATE_DIR: &str = ".pack";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NormalizedRelativePath(PathBuf);
@@ -91,6 +92,45 @@ impl PackRoot {
 
     pub(crate) fn backup_root(&self) -> PathBuf {
         self.launcher_root().join("backup").join("ProjectZomboid")
+    }
+
+    /// Pack sync state (`installed.json`, `index.json`, staging, journal): `<root>/.pack`,
+    /// beside `mods/` and never inside the pack tree a manifest can address.
+    pub(crate) fn sync_state_root(&self) -> PathBuf {
+        self.root.join(SYNC_STATE_DIR)
+    }
+
+    /// The install location of a release-manifest path (`mods/13thPandemic/...`, `/`-separated,
+    /// already validated by pack-core). Components are pushed one by one, so the result keeps
+    /// the root's form: under a verbatim (`\\?\`) root on Windows no `/` reaches the OS,
+    /// which would not treat it as a separator there.
+    pub(crate) fn manifest_file(&self, manifest_path: &str) -> BackendResult<PathBuf> {
+        pack_core::validate_manifest_path(manifest_path)
+            .map_err(|error| BackendError::InvalidPath(format!("{manifest_path}: {error}")))?;
+        Ok(self.push_components(manifest_path))
+    }
+
+    /// The install location of a directory on the way to a manifest path (`mods`,
+    /// `mods/13thPandemic`, ...). Components must be plain names.
+    pub(crate) fn manifest_dir(&self, directory: &str) -> BackendResult<PathBuf> {
+        let plain = directory.split('/').all(|component| {
+            !component.is_empty()
+                && component != "."
+                && component != ".."
+                && !component.contains(['\\', ':'])
+        });
+        if !plain {
+            return Err(BackendError::InvalidPath(directory.to_owned()));
+        }
+        Ok(self.push_components(directory))
+    }
+
+    fn push_components(&self, relative: &str) -> PathBuf {
+        let mut path = self.root.clone();
+        for component in relative.split('/') {
+            path.push(component);
+        }
+        path
     }
 
     /// The legacy directory optimization source; only the directory-source test double uses it.
@@ -268,6 +308,159 @@ pub(crate) fn ensure_existing_components_safe(root: &Path, target: &Path) -> Bac
     Ok(())
 }
 
+/// The Windows verbatim (`\\?\`) form of an absolute path, so file APIs accept paths longer
+/// than `MAX_PATH` (the real pack has 201-character relative paths under `%LOCALAPPDATA%`).
+/// `C:\x` becomes `\\?\C:\x`, `\\server\share\x` becomes `\\?\UNC\server\share\x`; verbatim,
+/// device and relative paths are returned unchanged, and `/` is rewritten to `\` because
+/// verbatim paths are not normalized by the OS. Pure string logic, testable on every platform.
+pub(crate) fn verbatim_path_string(path: &str) -> String {
+    if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
+        return path.to_owned();
+    }
+    let path = path.replace('/', "\\");
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        format!(r"\\?\{path}")
+    } else if let Some(unc) = path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc}")
+    } else {
+        path
+    }
+}
+
+/// [`verbatim_path_string`] applied on Windows; other platforms have no `MAX_PATH`.
+pub(crate) fn long_path(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(verbatim_path_string(&path.to_string_lossy()))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// `create_dir_all` for a directory below `root`, refusing reparse points before and after.
+pub(crate) fn create_dir_all_no_reparse(root: &Path, directory: &Path) -> BackendResult<()> {
+    ensure_existing_components_safe(root, directory)?;
+    fs::create_dir_all(directory)
+        .map_err(|error| BackendError::io("create directory", directory, error))?;
+    ensure_existing_components_safe(root, directory)?;
+    let metadata = fs::symlink_metadata(directory)
+        .map_err(|error| BackendError::io("inspect", directory, error))?;
+    if !metadata.is_dir() {
+        return Err(BackendError::InvalidPath(format!(
+            "{} is not a directory",
+            directory.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Atomically renames the regular file `from` to `to` (both below `root`), replacing an
+/// existing regular file at `to`. Refuses when either is a link/reparse point or a directory.
+/// A read-only destination (Workshop copies can carry the attribute) is made writable first.
+pub(crate) fn rename_file_no_reparse(root: &Path, from: &Path, to: &Path) -> BackendResult<()> {
+    ensure_existing_components_safe(root, from)?;
+    ensure_existing_components_safe(root, to)?;
+    require_regular_file(from)?;
+    match fs::symlink_metadata(to) {
+        Ok(metadata) => {
+            reject_reparse(to)?;
+            if !metadata.is_file() {
+                return Err(BackendError::InvalidPath(format!(
+                    "{} is not a regular file",
+                    to.display()
+                )));
+            }
+            if metadata.permissions().readonly() {
+                make_writable(to, metadata)?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(BackendError::io("inspect", to, error)),
+    }
+    retry_sharing_violation(|| fs::rename(from, to))
+        .map_err(|error| BackendError::io("move file into place", to, error))?;
+    ensure_existing_components_safe(root, to)?;
+    require_regular_file(to)
+}
+
+/// Windows reports a file briefly held open by another process (antivirus scanning a file
+/// that was just written, the search indexer) as `PermissionDenied`; retry for up to ~2 s.
+fn retry_sharing_violation(
+    mut operation: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match operation() {
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempts < 20 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Removes the regular file `path` below `root`. A missing file is not an error (idempotent
+/// replays); a directory, link or reparse point is refused.
+pub(crate) fn remove_file_no_reparse(root: &Path, path: &Path) -> BackendResult<bool> {
+    ensure_existing_components_safe(root, path)?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(BackendError::io("inspect", path, error)),
+    };
+    reject_reparse(path)?;
+    if !metadata.is_file() {
+        return Err(BackendError::InvalidPath(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if metadata.permissions().readonly() {
+        make_writable(path, metadata)?;
+    }
+    retry_sharing_violation(|| fs::remove_file(path))
+        .map_err(|error| BackendError::io("remove file", path, error))?;
+    ensure_existing_components_safe(root, path)?;
+    Ok(true)
+}
+
+/// Removes the empty directory `path` below `root` (`remove_dir` fails on a non-empty one).
+pub(crate) fn remove_empty_dir_no_reparse(root: &Path, path: &Path) -> BackendResult<()> {
+    ensure_existing_components_safe(root, path)?;
+    reject_reparse(path)?;
+    fs::remove_dir(path)
+        .map_err(|error| BackendError::io("remove empty directory", path, error))?;
+    ensure_existing_components_safe(root, path)
+}
+
+fn require_regular_file(path: &Path) -> BackendResult<()> {
+    reject_reparse(path)?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| BackendError::io("inspect", path, error))?;
+    if metadata.is_file() {
+        Ok(())
+    } else {
+        Err(BackendError::InvalidPath(format!(
+            "{} is not a regular file",
+            path.display()
+        )))
+    }
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn make_writable(path: &Path, metadata: fs::Metadata) -> BackendResult<()> {
+    // Only reached for a verified regular file (never a link), so this cannot redirect.
+    let mut permissions = metadata.permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
+        .map_err(|error| BackendError::io("clear read-only attribute", path, error))
+}
+
 pub(crate) fn open_read_no_reparse(root: &Path, path: &Path) -> BackendResult<File> {
     open_read_no_reparse_for(root, path, "open source file")
 }
@@ -363,4 +556,60 @@ fn has_windows_reparse_attribute(metadata: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 const fn has_windows_reparse_attribute(_metadata: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod long_path_tests {
+    use std::path::Path;
+
+    use super::{verbatim_path_string, PackRoot};
+
+    #[test]
+    fn verbatim_form_covers_drive_unc_and_existing_prefixes() {
+        assert_eq!(
+            verbatim_path_string(r"C:\Users\p\AppData\Local\13thPandemic"),
+            r"\\?\C:\Users\p\AppData\Local\13thPandemic"
+        );
+        assert_eq!(verbatim_path_string("C:/a/b"), r"\\?\C:\a\b");
+        assert_eq!(
+            verbatim_path_string(r"\\server\share\pz"),
+            r"\\?\UNC\server\share\pz"
+        );
+        assert_eq!(verbatim_path_string(r"\\?\C:\x"), r"\\?\C:\x");
+        assert_eq!(verbatim_path_string(r"\\.\pipe\x"), r"\\.\pipe\x");
+        assert_eq!(verbatim_path_string(r"relative\x"), r"relative\x");
+    }
+
+    // The real pack's longest relative path is 201 characters; under a verbatim root every
+    // component must be pushed separately because `/` is not a separator there.
+    #[test]
+    fn manifest_paths_are_built_component_by_component() {
+        let long_name = format!("{}.lua", "x".repeat(150));
+        let relative = format!("mods/13thPandemic/Zomboid/Mods/SomeMod/media/lua/{long_name}");
+        assert!(relative.len() > 200);
+        let root = PackRoot::from_workshop(Path::new("/install/root"));
+        let built = root.manifest_file(&relative).unwrap();
+        assert_eq!(built.components().count(), 3 + relative.split('/').count());
+        assert!(built.ends_with(&relative));
+        assert!(root
+            .manifest_file("mods/13thPandemic/Launcher/optimizations.json")
+            .is_err());
+        assert!(root.manifest_file("mods/13thPandemic/../x").is_err());
+        assert!(root.manifest_dir("mods/13thPandemic").is_ok());
+        assert!(root.manifest_dir("mods/../x").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_paths_use_backslashes_only() {
+        let root = PackRoot::from_workshop(&super::long_path(Path::new(
+            r"C:\Users\player\AppData\Local\13thPandemic",
+        )));
+        let built = root
+            .manifest_file(&format!("mods/13thPandemic/Zomboid/{}", "y".repeat(240)))
+            .unwrap();
+        let text = built.to_string_lossy();
+        assert!(text.starts_with(r"\\?\C:\"));
+        assert!(!text.contains('/'));
+    }
 }

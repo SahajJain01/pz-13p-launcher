@@ -1,0 +1,490 @@
+//! Native pack sync engine (spec "Sync engine"): installs and updates the self-hosted pack
+//! under a launcher-owned install root.
+//!
+//! Trust chain: compiled-in public key (`SyncConfig::public_key`) → signed channel → manifest
+//! SHA-256 → per-blob SHA-256. Nothing fetched is used before it is verified, and every
+//! verification failure aborts before the install tree changes (only `<root>/.pack/` holds
+//! downloads until the commit).
+//!
+//! Layout: data under `<root>/mods/13thPandemic/...` (exactly what [`PackRoot`] derives), sync
+//! state under `<root>/.pack/` (see [`state`]). Files never listed in the installed or the new
+//! manifest are never touched, and nothing under `mods/13thPandemic/Launcher/` can be written
+//! (pack-core refuses such manifest paths; [`PackRoot::manifest_file`] re-checks).
+//!
+//! Every run holds the per-root maintenance lock, refuses while Project Zomboid runs (checked
+//! at lock time and again right before the commit) and refuses after an interrupted Delete
+//! Everything.
+//!
+//! Tauri commands and the `pack-sync-progress` event are wired in Task 4; this module only
+//! exposes the Rust API below.
+
+mod commit;
+mod fetch;
+mod http;
+mod progress;
+mod scan;
+mod state;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    sync::atomic::AtomicBool,
+};
+
+use pack_core::{
+    channel_object_path, decode_manifest, limits::MAX_CHANNEL_JSON_BYTES,
+    limits::MAX_MANIFEST_JSON_BYTES, parse_channel, plan, Channel, ValidatedManifest, VerifyingKey,
+};
+
+pub(crate) use fetch::RetrySettings;
+pub(crate) use http::HttpTimeouts;
+// `NoProgress` and `SyncProgressReport` are for callers (tests now, Tauri commands in Task 4).
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use progress::{NoProgress, SyncPhase, SyncProgress, SyncProgressReport};
+pub(crate) use state::{InstalledState, ReleaseRef};
+
+use self::{
+    commit::{precheck, Commit},
+    fetch::{Fetcher, Staging},
+    http::{BaseUrl, HttpClient},
+    progress::Tracker,
+    scan::scan,
+    state::StateDir,
+};
+use crate::{
+    error::{BackendError, BackendResult},
+    lock::{
+        ensure_no_interrupted_delete_locked, ensure_project_zomboid_not_running, MaintenanceLock,
+    },
+    paths::{canonical_directory, long_path, reject_reparse, PackRoot},
+};
+
+/// `Normal` trusts the local index for files whose size and mtime are unchanged; `Verify`
+/// re-hashes every file (Settings → "Verify files") and repairs whatever differs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SyncMode {
+    #[default]
+    Normal,
+    Verify,
+}
+
+/// Everything a sync run needs besides the install root. Task 4 fills it from
+/// `distribution.json`.
+#[derive(Clone, Debug)]
+pub(crate) struct SyncConfig {
+    /// Site root, e.g. `https://cdn.13thpandemic.net` (plain http only for loopback).
+    pub(crate) base_url: String,
+    /// Channel name (`stable`).
+    pub(crate) channel: String,
+    /// The compiled-in pack-signing public key.
+    pub(crate) public_key: VerifyingKey,
+    /// Accept a channel published before the installed release (review M-7).
+    pub(crate) allow_downgrade: bool,
+    pub(crate) mode: SyncMode,
+    /// Concurrent range downloads (spec: 4).
+    pub(crate) concurrency: usize,
+    pub(crate) retry: RetrySettings,
+    pub(crate) timeouts: HttpTimeouts,
+    /// Test hook: fail the commit after this many placements.
+    #[cfg(test)]
+    pub(crate) fail_after_placements: Option<u64>,
+}
+
+impl SyncConfig {
+    pub(crate) fn new(base_url: impl Into<String>, public_key: VerifyingKey) -> Self {
+        Self {
+            base_url: base_url.into(),
+            channel: pack_core::limits::CHANNEL_NAME.to_owned(),
+            public_key,
+            allow_downgrade: false,
+            mode: SyncMode::Normal,
+            concurrency: 4,
+            retry: RetrySettings::default(),
+            timeouts: HttpTimeouts::default(),
+            #[cfg(test)]
+            fail_after_placements: None,
+        }
+    }
+}
+
+/// The verified channel pointer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChannelInfo {
+    pub(crate) release: String,
+    pub(crate) published_at: String,
+    pub(crate) manifest_sha256: String,
+}
+
+/// What a completed sync did.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SyncOutcome {
+    /// The release now installed.
+    pub(crate) release: String,
+    pub(crate) published_at: String,
+    /// An interrupted commit (to this or an earlier target) was finished first.
+    pub(crate) resumed: bool,
+    /// Bytes received from the server (range bodies, including merged gaps).
+    pub(crate) downloaded_bytes: u64,
+    pub(crate) fetched_blobs: u64,
+    /// Blobs taken from staging left by an earlier (cancelled or failed) run.
+    pub(crate) reused_blobs: u64,
+    /// Files written (managed repairs/updates, missing seeds, empty files).
+    pub(crate) placed_files: u64,
+    pub(crate) deleted_files: u64,
+    /// Planned deletes skipped because the file changed after the scan.
+    pub(crate) kept_files: u64,
+    /// Manifest files that already matched.
+    pub(crate) unchanged_files: u64,
+}
+
+/// Reads the installed release without taking the lock or changing anything (status display;
+/// works while the game runs). `None` when the root or `installed.json` does not exist.
+pub(crate) fn installed_release(root: &Path) -> BackendResult<Option<InstalledState>> {
+    if fs::symlink_metadata(root).is_err() {
+        return Ok(None);
+    }
+    let root = canonical_directory(root)?;
+    let pack = PackRoot::from_workshop(&long_path(&root));
+    StateDir::new(&pack).load_installed()
+}
+
+/// Fetches and verifies the channel only (no install-root access).
+pub(crate) fn fetch_channel(config: &SyncConfig) -> BackendResult<ChannelInfo> {
+    let client = HttpClient::new(BaseUrl::parse(&config.base_url)?, config.timeouts);
+    let channel = fetch_channel_with(&client, config)?;
+    Ok(ChannelInfo {
+        release: channel.release,
+        published_at: channel.published_at,
+        manifest_sha256: channel.manifest_sha256,
+    })
+}
+
+fn fetch_channel_with(client: &HttpClient, config: &SyncConfig) -> BackendResult<Channel> {
+    let name = &config.channel;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(BackendError::Network(format!(
+            "invalid channel name {name:?}"
+        )));
+    }
+    let bytes = with_retries(config, || {
+        client.get_small(&channel_object_path(name), MAX_CHANNEL_JSON_BYTES)
+    })?;
+    parse_channel(&bytes, &config.public_key)
+        .map_err(|error| BackendError::PackIntegrity(format!("channel {name} rejected: {error}")))
+}
+
+fn with_retries<T>(
+    config: &SyncConfig,
+    mut action: impl FnMut() -> Result<T, http::FetchError>,
+) -> BackendResult<T> {
+    let mut retries = 0;
+    loop {
+        match action() {
+            Ok(value) => return Ok(value),
+            Err(http::FetchError::Transient(_)) if retries < config.retry.max_retries => {
+                retries += 1;
+                std::thread::sleep(config.retry.delay(retries));
+            }
+            Err(error) => return Err(error.into_inner()),
+        }
+    }
+}
+
+/// Parses the publisher's `published_at` (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) into a sortable key.
+fn published_key(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|part| part.iter().all(u8::is_ascii_digit))
+    };
+    let shape = bytes.len() >= 20
+        && digits(0..4)
+        && bytes[4] == b'-'
+        && digits(5..7)
+        && bytes[7] == b'-'
+        && digits(8..10)
+        && bytes[10] == b'T'
+        && digits(11..13)
+        && bytes[13] == b':'
+        && digits(14..16)
+        && bytes[16] == b':'
+        && digits(17..19)
+        && bytes.last() == Some(&b'Z');
+    if !shape {
+        return None;
+    }
+    let fraction = &value[19..value.len() - 1];
+    let fraction = match fraction.strip_prefix('.') {
+        Some(digits_part)
+            if !digits_part.is_empty()
+                && digits_part.len() <= 9
+                && digits_part.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            digits_part
+        }
+        None if fraction.is_empty() => "",
+        _ => return None,
+    };
+    Some(format!("{}{fraction:0<9}", &value[..19]))
+}
+
+/// Refuses a channel older than anything installed or being installed, unless allowed.
+fn check_downgrade(
+    installed: &InstalledState,
+    channel: &Channel,
+    allow_downgrade: bool,
+) -> BackendResult<()> {
+    if allow_downgrade {
+        return Ok(());
+    }
+    let channel_key = published_key(&channel.published_at).ok_or_else(|| {
+        BackendError::PackIntegrity(format!(
+            "channel published_at {:?} is not an RFC 3339 UTC time",
+            channel.published_at
+        ))
+    })?;
+    for local in installed.release.iter().chain(&installed.in_progress) {
+        // An unreadable local time cannot prove a downgrade; the signed channel wins.
+        if let Some(local_key) = published_key(&local.published_at) {
+            if channel_key < local_key {
+                return Err(BackendError::PackDowngrade {
+                    installed: format!("{} ({})", local.release, local.published_at),
+                    channel: format!("{} ({})", channel.release, channel.published_at),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Engine<'a> {
+    config: &'a SyncConfig,
+    pack: PackRoot,
+    state: StateDir,
+    client: HttpClient,
+    tracker: Tracker<'a>,
+    cancel: &'a AtomicBool,
+}
+
+/// Brings the install root to the channel release: verify, plan, download into staging, then
+/// commit under the maintenance lock. Resumes an interrupted commit first.
+///
+/// Errors: `Cancelled` (between files/blobs/ranges; staged blobs are kept for the next run,
+/// the install tree is unchanged), `Network`, `PackIntegrity`, `PackDowngrade`,
+/// `PackConflict`, `MaintenanceBusy`, `GameRunning`, I/O.
+pub(crate) fn sync(
+    root: &Path,
+    config: &SyncConfig,
+    progress: &dyn SyncProgress,
+    cancel: &AtomicBool,
+) -> BackendResult<SyncOutcome> {
+    let base = BaseUrl::parse(&config.base_url)?;
+    prepare_root(root)?;
+    let lock = MaintenanceLock::acquire(root)?;
+    ensure_no_interrupted_delete_locked(&lock)?;
+    let pack = PackRoot::from_workshop(&long_path(lock.pack().root()));
+    let state = StateDir::new(&pack);
+    state.ensure_dirs()?;
+    let engine = Engine {
+        config,
+        state,
+        pack,
+        client: HttpClient::new(base, config.timeouts),
+        tracker: Tracker::new(progress),
+        cancel,
+    };
+    let outcome = engine.run();
+    drop(lock);
+    outcome
+}
+
+/// Creates the install root on first install (the folder the player chose, or the default
+/// under `%LOCALAPPDATA%`). Links on the way are refused by the lock's canonicalization.
+fn prepare_root(root: &Path) -> BackendResult<()> {
+    if !root.is_absolute() {
+        return Err(BackendError::InvalidPath(format!(
+            "{} is not an absolute install folder",
+            root.display()
+        )));
+    }
+    match fs::symlink_metadata(root) {
+        Ok(_) => reject_reparse(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(root)
+            .map_err(|error| BackendError::io("create install folder", root, error)),
+        Err(error) => Err(BackendError::io("inspect", root, error)),
+    }
+}
+
+impl Engine<'_> {
+    fn run(&self) -> BackendResult<SyncOutcome> {
+        self.tracker.start(SyncPhase::Checking, 0, 0);
+        progress::check_cancel(self.cancel)?;
+        let mut installed = self.state.load_installed()?.unwrap_or_default();
+        let channel = fetch_channel_with(&self.client, self.config)?;
+        check_downgrade(&installed, &channel, self.config.allow_downgrade)?;
+        let target = ReleaseRef {
+            release: channel.release.clone(),
+            published_at: channel.published_at.clone(),
+            manifest_sha256: channel.manifest_sha256.clone(),
+        };
+
+        let mut resumed = false;
+        if let Some(pending) = installed.in_progress.clone() {
+            resumed = true;
+            if pending.manifest_sha256 != target.manifest_sha256 {
+                // Finish the interrupted target first so files it already placed are owned by
+                // an installed manifest (and can be updated or deleted by the next release).
+                if let Ok(manifest) = self.manifest(&pending) {
+                    self.install(&installed, &pending, &manifest)?;
+                    installed = self.state.load_installed()?.unwrap_or_default();
+                }
+            }
+        }
+
+        let manifest = self.manifest(&target)?;
+        let mut outcome = self.install(&installed, &target, &manifest)?;
+        outcome.resumed = resumed;
+        self.tracker.start(SyncPhase::Done, 0, 0);
+        Ok(outcome)
+    }
+
+    /// The verified manifest for `release`, from `.pack/manifests` or the server.
+    fn manifest(&self, release: &ReleaseRef) -> BackendResult<ValidatedManifest> {
+        let bytes = match self.state.stored_manifest_bytes(&release.manifest_sha256)? {
+            Some(bytes) => bytes,
+            None => with_retries(self.config, || {
+                self.client.get_small(
+                    &pack_core::manifest_object_path(&release.release),
+                    MAX_MANIFEST_JSON_BYTES,
+                )
+            })?,
+        };
+        let manifest = decode_manifest(&bytes, &release.manifest_sha256).map_err(|error| {
+            BackendError::PackIntegrity(format!("manifest {} rejected: {error}", release.release))
+        })?;
+        if manifest.release != release.release {
+            return Err(BackendError::PackIntegrity(format!(
+                "manifest names release {:?}, channel says {:?}",
+                manifest.release, release.release
+            )));
+        }
+        self.state
+            .store_manifest(&release.manifest_sha256, &bytes)?;
+        Ok(manifest)
+    }
+
+    fn install(
+        &self,
+        installed: &InstalledState,
+        target: &ReleaseRef,
+        new: &ValidatedManifest,
+    ) -> BackendResult<SyncOutcome> {
+        // The installed manifest steers deletes, so it must re-verify; if it cannot, nothing
+        // is deleted (the safe direction).
+        let old = match &installed.release {
+            Some(release) => self.state.load_manifest(release)?,
+            None => None,
+        };
+        let paths: BTreeSet<&str> = new
+            .files
+            .iter()
+            .chain(old.iter().flat_map(|old| old.files.iter()))
+            .map(|file| file.path.as_str())
+            .collect();
+        let index = self.state.load_index();
+        let use_index = self.config.mode == SyncMode::Normal;
+        let local = scan(
+            &self.pack,
+            &paths,
+            &index,
+            use_index,
+            &self.tracker,
+            self.cancel,
+        )?;
+        // Saved now so a failed or cancelled download does not re-hash everything next time.
+        self.state.write_index(&local.index)?;
+        let plan = plan(&local.state, old.as_ref(), new);
+        let conflicts = precheck(&self.pack, &plan, &local)?;
+
+        let staging = Staging {
+            root: self.pack.root(),
+            dir: self.state.staging(),
+        };
+        let pack_sizes: BTreeMap<String, u64> = new
+            .packs
+            .iter()
+            .map(|pack| (pack.id.clone(), pack.size))
+            .collect();
+        let fetched = Fetcher {
+            client: &self.client,
+            staging: &staging,
+            pack_sizes: &pack_sizes,
+            concurrency: self.config.concurrency,
+            retry: self.config.retry,
+            tracker: &self.tracker,
+            cancel: self.cancel,
+        }
+        .fetch_all(&plan.fetch)?;
+        progress::check_cancel(self.cancel)?;
+
+        let up_to_date = plan.is_noop()
+            && installed.in_progress.is_none()
+            && installed.release.as_ref() == Some(target);
+        let mut outcome = SyncOutcome {
+            release: target.release.clone(),
+            published_at: target.published_at.clone(),
+            downloaded_bytes: fetched.downloaded_bytes,
+            fetched_blobs: fetched.fetched_blobs,
+            reused_blobs: fetched.reused_blobs,
+            unchanged_files: plan.unchanged as u64,
+            ..SyncOutcome::default()
+        };
+        if up_to_date {
+            return Ok(outcome);
+        }
+
+        // The download may have taken a long time: re-check the game before mutating.
+        ensure_project_zomboid_not_running()?;
+        let commit = Commit {
+            pack: &self.pack,
+            state: &self.state,
+            staging: &staging,
+            tracker: &self.tracker,
+            #[cfg(test)]
+            fail_after_placements: self.config.fail_after_placements,
+        };
+        let (stats, _index) = commit.run(installed, target, &plan, &local, &conflicts)?;
+        staging.purge()?;
+        self.state.prune_manifests(&[&target.manifest_sha256])?;
+        outcome.placed_files = stats.placed_files;
+        outcome.deleted_files = stats.deleted_files;
+        outcome.kept_files = stats.kept_files;
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::published_key;
+
+    #[test]
+    fn published_at_keys_sort_chronologically() {
+        let a = published_key("2026-11-10T12:00:00Z").unwrap();
+        let b = published_key("2026-11-10T12:00:00.5Z").unwrap();
+        let c = published_key("2026-11-10T12:00:01Z").unwrap();
+        assert!(a < b && b < c);
+        assert!(published_key("2026-11-10 12:00:00Z").is_none());
+        assert!(published_key("2026-11-10T12:00:00+01:00").is_none());
+        assert!(published_key("2026-11-10T12:00:00.Z").is_none());
+        assert!(published_key("").is_none());
+    }
+}

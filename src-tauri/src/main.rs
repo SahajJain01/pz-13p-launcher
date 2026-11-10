@@ -13,6 +13,10 @@ mod paths;
 mod roots;
 mod settings;
 mod steam;
+// Pack sync engine (self-hosted pack, v0.5.0). Its Tauri commands arrive with the UI work, so
+// outside tests nothing calls it yet.
+#[cfg_attr(not(test), allow(dead_code))]
+mod sync;
 
 #[cfg(test)]
 mod configuration_tests;

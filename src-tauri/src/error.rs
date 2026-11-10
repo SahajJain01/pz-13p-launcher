@@ -15,6 +15,20 @@ pub(crate) enum BackendError {
     /// `GameRunning` as seen by Play: the same condition, worded for a launch (FN-3).
     GameAlreadyRunning,
     Cancelled,
+    /// The pack server could not be reached or answered outside the HTTP contract
+    /// (status, length, range, redirect). Nothing in the install root was changed.
+    Network(String),
+    /// Signed release data failed verification (signature, manifest or content hash, size,
+    /// format). Nothing in the install root was changed.
+    PackIntegrity(String),
+    /// The channel points at a release older than the installed one (review M-7).
+    PackDowngrade {
+        installed: String,
+        channel: String,
+    },
+    /// Files on disk block the release layout (a folder where a file goes, or a player file
+    /// where a folder goes). Detected before any change.
+    PackConflict(String),
     Io {
         operation: &'static str,
         path: String,
@@ -74,6 +88,15 @@ impl fmt::Display for BackendError {
                 "Project Zomboid is already running. Close it before launching again.",
             ),
             Self::Cancelled => formatter.write_str("Operation cancelled; no files were changed"),
+            Self::Network(message) => write!(formatter, "Could not download the pack: {message}"),
+            Self::PackIntegrity(message) => {
+                write!(formatter, "Pack verification failed: {message}")
+            }
+            Self::PackDowngrade { installed, channel } => write!(
+                formatter,
+                "The published pack ({channel}) is older than the installed pack ({installed}); refusing to downgrade"
+            ),
+            Self::PackConflict(message) => write!(formatter, "Pack files are blocked: {message}"),
             Self::Io {
                 operation,
                 path,
@@ -98,7 +121,11 @@ impl std::error::Error for BackendError {
             | Self::MaintenanceBusy
             | Self::GameRunning
             | Self::GameAlreadyRunning
-            | Self::Cancelled => None,
+            | Self::Cancelled
+            | Self::Network(_)
+            | Self::PackIntegrity(_)
+            | Self::PackDowngrade { .. }
+            | Self::PackConflict(_) => None,
         }
     }
 }
