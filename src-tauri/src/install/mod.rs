@@ -372,7 +372,7 @@ pub(crate) fn prepare_self_update(
 /// Steam library behind a link), so its optimization state cannot be checked safely.
 pub(crate) fn workshop_linked_message(workshop: &Path) -> String {
     format!(
-        "The Steam Workshop copy of the modpack ({}) is in a Steam library reached through a linked folder (a symbolic link or junction), so the launcher cannot check it for optimizations still applied to the game folder. To continue, add that Steam library in Steam under its real folder instead of the link, or, if you no longer need the Workshop copy, unsubscribe from the 13th Pandemic Workshop item in Steam; then try again.",
+        "The Steam Workshop copy of the modpack ({}) is in a Steam library reached through a linked folder (a symbolic link or junction), so the launcher cannot check it for optimizations still applied to the game folder. To continue, add that Steam library in Steam under its real folder instead of the link, or, if you no longer need the Workshop copy, unsubscribe from the 13th Pandemic Workshop item in Steam (Steam then removes that copy, which deletes the saves and settings kept in its Zomboid folder, so import or back them up first); then try again.",
         display_path(workshop)
     )
 }
@@ -382,6 +382,15 @@ pub(crate) fn workshop_linked_message(workshop: &Path) -> String {
 pub(crate) fn workshop_delete_marker_message(marker: &Path) -> String {
     format!(
         "The Steam Workshop copy of the modpack has an unfinished Delete Everything from launcher v0.4. This launcher no longer runs Delete Everything on the Workshop copy. Finish it with launcher v0.4.x (Settings, Delete Everything), or delete the marker file {} (optimizations still applied from that copy are then reported so you can restore them); then try again.",
+        display_path(marker)
+    )
+}
+
+/// A v0.4 Delete Everything marker on the Workshop copy that cannot be read (damaged or
+/// truncated): the recovery hint names the file to delete.
+pub(crate) fn workshop_delete_marker_damaged_message(marker: &Path) -> String {
+    format!(
+        "The Steam Workshop copy of the modpack has a damaged Delete Everything marker from launcher v0.4 ({}). This launcher no longer runs Delete Everything on the Workshop copy. Finish it with launcher v0.4.x (Settings, Delete Everything), or delete that marker file (optimizations still applied from that copy are then reported so you can restore them); then try again.",
         display_path(marker)
     )
 }
@@ -400,8 +409,17 @@ pub(crate) fn ensure_workshop_not_linked(workshop: &Path) -> BackendResult<()> {
 /// The interrupted-Delete-Everything guard for the Workshop copy (held `lock`), worded for
 /// it with [`workshop_delete_marker_message`].
 pub(crate) fn ensure_no_workshop_delete_marker(lock: &MaintenanceLock) -> BackendResult<()> {
-    if load_or_recover_delete_everything_state(lock.pack())?.is_some() {
-        let marker = lock.pack().launcher_root().join(DELETE_EVERYTHING_MARKER);
+    let marker = lock.pack().launcher_root().join(DELETE_EVERYTHING_MARKER);
+    let state = match load_or_recover_delete_everything_state(lock.pack()) {
+        Err(BackendError::InvalidManifest(_)) => {
+            return Err(BackendError::Refused(
+                ErrorCode::WorkshopDeleteInterrupted,
+                workshop_delete_marker_damaged_message(&marker),
+            ))
+        }
+        other => other?,
+    };
+    if state.is_some() {
         Err(BackendError::Refused(
             ErrorCode::WorkshopDeleteInterrupted,
             workshop_delete_marker_message(&marker),

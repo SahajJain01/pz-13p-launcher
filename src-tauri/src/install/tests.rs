@@ -1533,14 +1533,34 @@ fn windows_shape_accepts_disk_and_verbatim_disk_paths_only() {
         r"C:\x\con.txt",
         r"C:\COM1",
         r"\\?\C:\lpt9",
+        // NB-1: superscript digits, console devices and the 0 forms.
+        "C:\\COM\u{b9}",
+        "C:\\x\\lpt\u{b3}.txt",
+        "C:\\COM\u{b2}",
+        r"C:\CONIN$",
+        r"C:\x\conout$.log",
+        r"C:\COM0",
+        r"\\?\C:\LPT0",
     ] {
         assert!(
             root::windows_shape(text).unwrap_err().contains("reserved"),
             "{text}"
         );
     }
+    // NB-2: an empty component in a verbatim path (NT does not collapse `\\`).
+    for text in [r"\\?\C:\x\\y", r"\\?\C:\\x"] {
+        let why = root::windows_shape(text).unwrap_err();
+        assert!(why.contains("empty"), "{text}: {why}");
+    }
     // Names that merely resemble reserved ones are fine.
-    for text in [r"C:\CONSOLE", r"C:\COM10", r"C:\nul_x", r"C:\.hidden"] {
+    for text in [
+        r"C:\CONSOLE",
+        r"C:\COM10",
+        r"C:\nul_x",
+        r"C:\.hidden",
+        r"C:\CONIN",
+        "C:\\COM\u{b9}0",
+    ] {
         assert!(root::windows_shape(text).is_ok(), "{text}");
     }
 }
@@ -1697,6 +1717,50 @@ fn a_workshop_delete_everything_marker_gets_a_workshop_specific_refusal() {
         super::WORKSHOP_OPTIMIZED_APPLY
     )
     .is_ok());
+}
+
+#[test]
+fn a_malformed_workshop_delete_everything_marker_gets_a_recovery_hint() {
+    let env = Env::new();
+    let workshop = Workshop::new(&env);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let pack = PackRoot::from_workshop(&fs::canonicalize(&workshop.root).unwrap());
+    fs::create_dir_all(pack.launcher_root()).unwrap();
+    let marker = pack.launcher_root().join(super::DELETE_EVERYTHING_MARKER);
+    fs::write(&marker, b"{not json").unwrap();
+
+    let attempt = || {
+        super::ensure_workshop_unoptimized(
+            Some(&workshop.root),
+            &install,
+            super::WORKSHOP_OPTIMIZED_APPLY,
+        )
+        .map(|lock| lock.is_some())
+    };
+    let message = refused(attempt());
+    assert_eq!(
+        message,
+        super::workshop_delete_marker_damaged_message(&marker)
+    );
+    assert!(message.contains("damaged"), "{message}");
+    assert!(message.contains("v0.4.x"), "{message}");
+    assert!(message.contains(&root::display_path(&marker)), "{message}");
+    assert!(refused_ipc(attempt()).starts_with("[E_WORKSHOP_DELETE_INTERRUPTED] "));
+    assert_eq!(refused(import(&env, &workshop)), message);
+    // Deleting the damaged marker as instructed unblocks Apply.
+    fs::remove_file(&marker).unwrap();
+    assert!(attempt().is_ok());
+}
+
+#[test]
+fn the_linked_library_message_warns_that_unsubscribing_deletes_workshop_saves() {
+    let message = super::workshop_linked_message(Path::new("/steam/workshop/content/108600/1"));
+    assert!(message.contains("unsubscribe"), "{message}");
+    assert!(
+        message.contains("deletes the saves"),
+        "unsubscribing removes the Workshop copy, including its Zomboid saves: {message}"
+    );
 }
 
 #[cfg(unix)]

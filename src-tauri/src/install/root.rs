@@ -174,6 +174,9 @@ const NOT_LOCAL: &str =
 const DOT_COMPONENT: &str = "the path must not contain . or .. components";
 const DRIVE_ROOT: &str = "choose a folder, not the root of a drive";
 #[cfg(any(windows, test))]
+const EMPTY_COMPONENT: &str =
+    "a \\\\?\\ path must not contain empty folder names (two separators in a row)";
+#[cfg(any(windows, test))]
 const BAD_NAME: &str = "folder names must not end in a dot or space, contain any of < > : \" / \\ | ? * or be a reserved device name such as CON or NUL";
 
 #[cfg(any(windows, test))]
@@ -203,7 +206,18 @@ pub(crate) fn windows_shape(text: &str) -> Result<char, &'static str> {
         return Err(NOT_ABSOLUTE);
     }
     let mut names = 0;
-    for name in tail.split(is_separator).filter(|name| !name.is_empty()) {
+    let components: Vec<&str> = tail.split(is_separator).collect();
+    // The verbatim form is passed to NT unchanged, so an empty component (`\\?\C:\x\\y`)
+    // is not collapsed and every later file system call fails (review NB-2). The single
+    // leading empty component is the separator after the drive; one trailing separator is
+    // allowed.
+    if verbatim {
+        let inner = &components[1..components.len().saturating_sub(1).max(1)];
+        if inner.iter().any(|name| name.is_empty()) {
+            return Err(EMPTY_COMPONENT);
+        }
+    }
+    for name in components.into_iter().filter(|name| !name.is_empty()) {
         if name == "." || name == ".." {
             return Err(DOT_COMPONENT);
         }
@@ -223,14 +237,11 @@ pub(crate) fn windows_shape(text: &str) -> Result<char, &'static str> {
 }
 
 #[cfg(any(windows, test))]
-/// `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension.
+/// Reserved device names, with or without an extension: `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`,
+/// `CONOUT$`, `COM0`–`COM9`, `LPT0`–`LPT9` and the superscript forms `COM¹`…`LPT³` (review
+/// NB-1). The single rule shared with manifest paths (`pack_core::is_reserved_name`).
 fn is_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-    let upper = stem.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.len() == 4
-            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+    pack_core::is_reserved_name(name)
 }
 
 /// Absolute, on a local disk drive, plain components only, and not a drive/filesystem root.
