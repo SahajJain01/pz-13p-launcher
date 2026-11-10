@@ -240,7 +240,7 @@ fn choosing_creates_and_stores_the_root_and_refuses_to_move_an_install() {
         br#"{"format":1,"release":null,"in_progress":null}"#,
     );
     let message = refused(env.choose(&first));
-    assert!(message.contains("already installed"), "{message}");
+    assert!(message.contains("not empty"), "{message}");
     env.choose(&second).unwrap();
 
     // A running pack operation blocks the choice.
@@ -333,9 +333,16 @@ fn the_trusted_pack_root_is_the_configured_install_root() {
     assert!(roots::trusted_pack_root(&env.config, &spelled.to_string_lossy()).is_ok());
     assert!(roots::trusted_pack_root(&env.config, &other.to_string_lossy()).is_err());
     assert!(roots::trusted_pack_root(&env.config, "").is_err());
-    // The maintenance resolver accepts the install root and nothing else here (no Steam).
-    assert!(roots::trusted_maintenance_root(&env.config, &install.to_string_lossy()).is_ok());
-    assert!(roots::trusted_maintenance_root(&env.config, &other.to_string_lossy()).is_err());
+    // The maintenance resolver accepts the install root and nothing else here (no Workshop).
+    let anchors = roots::Anchors {
+        config: &env.config,
+        default_root: &env.path("default"),
+        workshop: None,
+    };
+    assert!(roots::trusted_maintenance_root(&anchors, &install.to_string_lossy()).is_ok());
+    assert!(roots::trusted_maintenance_root(&anchors, &other.to_string_lossy()).is_err());
+    assert!(roots::trusted_cleanup_root(&anchors, &install.to_string_lossy()).is_ok());
+    assert!(roots::trusted_cleanup_root(&anchors, &other.to_string_lossy()).is_err());
 
     // open_path: Game, install and (once it exists) Data roots only.
     let game = env.path("game");
@@ -851,4 +858,464 @@ fn cancel_sync_cancels_the_running_operation_only() {
     assert!(guard.cancel_flag().load(Ordering::SeqCst));
     drop(guard);
     assert!(!slot.is_running());
+}
+
+// ---------------------------------------------------------------------------------------
+// Fix round 1
+// ---------------------------------------------------------------------------------------
+
+/// Pack files below `root`'s pack folder, relative and sorted (`Launcher/` excluded).
+fn pack_files(root: &Path) -> Vec<String> {
+    let pack = PackRoot::from_workshop(root).pack_dir();
+    let mut found = Vec::new();
+    let mut pending = vec![pack.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path
+                .strip_prefix(&pack)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if relative == "Launcher" {
+                continue;
+            }
+            if fs::symlink_metadata(&path).unwrap().is_dir() {
+                pending.push(path);
+            } else {
+                found.push(relative);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn changing_the_install_root_requires_the_current_one_to_be_missing_or_empty() {
+    let env = Env::new();
+    let first = env.path("roots/first");
+    let second = env.path("roots/second");
+    env.choose(&first).unwrap();
+
+    // Only the maintenance lock (any command that looked at the root) and empty folders:
+    // still replaceable.
+    drop(crate::lock::MaintenanceLock::acquire(&first).unwrap());
+    fs::create_dir_all(first.join(".pack")).unwrap();
+    env.choose(&second).unwrap();
+    env.choose(&first).unwrap();
+
+    // Any state refuses: optimization state, sync state, a stray file.
+    let launcher = PackRoot::from_workshop(&first).launcher_root();
+    for (path, what) in [
+        (launcher.join("optimizations.json"), "manifest"),
+        (launcher.join("backup/ProjectZomboid/x.dll"), "backup"),
+        (launcher.join("delete-everything.json"), "delete marker"),
+        (first.join(".pack/staging/abc"), "staged blob"),
+        (first.join("notes.txt"), "stray file"),
+    ] {
+        write(&path, b"state");
+        let message = refused(env.choose(&second));
+        assert!(message.contains("not empty"), "{what}: {message}");
+        assert_eq!(
+            settings::install_root(&env.config).unwrap(),
+            Some(fs::canonicalize(&first).unwrap()),
+            "{what}: the setting is unchanged"
+        );
+        fs::remove_file(&path).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let link = first.join("link");
+        std::os::unix::fs::symlink(env.path("roots"), &link).unwrap();
+        assert!(refused(env.choose(&second)).contains("not empty"));
+        fs::remove_file(&link).unwrap();
+    }
+
+    // Import, then Apply on the install root, then choose another root: refused.
+    let workshop = Workshop::new(&env);
+    import(&env, &workshop).unwrap();
+    assert!(refused(env.choose(&second)).contains("not empty"));
+    let game = env.path("game");
+    write(&game.join("tweak.txt"), b"original");
+    write(
+        &PackRoot::from_workshop(&first)
+            .legacy_source_root()
+            .join("tweak.txt"),
+        b"optimized",
+    );
+    crate::optimization::apply_to_root(&first, &game).unwrap();
+    assert!(refused(env.choose(&second)).contains("not empty"));
+    // Re-choosing the same root still works.
+    env.choose(&first).unwrap();
+
+    // A configured root that is gone may be replaced.
+    crate::maintenance::delete_everything_at_roots(&first, Some(&game)).unwrap();
+    fs::remove_dir_all(&first).unwrap();
+    env.choose(&second).unwrap();
+}
+
+#[test]
+fn root_creation_creates_only_below_the_existing_ancestor_and_revalidates() {
+    let temp = TempDir::new().unwrap();
+    let nested = temp.path().join("a/b/c");
+    let created = root::create_root(&nested, None, &no_forbidden()).unwrap();
+    assert_eq!(created, fs::canonicalize(&nested).unwrap());
+    // An existing non-empty folder that is not an install is refused after creation too.
+    write(&nested.join("x"), b"x");
+    assert!(root::create_root(&nested, None, &no_forbidden()).is_err());
+    #[cfg(unix)]
+    {
+        // A link along the chain is refused and nothing is created through it.
+        let target = temp.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, temp.path().join("link")).unwrap();
+        assert!(root::create_root(&temp.path().join("link/new"), None, &no_forbidden()).is_err());
+        assert!(!target.join("new").exists());
+    }
+}
+
+#[test]
+fn the_workshop_copy_is_trusted_only_for_status_and_restore() {
+    let env = Env::new();
+    let workshop = Workshop::new(&env);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let default_root = env.path("default");
+    let anchors = roots::Anchors {
+        config: &env.config,
+        default_root: &default_root,
+        workshop: Some(&workshop.root),
+    };
+    let workshop_path = workshop.root.to_string_lossy().into_owned();
+    assert!(roots::trusted_maintenance_root(&anchors, &workshop_path).is_ok());
+    assert!(roots::trusted_cleanup_root(&anchors, &workshop_path).is_err());
+
+    // Delete Data and Delete Everything refuse the Workshop copy; its saves stay.
+    let confirmed = crate::maintenance::Confirmed::for_test();
+    assert!(
+        crate::maintenance::delete_everything_at_path(&confirmed, &anchors, &workshop_path)
+            .is_err()
+    );
+    assert!(crate::maintenance::delete_data_at_path(&confirmed, &anchors, &workshop_path).is_err());
+    assert!(pack_file(&workshop.root, "Zomboid/Saves/Survivor/map_1.bin").exists());
+    // Restore accepts it (nothing applied here, so nothing to do).
+    let restored =
+        crate::maintenance::restore_optimizations_at_path(&confirmed, &anchors, &workshop_path)
+            .unwrap();
+    assert!(!restored.restored);
+}
+
+#[test]
+fn unreadable_settings_still_allow_cleanup_on_the_default_install_root() {
+    let env = Env::new();
+    let workshop = Workshop::new(&env);
+    let default_root = env.path("default");
+    let other = env.path("other");
+    for dir in [&default_root, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::create_dir_all(&env.config).unwrap();
+    let preferences = env.config.join("launcher-settings.json");
+    fs::write(&preferences, b"broken").unwrap();
+    let anchors = roots::Anchors {
+        config: &env.config,
+        default_root: &default_root,
+        workshop: Some(&workshop.root),
+    };
+    let default_path = default_root.to_string_lossy().into_owned();
+    let confirmed = crate::maintenance::Confirmed::for_test();
+
+    // The default root without an install is not trusted.
+    assert!(roots::trusted_cleanup_root(&anchors, &default_path).is_err());
+    // With an install it is trusted by the cleanup and restore resolvers.
+    write(
+        &default_root.join(".pack/installed.json"),
+        br#"{"format":1,"release":null,"in_progress":null}"#,
+    );
+    assert!(roots::trusted_cleanup_root(&anchors, &default_path).is_ok());
+    assert!(roots::trusted_maintenance_root(&anchors, &default_path).is_ok());
+    assert!(roots::trusted_cleanup_root(&anchors, &other.to_string_lossy()).is_err());
+    // The Workshop copy keeps its status/restore-only trust.
+    let workshop_path = workshop.root.to_string_lossy().into_owned();
+    assert!(roots::trusted_maintenance_root(&anchors, &workshop_path).is_ok());
+    assert!(roots::trusted_cleanup_root(&anchors, &workshop_path).is_err());
+    // Preferences themselves still fail closed; Apply/Play's resolver refuses.
+    assert!(roots::trusted_pack_root(&env.config, &default_path).is_err());
+
+    // Delete Data and Delete Everything run on the default root; the preferences file is
+    // untouched.
+    let data = PackRoot::from_workshop(&default_root).data_root();
+    write(&data.join("Saves/x.bin"), b"save");
+    crate::maintenance::delete_data_at_path(&confirmed, &anchors, &default_path).unwrap();
+    assert!(!data.join("Saves").exists());
+    write(&data.join("Saves/x.bin"), b"save");
+    crate::maintenance::delete_everything_at_path(&confirmed, &anchors, &default_path).unwrap();
+    assert!(!data.join("Saves").exists());
+    let restored =
+        crate::maintenance::restore_optimizations_at_path(&confirmed, &anchors, &default_path)
+            .unwrap();
+    assert!(!restored.restored);
+    assert_eq!(fs::read(&preferences).unwrap(), b"broken");
+}
+
+#[test]
+fn settings_readers_wait_for_the_lock_instead_of_failing_busy() {
+    let env = Env::new();
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(env.config.join("launcher-settings.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+    });
+    let started = Instant::now();
+    assert_eq!(
+        settings::install_root(&env.config).unwrap(),
+        Some(fs::canonicalize(&install).unwrap())
+    );
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    holder.join().unwrap();
+
+    // The wait is bounded.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(env.config.join("launcher-settings.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let started = Instant::now();
+    assert!(matches!(
+        settings::install_root_waiting(&env.config, Duration::from_millis(200)),
+        Err(BackendError::MaintenanceBusy)
+    ));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(settings::SETTINGS_LOCK_WAIT, Duration::from_secs(5));
+    drop(lock);
+}
+
+#[test]
+fn apply_on_the_install_root_refuses_while_the_workshop_copy_is_optimized() {
+    let env = Env::new();
+    let workshop = Workshop::new(&env);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let game = env.path("game");
+    write(&game.join("tweak.txt"), b"original");
+    write(
+        &PackRoot::from_workshop(&workshop.root)
+            .legacy_source_root()
+            .join("tweak.txt"),
+        b"optimized",
+    );
+
+    // No Workshop copy, or a clean one: allowed (the clean copy's lock is held).
+    assert!(
+        super::ensure_workshop_unoptimized(None, &install, super::WORKSHOP_OPTIMIZED_APPLY)
+            .unwrap()
+            .is_none()
+    );
+    let held = super::ensure_workshop_unoptimized(
+        Some(&workshop.root),
+        &install,
+        super::WORKSHOP_OPTIMIZED_APPLY,
+    )
+    .unwrap();
+    assert!(held.is_some());
+    drop(held);
+
+    crate::optimization::apply_to_root(&workshop.root, &game).unwrap();
+    let message = refused(
+        super::ensure_workshop_unoptimized(
+            Some(&workshop.root),
+            &install,
+            super::WORKSHOP_OPTIMIZED_APPLY,
+        )
+        .map(|lock| lock.is_some()),
+    );
+    assert_eq!(message, super::WORKSHOP_OPTIMIZED_APPLY);
+    assert!(message.starts_with(
+        super::import::OPTIMIZATION_APPLIED
+            .trim_end_matches("then import again.")
+            .trim_end()
+    ));
+    // After the existing restore on the Workshop copy, Apply may proceed.
+    crate::maintenance::delete_everything_at_roots(&workshop.root, Some(&game)).unwrap();
+    assert!(super::ensure_workshop_unoptimized(
+        Some(&workshop.root),
+        &install,
+        super::WORKSHOP_OPTIMIZED_APPLY
+    )
+    .is_ok());
+}
+
+#[test]
+fn a_resumed_import_recopies_files_whose_size_or_time_changed() {
+    let env = Env::new();
+    let workshop = Workshop::new(&env);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let first = refused(run_import(
+        &env.slot,
+        &env.config,
+        Some(&workshop.root),
+        &no_forbidden(),
+        &|event| {
+            if event.done_files == 3 {
+                env.slot.cancel();
+            }
+        },
+    ));
+    assert_eq!(first, super::import::IMPORT_CANCELLED);
+    let copied = pack_files(&install);
+    assert_eq!(copied.len(), 3, "{copied:?}");
+    // Copies keep the source's modification time.
+    for relative in &copied {
+        assert_eq!(
+            fs::metadata(pack_file(&install, relative))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            fs::metadata(pack_file(&workshop.root, relative))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            "{relative}"
+        );
+    }
+    // The player changes one copied file through Steam meanwhile, keeping its size.
+    let changed = &copied[0];
+    let source = pack_file(&workshop.root, changed);
+    let mut bytes = fs::read(&source).unwrap();
+    for byte in &mut bytes {
+        *byte = byte.wrapping_add(1);
+    }
+    fs::write(&source, &bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+        .unwrap();
+
+    // Leftovers of other imports in the scratch folder: a file, a folder, a link.
+    write(&install.join(".pack/import/99999.part"), b"half");
+    write(&install.join(".pack/import/stale/inner.part"), b"half");
+    #[cfg(unix)]
+    let outside = {
+        let outside = env.path("outside");
+        write(&outside.join("keep.txt"), b"keep");
+        std::os::unix::fs::symlink(&outside, install.join(".pack/import/link")).unwrap();
+        outside
+    };
+    let resumed = import(&env, &workshop).unwrap();
+    assert_eq!(resumed.copied_files, 4, "3 remaining + 1 changed");
+    assert_eq!(fs::read(pack_file(&install, changed)).unwrap(), bytes);
+    assert!(!install.join(".pack/import").exists());
+    #[cfg(unix)]
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn import_counts_skipped_links_and_fails_on_entries_it_cannot_copy() {
+    let env = Env::new();
+    let workshop = Workshop::new(&env);
+    let outside = env.path("outside");
+    write(&outside.join("secret.txt"), b"never copied");
+    std::os::unix::fs::symlink(&outside, pack_file(&workshop.root, "Zomboid/linked")).unwrap();
+    std::os::unix::fs::symlink(
+        outside.join("secret.txt"),
+        pack_file(&workshop.root, "Zomboid/linked.txt"),
+    )
+    .unwrap();
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let imported = import(&env, &workshop).unwrap();
+    assert_eq!(imported.skipped_links, 2);
+    let json = serde_json::to_value(imported).unwrap();
+    assert_eq!(json["skippedLinks"], 2);
+
+    // A special file (here a socket) is neither skipped nor copied: the import fails.
+    let other = Env::new();
+    let workshop = Workshop::new(&other);
+    // Bound at a short path (socket paths are length-limited), then moved into the tree.
+    let _socket = std::os::unix::net::UnixListener::bind(other.path("s")).unwrap();
+    fs::rename(other.path("s"), pack_file(&workshop.root, "Zomboid/sock")).unwrap();
+    other.choose(&other.path("install")).unwrap();
+    let message = refused(import(&other, &workshop));
+    assert!(message.contains("neither a file nor a folder"), "{message}");
+}
+
+#[test]
+fn an_older_channel_is_reported_and_does_not_block_play() {
+    let mut env = Env::new();
+    env.site
+        .publish("r1", "2026-11-10T10:00:00Z", &release_files());
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    env.sync(SyncMode::Normal).unwrap();
+
+    // The channel is rolled back to an older release.
+    let mut older = release_files();
+    older.push(managed("Zomboid/Mods/D/old.txt", text("old", 2)));
+    env.site.publish("r0", "2026-11-09T10:00:00Z", &older);
+    let check = check_pack_update(&env.config, &env.sync_config()).unwrap();
+    assert!(check.channel_older);
+    assert!(!check.up_to_date && !check.offline);
+    assert_eq!(check.download_bytes, 0);
+    assert_eq!(check.channel_release.as_deref(), Some("r0"));
+    assert_eq!(serde_json::to_value(&check).unwrap()["channelOlder"], true);
+    let channel = launch::channel_check(&env.sync_config()).unwrap();
+    prepare(&install, &channel).unwrap();
+
+    // A newer channel is not "older" and still gates Play.
+    env.site.publish("r2", "2026-11-11T10:00:00Z", &older);
+    let check = check_pack_update(&env.config, &env.sync_config()).unwrap();
+    assert!(!check.channel_older && !check.up_to_date);
+    let channel = launch::channel_check(&env.sync_config()).unwrap();
+    assert!(refused(prepare(&install, &channel)).contains("update is available"));
+}
+
+#[test]
+fn plays_channel_check_has_a_total_deadline() {
+    let env = Env::new();
+    // Accepts connections (through the backlog) and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = env.sync_config();
+    config.base_url = format!("http://{}", silent.local_addr().unwrap());
+    let started = Instant::now();
+    let result = launch::channel_check_within(config, Duration::from_millis(300)).unwrap();
+    assert_eq!(result, ChannelCheck::Offline);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(launch::PLAY_CHANNEL_TIMEOUT, Duration::from_secs(5));
+    // A reachable server answers within the deadline as before.
+    let mut env = env;
+    env.site
+        .publish("r1", "2026-11-10T10:00:00Z", &release_files());
+    let reached = launch::channel_check_within(env.sync_config(), Duration::from_secs(5)).unwrap();
+    assert!(matches!(reached, ChannelCheck::Release { .. }));
+}
+
+#[test]
+fn a_cancel_racing_the_end_of_an_operation_never_cancels_the_next_one() {
+    use std::sync::atomic::Ordering;
+    let slot = std::sync::Arc::new(OperationSlot::new());
+    for _ in 0..200 {
+        let guard = slot.begin().unwrap();
+        let canceller = {
+            let slot = std::sync::Arc::clone(&slot);
+            std::thread::spawn(move || slot.cancel())
+        };
+        drop(guard);
+        canceller.join().unwrap();
+        // Whatever the interleaving, the next operation starts uncancelled.
+        let next = slot.begin().unwrap();
+        assert!(!next.cancel_flag().load(Ordering::SeqCst));
+    }
 }

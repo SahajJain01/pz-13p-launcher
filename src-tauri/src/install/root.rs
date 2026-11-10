@@ -15,7 +15,10 @@ use std::{
 use crate::{
     discovery,
     error::{BackendError, BackendResult},
-    paths::{canonical_directory, identities_match, reject_reparse, walk_reparse_chain, PackRoot},
+    paths::{
+        canonical_directory, create_dir_all_no_reparse, identities_match, is_link_or_reparse,
+        reject_reparse, walk_reparse_chain, PackRoot,
+    },
     sync,
 };
 
@@ -277,10 +280,9 @@ pub(crate) fn validate_candidate(
                 .is_some_and(|configured| {
                     identities_match(&configured.to_string_lossy(), &resolved.to_string_lossy())
                 });
-            let empty = fs::read_dir(&resolved)
-                .map_err(|error| BackendError::io("list folder", &resolved, error))?
-                .next()
-                .is_none();
+            // Empty folders and a bare maintenance lock count as empty (a root chosen
+            // earlier and then replaced may be chosen again).
+            let empty = !holds_content(&resolved)?;
             if !(empty || same_as_configured || has_installed_state(&resolved)?) {
                 return Err(BackendError::Refused(format!(
                     "{} is not empty; choose an empty folder or an existing 13th Pandemic install",
@@ -293,18 +295,30 @@ pub(crate) fn validate_candidate(
 }
 
 /// Validates, creates and re-checks `candidate`; returns its canonical form.
+///
+/// Missing folders are created one component at a time below the deepest existing
+/// ancestor, refusing links before and after each step. The created root is then validated
+/// again in full (no link along the chain, empty or an install, outside forbidden roots) and
+/// must canonicalize to the resolved path, so a folder swapped in meanwhile is never used.
 pub(crate) fn create_root(
     candidate: &Path,
     configured: Option<&Path>,
     forbidden: &ForbiddenRoots,
 ) -> BackendResult<PathBuf> {
     let resolved = validate_candidate(candidate, configured, forbidden)?;
-    fs::create_dir_all(&resolved)
-        .map_err(|error| BackendError::io("create install folder", &resolved, error))?;
-    // Re-check after creation: nothing along the chain may have become a link meanwhile.
+    let mut ancestor = resolved.as_path();
+    while fs::symlink_metadata(ancestor).is_err() {
+        ancestor = ancestor.parent().ok_or_else(|| {
+            BackendError::Refused(format!("{} has no existing ancestor", resolved.display()))
+        })?;
+    }
+    create_dir_all_no_reparse(ancestor, &resolved)?;
+    let revalidated = validate_candidate(&resolved, configured, forbidden)?;
     walk_reparse_chain(&resolved, reject_reparse)?;
     let canonical = canonical_directory(&resolved)?;
-    if !identities_match(&canonical.to_string_lossy(), &resolved.to_string_lossy()) {
+    if !identities_match(&canonical.to_string_lossy(), &resolved.to_string_lossy())
+        || !identities_match(&canonical.to_string_lossy(), &revalidated.to_string_lossy())
+    {
         return Err(BackendError::Refused(format!(
             "{} resolved to {} after creation",
             resolved.display(),
@@ -314,8 +328,61 @@ pub(crate) fn create_root(
     Ok(canonical)
 }
 
-/// `choose_install_root`: refuses to move an existing install, then validates and creates
-/// the new root. Returns the path to store (user-facing canonical form).
+/// Whether `root` (an existing plain folder) holds anything beyond empty folders and the
+/// maintenance lock file (`mods/13thPandemic/Launcher/maintenance.lock`, created by any
+/// command that merely looked at the root). Links count as content. Stops at the first hit.
+fn holds_content(root: &Path) -> BackendResult<bool> {
+    let lock_file = PackRoot::from_workshop(root)
+        .launcher_root()
+        .join(crate::lock::LOCK_FILE);
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)
+            .map_err(|error| BackendError::io("scan directory", &directory, error))?
+        {
+            let path = entry
+                .map_err(|error| BackendError::io("scan directory", &directory, error))?
+                .path();
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|error| BackendError::io("inspect", &path, error))?;
+            if is_link_or_reparse(&metadata) {
+                return Ok(true);
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if !(metadata.is_file() && path == lock_file) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Review I-1: the configured root may be replaced only while it is missing or empty
+/// (see [`holds_content`]). Anything else (`.pack/` sync state, imported or downloaded pack
+/// files, saves, optimization manifests, backups, pending or Delete Everything markers,
+/// links) would become unreachable from the launcher once the trust anchor moves.
+pub(crate) fn ensure_replaceable(current: &Path) -> BackendResult<()> {
+    let refuse = || {
+        Err(BackendError::Refused(format!(
+            "The install folder {} is not empty (it holds modpack files, saves or launcher state); the install folder can only be changed while the current one is empty or missing",
+            current.display()
+        )))
+    };
+    let metadata = match fs::symlink_metadata(current) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(BackendError::io("inspect", current, error)),
+        Ok(metadata) => metadata,
+    };
+    if is_link_or_reparse(&metadata) || !metadata.is_dir() || holds_content(current)? {
+        return refuse();
+    }
+    Ok(())
+}
+
+/// `choose_install_root`: refuses to replace a configured root that is not empty (see
+/// [`ensure_replaceable`]), then validates and creates the new root. Returns the path to
+/// store (user-facing canonical form).
 pub(crate) fn choose(
     candidate: &Path,
     configured: Option<&Path>,
@@ -328,11 +395,8 @@ pub(crate) fn choose(
             .is_some_and(|(current, candidate)| {
                 identities_match(&current.to_string_lossy(), &candidate.to_string_lossy())
             });
-        if !same && fs::symlink_metadata(current).is_ok() && has_installed_state(current)? {
-            return Err(BackendError::Refused(format!(
-                "The modpack is already installed in {}; moving an installed pack to another folder is not supported",
-                current.display()
-            )));
+        if !same {
+            ensure_replaceable(current)?;
         }
     }
     let canonical = create_root(candidate, configured, forbidden)?;

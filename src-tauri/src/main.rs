@@ -75,6 +75,13 @@ async fn apply_optimizations(
     native_task(move || {
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
         let pack = roots::trusted_pack_root(&config, &workshop_path)?;
+        // Held for the whole Apply (lock order: Workshop copy, then install root).
+        let _workshop = install::ensure_workshop_unoptimized(
+            roots::detected_workshop().as_deref(),
+            pack.root(),
+            install::WORKSHOP_OPTIMIZED_APPLY,
+        )
+        .map_err(|error| error.to_string())?;
         let maintenance =
             lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
         let preferences =
@@ -138,9 +145,18 @@ async fn get_optimization_status(
 ) -> Result<OptimizationStatus, String> {
     native_task(move || {
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
+        let default_root = default_install_root(&app_handle)?;
+        let workshop = roots::detected_workshop();
         // The legacy Workshop copy is accepted too, so the migration UI can see whether it
         // still has optimizations applied.
-        let pack = roots::trusted_maintenance_root(&config, &workshop_path)?;
+        let pack = roots::trusted_maintenance_root(
+            &roots::Anchors {
+                config: &config,
+                default_root: &default_root,
+                workshop: workshop.as_deref(),
+            },
+            &workshop_path,
+        )?;
         let maintenance =
             lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
         let preferences =
@@ -168,7 +184,14 @@ async fn restore_optimizations(
     .await?;
     native_task(move || {
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
-        maintenance::restore_optimizations_at_path(&confirmed, &config, &workshop_path)
+        let default_root = default_install_root(&app_handle)?;
+        let workshop = roots::detected_workshop();
+        let anchors = roots::Anchors {
+            config: &config,
+            default_root: &default_root,
+            workshop: workshop.as_deref(),
+        };
+        maintenance::restore_optimizations_at_path(&confirmed, &anchors, &workshop_path)
     })
     .await
 }
@@ -186,7 +209,14 @@ async fn delete_data(
     .await?;
     native_task(move || {
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
-        maintenance::delete_data_at_path(&confirmed, &config, &workshop_path)
+        let default_root = default_install_root(&app_handle)?;
+        // Never the Workshop copy: the Delete commands would clear the saves it carries.
+        let anchors = roots::Anchors {
+            config: &config,
+            default_root: &default_root,
+            workshop: None,
+        };
+        maintenance::delete_data_at_path(&confirmed, &anchors, &workshop_path)
     })
     .await
 }
@@ -204,7 +234,14 @@ async fn delete_everything(
     .await?;
     native_task(move || {
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
-        maintenance::delete_everything_at_path(&confirmed, &config, &workshop_path)
+        let default_root = default_install_root(&app_handle)?;
+        // Never the Workshop copy: the Delete commands would clear the saves it carries.
+        let anchors = roots::Anchors {
+            config: &config,
+            default_root: &default_root,
+            workshop: None,
+        };
+        maintenance::delete_everything_at_path(&confirmed, &anchors, &workshop_path)
     })
     .await
 }

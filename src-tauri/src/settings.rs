@@ -8,6 +8,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tauri::Manager;
 
@@ -48,8 +49,25 @@ fn key(root: &Path) -> BackendResult<String> {
     paths::PackRoot::from_workshop(root).settings_key()
 }
 
+/// How long a settings access waits for another holder of `launcher-settings.lock` before
+/// reporting `MaintenanceBusy`. Every holder only reads or rewrites one small file (and
+/// `choose_install_root` validates and creates one folder), so contention between
+/// concurrent commands resolves well within this bound.
+pub(crate) const SETTINGS_LOCK_WAIT: Duration = Duration::from_secs(5);
+const SETTINGS_LOCK_POLL: Duration = Duration::from_millis(20);
+
 fn with_file<T>(
     root: &Path,
+    action: impl FnOnce(&Path, &mut SettingsFile) -> BackendResult<T>,
+) -> BackendResult<T> {
+    with_file_waiting(root, SETTINGS_LOCK_WAIT, action)
+}
+
+/// Takes `launcher-settings.lock`, waiting up to `wait` for another holder (polling
+/// `try_lock`, so the wait is bounded), then runs `action` on the parsed file.
+fn with_file_waiting<T>(
+    root: &Path,
+    wait: Duration,
     action: impl FnOnce(&Path, &mut SettingsFile) -> BackendResult<T>,
 ) -> BackendResult<T> {
     paths::walk_reparse_chain(root, paths::reject_reparse)?;
@@ -66,11 +84,17 @@ fn with_file<T>(
         .map_err(|error| BackendError::io("open config lock", &lock_path, error))?;
     paths::reject_open_handle_reparse(&lock, &lock_path)?;
     paths::reject_reparse(&lock_path)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Err(BackendError::MaintenanceBusy),
-        Err(fs::TryLockError::Error(error)) => {
-            return Err(BackendError::io("lock config state", &lock_path, error))
+    let deadline = Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(SETTINGS_LOCK_POLL);
+            }
+            Err(fs::TryLockError::WouldBlock) => return Err(BackendError::MaintenanceBusy),
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(BackendError::io("lock config state", &lock_path, error))
+            }
         }
     }
     let path = root.join("launcher-settings.json");
@@ -216,6 +240,17 @@ pub(crate) fn reconcile_at(
 /// The configured install root (`installRoot`), if one was chosen.
 pub(crate) fn install_root(config: &Path) -> BackendResult<Option<PathBuf>> {
     with_file(config, |_, file| {
+        Ok(file.install_root.as_ref().map(PathBuf::from))
+    })
+}
+
+/// [`install_root`] with an explicit lock wait (tests of the bounded wait).
+#[cfg(test)]
+pub(crate) fn install_root_waiting(
+    config: &Path,
+    wait: Duration,
+) -> BackendResult<Option<PathBuf>> {
+    with_file_waiting(config, wait, |_, file| {
         Ok(file.install_root.as_ref().map(PathBuf::from))
     })
 }

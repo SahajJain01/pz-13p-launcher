@@ -35,15 +35,25 @@ pub(crate) fn parse(text: &str, debug_build: bool) -> BackendResult<Distribution
         BackendError::InvalidSettings(format!("invalid distribution.json: {error}"))
     })?;
     check_base_url(&distribution.base_url, debug_build)?;
-    if distribution.channel.is_empty() {
-        return Err(BackendError::InvalidSettings(
-            "distribution.json has an empty channel".to_owned(),
-        ));
+    if !is_valid_channel_name(&distribution.channel) {
+        return Err(BackendError::InvalidSettings(format!(
+            "distribution.json channel must be 1-32 characters of a-z, 0-9 and -: {:?}",
+            distribution.channel
+        )));
     }
     pack_core::decode_public_key(&distribution.pack_public_key).map_err(|error| {
         BackendError::InvalidSettings(format!("distribution.json pack_public_key: {error}"))
     })?;
     Ok(distribution)
+}
+
+/// `[a-z0-9-]{1,32}`. Checked at load, so a misconfigured channel is a configuration error
+/// rather than an endless "offline" state at fetch time.
+pub(crate) fn is_valid_channel_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// `https://` always; `http://` only to a loopback host and only in a debug build.
@@ -162,5 +172,21 @@ mod tests {
         assert!(parse(&good.replace(key, "not-a-key"), false).is_err());
         assert!(parse(&good.replace("\"stable\"", "\"\""), false).is_err());
         assert!(parse(&good.replace('}', r#","extra":1}"#), false).is_err());
+        // Channel names: [a-z0-9-]{1,32}.
+        for channel in ["beta-2", "0", "a".repeat(32).as_str()] {
+            let text = good.replace("\"stable\"", &format!("{channel:?}"));
+            assert!(parse(&text, false).is_ok(), "{channel}");
+        }
+        for channel in [
+            "Stable",
+            "st_able",
+            "st/able",
+            "stable ",
+            "é",
+            "a".repeat(33).as_str(),
+        ] {
+            let text = good.replace("\"stable\"", &format!("{channel:?}"));
+            assert!(parse(&text, false).is_err(), "{channel}");
+        }
     }
 }
