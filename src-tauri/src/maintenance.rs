@@ -49,9 +49,9 @@ pub(crate) fn restore_optimizations_at_path(
     _confirmed: &Confirmed,
     workshop_path: &str,
 ) -> Result<RestoreResult, String> {
-    let workshop = roots::trusted_workshop(workshop_path)?;
+    let pack = roots::trusted_pack_root(workshop_path)?;
     let maintenance =
-        lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+        lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
     lock::ensure_no_interrupted_delete_locked(&maintenance).map_err(|error| error.to_string())?;
     if !optimization::recover_and_check_applied_locked(&maintenance)
         .map_err(|error| error.to_string())?
@@ -71,8 +71,9 @@ pub(crate) fn delete_data_at_path(
     _confirmed: &Confirmed,
     workshop_path: &str,
 ) -> Result<CleanupResult, String> {
-    let workshop = roots::trusted_workshop(workshop_path)?;
-    delete_data_resolving_game_root(&workshop, roots::game_root).map_err(|error| error.to_string())
+    let pack = roots::trusted_pack_root(workshop_path)?;
+    delete_data_resolving_game_root(pack.root(), roots::game_root)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -106,7 +107,7 @@ pub(crate) fn delete_data_resolving_game_root(
         optimization::recover_pending_at_root_locked(&maintenance, &destination)?;
     }
     cleanup::clear_data_root(
-        &paths::workshop_zomboid_root(maintenance.workshop()),
+        &maintenance.pack().data_root(),
         CleanupMode::PreserveUserConfig,
     )
 }
@@ -115,9 +116,9 @@ pub(crate) fn delete_everything_at_path(
     _confirmed: &Confirmed,
     workshop_path: &str,
 ) -> Result<CleanupResult, String> {
-    let workshop = roots::trusted_workshop(workshop_path)?;
+    let pack = roots::trusted_pack_root(workshop_path)?;
     let maintenance =
-        lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+        lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
     delete_everything_locked_with_hook(&maintenance, roots::game_root, || Ok(()))
         .map_err(|error| error.to_string())
 }
@@ -158,7 +159,7 @@ fn delete_everything_locked_with_hook(
     resolve_game_root: impl FnOnce() -> Option<PathBuf>,
     after_data_clear: impl FnOnce() -> BackendResult<()>,
 ) -> BackendResult<CleanupResult> {
-    let existing_state = lock::load_or_recover_delete_everything_state(maintenance.workshop())?;
+    let existing_state = lock::load_or_recover_delete_everything_state(maintenance.pack())?;
     let applied = optimization::recover_and_check_applied_locked(maintenance)?;
     let interrupted_destination = existing_state
         .as_ref()
@@ -188,26 +189,23 @@ fn delete_everything_locked_with_hook(
         }
         None => {
             let planned_removed = cleanup::preflight_clear_data_root(
-                &paths::workshop_zomboid_root(maintenance.workshop()),
+                &maintenance.pack().data_root(),
                 CleanupMode::Everything,
             )?;
             let state = DeleteEverythingState::clearing(destination_identity, planned_removed);
-            lock::write_delete_everything_state(maintenance.workshop(), &state)?;
+            lock::write_delete_everything_state(maintenance.pack(), &state)?;
             state
         }
     };
     if matches!(state.phase, DeleteEverythingPhase::ClearingData) {
-        cleanup::clear_data_root(
-            &paths::workshop_zomboid_root(maintenance.workshop()),
-            CleanupMode::Everything,
-        )?;
-        lock::write_delete_everything_state(maintenance.workshop(), &state.cleared())?;
+        cleanup::clear_data_root(&maintenance.pack().data_root(), CleanupMode::Everything)?;
+        lock::write_delete_everything_state(maintenance.pack(), &state.cleared())?;
     }
     after_data_clear()?;
     if let Some(plan) = restore_plan {
         optimization::execute_restore_plan_locked(maintenance, plan)?;
     }
-    lock::finish_delete_everything(maintenance.workshop())?;
+    lock::finish_delete_everything(maintenance.pack())?;
     Ok(CleanupResult {
         removed: state.removed(),
     })

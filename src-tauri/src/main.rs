@@ -61,12 +61,12 @@ async fn apply_optimizations(
     workshop_path: String,
 ) -> Result<ApplyResult, String> {
     native_task(move || {
-        let workshop = roots::trusted_workshop(&workshop_path)?;
+        let pack = roots::trusted_pack_root(&workshop_path)?;
         let maintenance =
-            lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+            lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
         let preferences =
-            settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
+            settings::read_at(&config, pack.root()).map_err(|error| error.to_string())?;
         optimization::apply_archive_locked(
             &maintenance,
             &roots::discovered_game_root()?,
@@ -83,11 +83,11 @@ async fn get_launcher_settings(
     workshop_path: String,
 ) -> Result<settings::LauncherSettings, String> {
     native_task(move || {
-        let workshop = roots::trusted_workshop(&workshop_path)?;
+        let pack = roots::trusted_pack_root(&workshop_path)?;
         let _maintenance =
-            lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+            lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
-        settings::read_for_workshop(&config, &workshop).map_err(|error| error.to_string())
+        settings::read_for_workshop(&config, pack.root()).map_err(|error| error.to_string())
     })
     .await
 }
@@ -100,15 +100,15 @@ async fn set_launcher_settings(
     allocation_gb: Option<u32>,
 ) -> Result<settings::LauncherSettings, String> {
     native_task(move || {
-        let workshop = roots::trusted_workshop(&workshop_path)?;
+        let pack = roots::trusted_pack_root(&workshop_path)?;
         let maintenance =
-            lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+            lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
         lock::ensure_no_interrupted_delete_locked(&maintenance)
             .map_err(|error| error.to_string())?;
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
         settings::save_for_workshop(
             &config,
-            &workshop,
+            pack.root(),
             settings::LauncherSettings {
                 use_agent,
                 allocation_gb,
@@ -125,12 +125,12 @@ async fn get_optimization_status(
     workshop_path: String,
 ) -> Result<OptimizationStatus, String> {
     native_task(move || {
-        let workshop = roots::trusted_workshop(&workshop_path)?;
+        let pack = roots::trusted_pack_root(&workshop_path)?;
         let maintenance =
-            lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+            lock::acquire_maintenance_lock(pack.root()).map_err(|error| error.to_string())?;
         let config = settings::config_root(&app_handle).map_err(|error| error.to_string())?;
         let preferences =
-            settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
+            settings::read_at(&config, pack.root()).map_err(|error| error.to_string())?;
         optimization::archive_status_locked(
             &maintenance,
             &roots::discovered_game_root()?,

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{BackendError, BackendResult},
-    paths::{ensure_existing_components_safe, launcher_root},
+    paths::{ensure_existing_components_safe, PackRoot},
 };
 
 const DELETE_EVERYTHING_STATE_FILE: &str = "delete-everything.json";
@@ -72,25 +72,25 @@ impl DeleteEverythingState {
 /// Loads the committed marker, first finishing or discarding an interrupted `.tmp`
 /// publication. Despite being a "load", it can rename or delete marker files (NS-9).
 pub(crate) fn load_or_recover_delete_everything_state(
-    workshop: &Path,
+    pack: &PackRoot,
 ) -> BackendResult<Option<DeleteEverythingState>> {
-    let path = launcher_root(workshop).join(DELETE_EVERYTHING_STATE_FILE);
-    let temporary = launcher_root(workshop).join(DELETE_EVERYTHING_STATE_TEMP);
+    let path = pack.launcher_root().join(DELETE_EVERYTHING_STATE_FILE);
+    let temporary = pack.launcher_root().join(DELETE_EVERYTHING_STATE_TEMP);
     if fs::symlink_metadata(&temporary).is_ok() {
-        let state = match read_delete_everything_state_at(workshop, &temporary) {
+        let state = match read_delete_everything_state_at(pack, &temporary) {
             Ok(Some(state)) => state,
-            Ok(None) => return read_delete_everything_state_at(workshop, &path),
+            Ok(None) => return read_delete_everything_state_at(pack, &path),
             Err(BackendError::InvalidManifest(_)) => {
                 remove_delete_state_file(
-                    workshop,
+                    pack,
                     &temporary,
                     "discard malformed temporary Delete Everything state",
                 )?;
-                return read_delete_everything_state_at(workshop, &path);
+                return read_delete_everything_state_at(pack, &path);
             }
             Err(error) => return Err(error),
         };
-        if let Some(committed) = read_delete_everything_state_at(workshop, &path)? {
+        if let Some(committed) = read_delete_everything_state_at(pack, &path)? {
             let same_operation = state.destination_root == committed.destination_root
                 && state.removed == committed.removed;
             let valid_transition = matches!(
@@ -108,25 +108,25 @@ pub(crate) fn load_or_recover_delete_everything_state(
             );
             if !same_operation || !valid_transition {
                 remove_delete_state_file(
-                    workshop,
+                    pack,
                     &temporary,
                     "discard inconsistent temporary Delete Everything state",
                 )?;
                 return Ok(Some(committed));
             }
         }
-        remove_delete_state_file(workshop, &path, "replace Delete Everything state")?;
-        ensure_existing_components_safe(workshop, &temporary)?;
-        ensure_existing_components_safe(workshop, &path)?;
+        remove_delete_state_file(pack, &path, "replace Delete Everything state")?;
+        ensure_existing_components_safe(pack.root(), &temporary)?;
+        ensure_existing_components_safe(pack.root(), &path)?;
         fs::rename(&temporary, &path)
             .map_err(|error| BackendError::io("recover Delete Everything state", &path, error))?;
         return Ok(Some(state));
     }
-    read_delete_everything_state_at(workshop, &path)
+    read_delete_everything_state_at(pack, &path)
 }
 
 fn read_delete_everything_state_at(
-    workshop: &Path,
+    pack: &PackRoot,
     path: &Path,
 ) -> BackendResult<Option<DeleteEverythingState>> {
     match fs::symlink_metadata(path) {
@@ -139,7 +139,7 @@ fn read_delete_everything_state_at(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(BackendError::io("inspect", path, error)),
     }
-    ensure_existing_components_safe(workshop, path)?;
+    ensure_existing_components_safe(pack.root(), path)?;
     let bytes = fs::read(path).map_err(|error| BackendError::io("read", path, error))?;
     let state: DeleteEverythingState = serde_json::from_slice(&bytes)
         .map_err(|error| BackendError::InvalidManifest(error.to_string()))?;
@@ -148,20 +148,20 @@ fn read_delete_everything_state_at(
 }
 
 pub(crate) fn write_delete_everything_state(
-    workshop: &Path,
+    pack: &PackRoot,
     state: &DeleteEverythingState,
 ) -> BackendResult<()> {
     state.validate()?;
-    let launcher = launcher_root(workshop);
-    ensure_existing_components_safe(workshop, &launcher)?;
+    let launcher = pack.launcher_root();
+    ensure_existing_components_safe(pack.root(), &launcher)?;
     fs::create_dir_all(&launcher)
         .map_err(|error| BackendError::io("create launcher directory", &launcher, error))?;
     let temporary = launcher.join(DELETE_EVERYTHING_STATE_TEMP);
     let committed = launcher.join(DELETE_EVERYTHING_STATE_FILE);
-    remove_delete_state_file(workshop, &temporary, "remove stale Delete Everything state")?;
+    remove_delete_state_file(pack, &temporary, "remove stale Delete Everything state")?;
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|error| BackendError::InvalidManifest(error.to_string()))?;
-    ensure_existing_components_safe(workshop, &temporary)?;
+    ensure_existing_components_safe(pack.root(), &temporary)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -170,37 +170,37 @@ pub(crate) fn write_delete_everything_state(
     file.write_all(&bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| BackendError::io("write Delete Everything state", &temporary, error))?;
-    ensure_existing_components_safe(workshop, &temporary)?;
-    ensure_existing_components_safe(workshop, &committed)?;
+    ensure_existing_components_safe(pack.root(), &temporary)?;
+    ensure_existing_components_safe(pack.root(), &committed)?;
     if committed.exists() {
-        remove_delete_state_file(workshop, &committed, "replace Delete Everything state")?;
+        remove_delete_state_file(pack, &committed, "replace Delete Everything state")?;
     }
     fs::rename(&temporary, &committed)
         .map_err(|error| BackendError::io("commit Delete Everything state", &committed, error))
 }
 
-pub(crate) fn finish_delete_everything(workshop: &Path) -> BackendResult<()> {
+pub(crate) fn finish_delete_everything(pack: &PackRoot) -> BackendResult<()> {
     remove_delete_state_file(
-        workshop,
-        &launcher_root(workshop).join(DELETE_EVERYTHING_STATE_FILE),
+        pack,
+        &pack.launcher_root().join(DELETE_EVERYTHING_STATE_FILE),
         "finish Delete Everything recovery",
     )?;
     remove_delete_state_file(
-        workshop,
-        &launcher_root(workshop).join(DELETE_EVERYTHING_STATE_TEMP),
+        pack,
+        &pack.launcher_root().join(DELETE_EVERYTHING_STATE_TEMP),
         "finish temporary Delete Everything recovery",
     )
 }
 
 fn remove_delete_state_file(
-    workshop: &Path,
+    pack: &PackRoot,
     path: &Path,
     operation: &'static str,
 ) -> BackendResult<()> {
-    ensure_existing_components_safe(workshop, path)?;
+    ensure_existing_components_safe(pack.root(), path)?;
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
-            ensure_existing_components_safe(workshop, path)?;
+            ensure_existing_components_safe(pack.root(), path)?;
             fs::remove_file(path).map_err(|error| BackendError::io(operation, path, error))
         }
         Ok(_) => Err(BackendError::InvalidManifest(format!(

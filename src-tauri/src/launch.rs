@@ -14,7 +14,7 @@ use crate::{
     discovery,
     lock::{self, MaintenanceLock},
     optimization,
-    paths::{ensure_existing_components_safe, workshop_zomboid_root},
+    paths::{ensure_existing_components_safe, PackRoot},
     roots,
 };
 
@@ -151,7 +151,8 @@ pub(crate) fn build_launch_args_with_agent(
     workshop: &Path,
     use_agent: bool,
 ) -> Vec<String> {
-    let cachedir = workshop_zomboid_root(workshop)
+    let cachedir = PackRoot::from_workshop(workshop)
+        .data_root()
         .to_string_lossy()
         .replace('/', "\\");
     let mut arguments = vec!["-applaunch".to_owned(), appid.to_owned()];
@@ -179,15 +180,16 @@ pub(crate) fn play(
         return Err(format!("Unsupported Steam app id: {appid}"));
     }
     roots::trusted_workshop_id(workshop_id).map_err(|error| error.to_string())?;
-    let workshop = roots::trusted_workshop(workshop_path)?;
-    let cachedir = workshop_zomboid_root(&workshop);
-    ensure_existing_components_safe(&workshop, &cachedir).map_err(|error| error.to_string())?;
+    let pack = roots::trusted_pack_root(workshop_path)?;
+    let workshop = pack.root();
+    let cachedir = pack.data_root();
+    ensure_existing_components_safe(workshop, &cachedir).map_err(|error| error.to_string())?;
     let maintenance =
-        lock::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
+        lock::acquire_maintenance_lock(workshop).map_err(|error| error.to_string())?;
     lock::ensure_no_interrupted_delete_locked(&maintenance).map_err(|error| error.to_string())?;
     let config = crate::settings::config_root(&app_handle).map_err(|error| error.to_string())?;
     let preferences =
-        crate::settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
+        crate::settings::read_at(&config, workshop).map_err(|error| error.to_string())?;
     if optimization::recover_and_check_pending_locked(&maintenance)
         .map_err(|error| error.to_string())?
     {
@@ -195,7 +197,7 @@ pub(crate) fn play(
         optimization::recover_pending_at_root_locked(&maintenance, &destination)
             .map_err(|error| error.to_string())?;
     }
-    ensure_existing_components_safe(&workshop, &cachedir).map_err(|error| error.to_string())?;
+    ensure_existing_components_safe(workshop, &cachedir).map_err(|error| error.to_string())?;
     fs::create_dir_all(&cachedir)
         .map_err(|error| format!("Failed to create cachedir {}: {error}", cachedir.display()))?;
 
@@ -218,7 +220,7 @@ pub(crate) fn play(
     Command::new(&steam_exe)
         .args(build_launch_args_with_agent(
             appid,
-            &workshop,
+            workshop,
             preferences.use_agent,
         ))
         .spawn()

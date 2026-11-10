@@ -9,11 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     error::{BackendError, BackendResult},
-    paths::{canonical_directory, identities_match, root_identity, roots_overlap},
+    paths::{canonical_directory, identities_match, root_identity, roots_overlap, PackRoot},
 };
-
-#[cfg(test)]
-use crate::paths::optimization_source_root;
 
 use crate::lock::{ensure_no_interrupted_delete_locked, MaintenanceLock};
 
@@ -24,7 +21,7 @@ pub(crate) use model::{ApplyResult, OptimizationStatus, RestoreResult};
 use model::{ArchiveIdentity, EntryState, Manifest, ManifestEntry, MANIFEST_VERSION};
 
 pub(crate) struct RestorePlan {
-    workshop: PathBuf,
+    pack: PackRoot,
     destination: PathBuf,
     manifest: Option<Manifest>,
     recovered: u64,
@@ -37,7 +34,7 @@ pub(crate) fn apply_to_root(workshop: &Path, destination: &Path) -> BackendResul
     apply_from_source_locked(
         &maintenance,
         destination,
-        &optimization_source_root(workshop),
+        &PackRoot::from_workshop(workshop).legacy_source_root(),
         None,
     )
 }
@@ -51,7 +48,7 @@ pub(crate) fn apply_archive_locked(
     let allocation = allocation.ok_or_else(|| {
         BackendError::InvalidSettings("Choose a RAM allocation before Apply Optimization".into())
     })?;
-    let bundle = crate::archive::Bundle::open(maintenance.workshop())?;
+    let bundle = crate::archive::Bundle::open(maintenance.pack().root())?;
     let staged = bundle.stage(allocation)?;
     let mut result = apply_from_source_locked(
         maintenance,
@@ -62,9 +59,7 @@ pub(crate) fn apply_archive_locked(
             allocation_gb: allocation,
         }),
     )?;
-    result.source = crate::archive::source_path(maintenance.workshop())
-        .display()
-        .to_string();
+    result.source = maintenance.pack().archive_path().display().to_string();
     Ok(result)
 }
 
@@ -74,14 +69,14 @@ fn apply_from_source_locked(
     source: &Path,
     archive: Option<ArchiveIdentity>,
 ) -> BackendResult<ApplyResult> {
-    let workshop = maintenance.workshop();
+    let pack = maintenance.pack();
     let destination = canonical_directory(destination)?;
-    ensure_roots_disjoint(workshop, &destination)?;
-    recover_pending(workshop, &destination)?;
+    ensure_roots_disjoint(pack.root(), &destination)?;
+    recover_pending(pack, &destination)?;
     let sources = inventory::inventory(source)?;
     let destination_identity = root_identity(&destination)?;
 
-    if let Some(manifest) = store::read_manifest(workshop)? {
+    if let Some(manifest) = store::read_manifest(pack)? {
         validate_destination(&manifest, &destination_identity)?;
         if manifest.archive != archive || !inventory::source_matches(&manifest, &sources) {
             return Err(BackendError::SourceChanged);
@@ -99,8 +94,8 @@ fn apply_from_source_locked(
         });
     }
 
-    store::remove_pending_state(workshop)?;
-    let entries = prepare_all(workshop, &destination, &sources)?;
+    store::remove_pending_state(pack)?;
+    let entries = prepare_all(pack, &destination, &sources)?;
     let copied = entries
         .iter()
         .filter(|entry| matches!(entry.state, EntryState::Created))
@@ -112,18 +107,18 @@ fn apply_from_source_locked(
         entries,
         archive,
     };
-    if let Err(error) = store::write_pending(workshop, &manifest) {
-        let cleanup = store::remove_pending_state(workshop);
+    if let Err(error) = store::write_pending(pack, &manifest) {
+        let cleanup = store::remove_pending_state(pack);
         return combine_cleanup_error(error, cleanup);
     }
 
     for source_file in &sources {
         if let Err(error) = transaction::install(source, &destination, source_file) {
-            return rollback_pending_failure(workshop, &destination, &manifest.entries, error);
+            return rollback_pending_failure(pack, &destination, &manifest.entries, error);
         }
     }
-    if let Err(error) = store::commit_pending(workshop) {
-        return rollback_pending_failure(workshop, &destination, &manifest.entries, error);
+    if let Err(error) = store::commit_pending(pack) {
+        return rollback_pending_failure(pack, &destination, &manifest.entries, error);
     }
 
     Ok(ApplyResult {
@@ -141,7 +136,7 @@ fn apply_from_source_locked(
 pub(crate) fn recover_and_check_applied_locked(
     maintenance: &MaintenanceLock,
 ) -> BackendResult<bool> {
-    Ok(store::recover_active_state(maintenance.workshop())?.has_state())
+    Ok(store::recover_active_state(maintenance.pack())?.has_state())
 }
 
 /// Whether a pending (uncommitted) Apply needs rollback. Repairs publication like
@@ -149,7 +144,7 @@ pub(crate) fn recover_and_check_applied_locked(
 pub(crate) fn recover_and_check_pending_locked(
     maintenance: &MaintenanceLock,
 ) -> BackendResult<bool> {
-    Ok(store::recover_active_state(maintenance.workshop())?.has_pending())
+    Ok(store::recover_active_state(maintenance.pack())?.has_pending())
 }
 
 #[cfg(test)]
@@ -163,8 +158,8 @@ pub(crate) fn recover_pending_at_root_locked(
     destination: &Path,
 ) -> BackendResult<u64> {
     let destination = canonical_directory(destination)?;
-    ensure_roots_disjoint(maintenance.workshop(), &destination)?;
-    recover_pending(maintenance.workshop(), &destination)
+    ensure_roots_disjoint(maintenance.pack().root(), &destination)?;
+    recover_pending(maintenance.pack(), &destination)
 }
 
 #[cfg(test)]
@@ -181,15 +176,15 @@ pub(crate) fn optimization_status_at_root_locked(
     maintenance: &MaintenanceLock,
     destination: &Path,
 ) -> BackendResult<OptimizationStatus> {
-    let workshop = maintenance.workshop();
+    let pack = maintenance.pack();
     let destination = canonical_directory(destination)?;
-    ensure_roots_disjoint(workshop, &destination)?;
-    recover_pending(workshop, &destination)?;
-    let Some(manifest) = store::read_manifest(workshop)? else {
+    ensure_roots_disjoint(pack.root(), &destination)?;
+    recover_pending(pack, &destination)?;
+    let Some(manifest) = store::read_manifest(pack)? else {
         return Ok(not_applied_status());
     };
     validate_destination(&manifest, &root_identity(&destination)?)?;
-    let source = optimization_source_root(workshop);
+    let source = pack.legacy_source_root();
     let state = match inventory::inventory(&source) {
         Ok(sources) if inventory::source_matches(&manifest, &sources) => {
             if inventory::destination_matches(&manifest, &destination)? {
@@ -215,11 +210,11 @@ pub(crate) fn archive_status_locked(
     allocation: Option<u32>,
 ) -> BackendResult<OptimizationStatus> {
     ensure_no_interrupted_delete_locked(maintenance)?;
-    let workshop = maintenance.workshop();
+    let pack = maintenance.pack();
     let destination = canonical_directory(destination)?;
-    ensure_roots_disjoint(workshop, &destination)?;
-    recover_pending(workshop, &destination)?;
-    let bundle = match crate::archive::Bundle::open(workshop) {
+    ensure_roots_disjoint(pack.root(), &destination)?;
+    recover_pending(pack, &destination)?;
+    let bundle = match crate::archive::Bundle::open(pack.root()) {
         Ok(bundle) => Some(bundle),
         Err(BackendError::NotFound(_)) => None,
         Err(error) => return Err(error),
@@ -228,7 +223,7 @@ pub(crate) fn archive_status_locked(
         .as_ref()
         .map(|bundle| bundle.allocations())
         .unwrap_or_default();
-    let Some(manifest) = store::read_manifest(workshop)? else {
+    let Some(manifest) = store::read_manifest(pack)? else {
         return Ok(OptimizationStatus {
             available_allocations,
             ..not_applied_status()
@@ -269,25 +264,25 @@ pub(crate) fn prepare_restore_at_root_locked(
     maintenance: &MaintenanceLock,
     destination: &Path,
 ) -> BackendResult<RestorePlan> {
-    let workshop = maintenance.workshop();
+    let pack = maintenance.pack();
     let destination = canonical_directory(destination)?;
-    ensure_roots_disjoint(workshop, &destination)?;
-    if store::resume_cleanup(workshop)? {
+    ensure_roots_disjoint(pack.root(), &destination)?;
+    if store::resume_cleanup(pack)? {
         return Ok(RestorePlan {
-            workshop: workshop.to_path_buf(),
+            pack: pack.clone(),
             destination,
             manifest: None,
             recovered: 0,
         });
     }
-    let recovered = recover_pending(workshop, &destination)?;
-    let manifest = store::read_manifest(workshop)?;
+    let recovered = recover_pending(pack, &destination)?;
+    let manifest = store::read_manifest(pack)?;
     if let Some(manifest) = &manifest {
         validate_destination(manifest, &root_identity(&destination)?)?;
-        transaction::preflight_rollback(workshop, &destination, &manifest.entries)?;
+        transaction::preflight_rollback(pack, &destination, &manifest.entries)?;
     }
     Ok(RestorePlan {
-        workshop: workshop.to_path_buf(),
+        pack: pack.clone(),
         destination,
         manifest,
         recovered,
@@ -299,8 +294,8 @@ pub(crate) fn execute_restore_plan_locked(
     plan: RestorePlan,
 ) -> BackendResult<RestoreResult> {
     if !identities_match(
-        &plan.workshop.to_string_lossy(),
-        &maintenance.workshop().to_string_lossy(),
+        &plan.pack.root().to_string_lossy(),
+        &maintenance.pack().root().to_string_lossy(),
     ) {
         return Err(BackendError::InvalidPath(
             "restore plan does not belong to the held maintenance lock".to_owned(),
@@ -312,46 +307,46 @@ pub(crate) fn execute_restore_plan_locked(
             files: plan.recovered,
         });
     };
-    transaction::rollback(&plan.workshop, &plan.destination, &manifest.entries)?;
+    transaction::rollback(&plan.pack, &plan.destination, &manifest.entries)?;
     let files = manifest.entries.len() as u64;
-    store::finalize_manifest_state(&plan.workshop)?;
+    store::finalize_manifest_state(&plan.pack)?;
     Ok(RestoreResult {
         restored: true,
         files: files + plan.recovered,
     })
 }
 
-fn recover_pending(workshop: &Path, destination: &Path) -> BackendResult<u64> {
-    if store::resume_cleanup(workshop)? {
+fn recover_pending(pack: &PackRoot, destination: &Path) -> BackendResult<u64> {
+    if store::resume_cleanup(pack)? {
         return Ok(0);
     }
-    store::repair_publication(workshop)?;
-    let Some(manifest) = store::read_pending(workshop)? else {
+    store::repair_publication(pack)?;
+    let Some(manifest) = store::read_pending(pack)? else {
         return Ok(0);
     };
-    if store::read_manifest(workshop)?.is_some() {
+    if store::read_manifest(pack)?.is_some() {
         return Err(BackendError::InvalidManifest(
             "committed and pending manifests cannot coexist".to_owned(),
         ));
     }
     validate_destination(&manifest, &root_identity(destination)?)?;
-    transaction::rollback(workshop, destination, &manifest.entries)?;
+    transaction::rollback(pack, destination, &manifest.entries)?;
     let files = manifest.entries.len() as u64;
-    store::finalize_pending_state(workshop)?;
+    store::finalize_pending_state(pack)?;
     Ok(files)
 }
 
 fn prepare_all(
-    workshop: &Path,
+    pack: &PackRoot,
     destination: &Path,
     sources: &[model::SourceFile],
 ) -> BackendResult<Vec<ManifestEntry>> {
     let mut entries = Vec::with_capacity(sources.len());
     for source in sources {
-        match transaction::prepare_entry(destination, workshop, source) {
+        match transaction::prepare_entry(destination, pack, source) {
             Ok(entry) => entries.push(entry),
             Err(error) => {
-                let cleanup = store::remove_pending_state(workshop);
+                let cleanup = store::remove_pending_state(pack);
                 return combine_cleanup_error(error, cleanup);
             }
         }
@@ -360,13 +355,13 @@ fn prepare_all(
 }
 
 fn rollback_pending_failure<T>(
-    workshop: &Path,
+    pack: &PackRoot,
     destination: &Path,
     entries: &[ManifestEntry],
     error: BackendError,
 ) -> BackendResult<T> {
-    match transaction::rollback(workshop, destination, entries) {
-        Ok(()) => combine_cleanup_error(error, store::finalize_pending_state(workshop)),
+    match transaction::rollback(pack, destination, entries) {
+        Ok(()) => combine_cleanup_error(error, store::finalize_pending_state(pack)),
         Err(rollback_error) => Err(BackendError::InvalidManifest(format!(
             "{error}; rollback also failed: {rollback_error}"
         ))),
@@ -385,8 +380,8 @@ fn combine_cleanup_error<T>(error: BackendError, cleanup: BackendResult<()>) -> 
 /// Apply, restore, pending recovery and status all refuse a Game root that contains or is
 /// contained by the Workshop root, so Apply can never overwrite launcher state (NS-10/AR-5).
 /// Both inputs must already be canonical.
-fn ensure_roots_disjoint(workshop: &Path, destination: &Path) -> BackendResult<()> {
-    if roots_overlap(workshop, destination) {
+fn ensure_roots_disjoint(pack_root: &Path, destination: &Path) -> BackendResult<()> {
+    if roots_overlap(pack_root, destination) {
         Err(BackendError::InvalidPath(
             "Game and Workshop roots must not overlap".into(),
         ))

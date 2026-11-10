@@ -5,10 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     error::{BackendError, BackendResult},
-    paths::{
-        ensure_existing_components_safe, launcher_root, optimization_backup_root, reject_reparse,
-        NormalizedRelativePath,
-    },
+    paths::{ensure_existing_components_safe, reject_reparse, NormalizedRelativePath, PackRoot},
 };
 
 use super::model::{EntryState, Manifest, OWNER_FILE};
@@ -22,37 +19,32 @@ struct OwnerProof {
     manifest: Manifest,
 }
 
-pub(super) fn path(workshop: &Path) -> PathBuf {
-    launcher_root(workshop).join(OWNER_FILE)
+pub(super) fn path(pack: &PackRoot) -> PathBuf {
+    pack.launcher_root().join(OWNER_FILE)
 }
 
-pub(super) fn temporary_path(workshop: &Path) -> PathBuf {
-    launcher_root(workshop).join("optimizations.owner.tmp")
+pub(super) fn temporary_path(pack: &PackRoot) -> PathBuf {
+    pack.launcher_root().join("optimizations.owner.tmp")
 }
 
 pub(super) fn validate(
-    workshop: &Path,
+    pack: &PackRoot,
     manifest_bytes: &[u8],
     manifest: &Manifest,
 ) -> BackendResult<()> {
-    validate_at(workshop, &path(workshop), manifest_bytes, manifest)
+    validate_at(pack, &path(pack), manifest_bytes, manifest)
 }
 
 pub(super) fn validate_temporary(
-    workshop: &Path,
+    pack: &PackRoot,
     manifest_bytes: &[u8],
     manifest: &Manifest,
 ) -> BackendResult<()> {
-    validate_at(
-        workshop,
-        &temporary_path(workshop),
-        manifest_bytes,
-        manifest,
-    )
+    validate_at(pack, &temporary_path(pack), manifest_bytes, manifest)
 }
 
 fn validate_at(
-    workshop: &Path,
+    pack: &PackRoot,
     owner: &Path,
     manifest_bytes: &[u8],
     manifest: &Manifest,
@@ -64,7 +56,7 @@ fn validate_at(
             BackendError::io("inspect", owner, error)
         }
     })?;
-    ensure_existing_components_safe(workshop, owner)?;
+    ensure_existing_components_safe(pack.root(), owner)?;
     if !metadata.is_file() {
         return Err(BackendError::InvalidManifest(
             "ownership sidecar is not a regular file".to_owned(),
@@ -83,16 +75,16 @@ fn validate_at(
             "ownership sidecar does not match the complete manifest".to_owned(),
         ));
     }
-    validate_backup_inventory(workshop, manifest)
+    validate_backup_inventory(pack, manifest)
 }
 
 pub(super) fn write_temporary(
-    workshop: &Path,
+    pack: &PackRoot,
     manifest_bytes: &[u8],
     manifest: &Manifest,
 ) -> BackendResult<()> {
-    let temporary = temporary_path(workshop);
-    ensure_existing_components_safe(workshop, &temporary)?;
+    let temporary = temporary_path(pack);
+    ensure_existing_components_safe(pack.root(), &temporary)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -111,23 +103,23 @@ pub(super) fn write_temporary(
     Ok(())
 }
 
-pub(super) fn commit_temporary(workshop: &Path) -> BackendResult<()> {
-    let temporary = temporary_path(workshop);
-    let owner = path(workshop);
-    ensure_existing_components_safe(workshop, &temporary)?;
-    ensure_existing_components_safe(workshop, &owner)?;
+pub(super) fn commit_temporary(pack: &PackRoot) -> BackendResult<()> {
+    let temporary = temporary_path(pack);
+    let owner = path(pack);
+    ensure_existing_components_safe(pack.root(), &temporary)?;
+    ensure_existing_components_safe(pack.root(), &owner)?;
     fs::rename(&temporary, &owner)
         .map_err(|error| BackendError::io("commit ownership sidecar", &owner, error))
 }
 
-fn validate_backup_inventory(workshop: &Path, manifest: &Manifest) -> BackendResult<()> {
+fn validate_backup_inventory(pack: &PackRoot, manifest: &Manifest) -> BackendResult<()> {
     let expected = manifest
         .entries
         .iter()
         .filter(|entry| matches!(entry.state, EntryState::Overwritten))
         .map(|entry| normalized_identity(&entry.relative_path))
         .collect::<HashSet<_>>();
-    let backup_root = optimization_backup_root(workshop);
+    let backup_root = pack.backup_root();
     let metadata = match fs::symlink_metadata(&backup_root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && expected.is_empty() => {

@@ -11,14 +11,17 @@ fn archive_source_is_beside_data_not_inside_it() {
         archive::Bundle::open(temp.path()).unwrap().allocations(),
         [8, 12]
     );
-    assert!(!paths::launcher_root(temp.path()).exists());
+    assert!(!paths::PackRoot::from_workshop(temp.path())
+        .launcher_root()
+        .exists());
 }
 
 #[test]
 fn nested_archive_is_not_an_apply_fallback() {
     let temp = TempDir::new().unwrap();
     zip_fixture(temp.path(), &[]);
-    let nested = paths::workshop_zomboid_root(temp.path())
+    let nested = paths::PackRoot::from_workshop(temp.path())
+        .data_root()
         .join("Workshop/13thPandemic/Contents/mods/13thPandemic/Launcher.xml");
     fs::create_dir_all(nested.parent().unwrap()).unwrap();
     fs::rename(archive::source_path(temp.path()), &nested).unwrap();
@@ -34,7 +37,7 @@ fn delete_data_preserves_top_level_archive_but_clears_nested_copy() {
     zip_fixture(temp.path(), &[]);
     let source = archive::source_path(temp.path());
     let original = fs::read(&source).unwrap();
-    let data = paths::workshop_zomboid_root(temp.path());
+    let data = paths::PackRoot::from_workshop(temp.path()).data_root();
     fs::create_dir_all(data.join("Workshop")).unwrap();
     fs::write(data.join("Workshop/Launcher.xml"), b"obsolete").unwrap();
     crate::maintenance::delete_data_at_root(temp.path()).unwrap();
@@ -114,7 +117,9 @@ fn corrupt_unselected_preset_blocks_apply_before_any_game_mutation() {
         b"vanilla"
     );
     assert!(!game.join("media/new.txt").exists());
-    assert!(!paths::optimization_backup_root(&workshop).exists());
+    assert!(!paths::PackRoot::from_workshop(&workshop)
+        .backup_root()
+        .exists());
 }
 
 #[test]
@@ -162,14 +167,18 @@ fn legacy_manifest_without_archive_metadata_remains_restorable() {
     let temp = TempDir::new().unwrap();
     let workshop = temp.path().join("workshop");
     let game = temp.path().join("game");
-    let source = paths::optimization_source_root(&workshop);
+    let source = paths::PackRoot::from_workshop(&workshop).legacy_source_root();
     fs::create_dir_all(&source).unwrap();
     fs::create_dir_all(&game).unwrap();
     fs::write(source.join("old-file"), b"mod").unwrap();
     fs::write(game.join("old-file"), b"original").unwrap();
     optimization::apply_to_root(&workshop, &game).unwrap();
-    let manifest =
-        fs::read_to_string(paths::launcher_root(&workshop).join("optimizations.json")).unwrap();
+    let manifest = fs::read_to_string(
+        paths::PackRoot::from_workshop(&workshop)
+            .launcher_root()
+            .join("optimizations.json"),
+    )
+    .unwrap();
     assert!(!manifest.contains("archive"));
     assert!(!archive::source_path(&workshop).exists());
     crate::maintenance::delete_everything_at_roots(&workshop, Some(&game)).unwrap();
@@ -416,7 +425,7 @@ fn archive_apply_and_delete_everything_preserve_top_level_archive_for_reapply() 
     fs::write(game.join("unrelated"), b"keep").unwrap();
     zip_fixture(&workshop, &[]);
     let source_bytes = fs::read(archive::source_path(&workshop)).unwrap();
-    let data = paths::workshop_zomboid_root(&workshop);
+    let data = paths::PackRoot::from_workshop(&workshop).data_root();
     fs::create_dir_all(data.join("Workshop")).unwrap();
     fs::write(data.join("Workshop/Launcher.xml"), b"old nested archive").unwrap();
     let apply = |gb| {
@@ -427,10 +436,16 @@ fn archive_apply_and_delete_everything_preserve_top_level_archive_for_reapply() 
     assert!(apply(8).unwrap().already);
     assert!(apply(12).is_err());
     assert_eq!(
-        fs::read(paths::optimization_backup_root(&workshop).join("zombie/original.txt")).unwrap(),
+        fs::read(
+            paths::PackRoot::from_workshop(&workshop)
+                .backup_root()
+                .join("zombie/original.txt")
+        )
+        .unwrap(),
         b"vanilla"
     );
-    assert!(!paths::optimization_backup_root(&workshop)
+    assert!(!paths::PackRoot::from_workshop(&workshop)
+        .backup_root()
         .join("media/new.txt")
         .exists());
     crate::maintenance::delete_everything_at_roots(&workshop, Some(&game)).unwrap();

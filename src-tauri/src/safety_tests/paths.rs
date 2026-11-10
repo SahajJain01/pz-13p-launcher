@@ -98,3 +98,47 @@ fn clear_data_root_removes_a_deep_tree() {
     assert_eq!(result.expect("deep tree should clear").removed, 1);
     assert!(!data.join("Saves").exists());
 }
+
+#[test]
+fn pack_root_layout_is_byte_identical_to_the_workshop_layout() {
+    // Given
+    let root = std::path::Path::new("D:/Steam/workshop/3487726294");
+    let pack = crate::paths::PackRoot::from_workshop(root);
+    let modpack = root.join("mods").join("13thPandemic");
+
+    // Then (AR-9): the cachedir, archive, launcher state and backups never move.
+    assert_eq!(pack.root(), root);
+    assert_eq!(pack.data_root(), modpack.join("Zomboid"));
+    assert_eq!(pack.archive_path(), modpack.join("Launcher.xml"));
+    assert_eq!(pack.launcher_root(), modpack.join("Launcher"));
+    assert_eq!(
+        pack.backup_root(),
+        modpack
+            .join("Launcher")
+            .join("backup")
+            .join("ProjectZomboid")
+    );
+    assert_eq!(pack.legacy_source_root(), modpack.join("ProjectZomboid"));
+}
+
+#[test]
+fn settings_key_is_the_canonical_root_identity() {
+    // Given
+    let temp = tempfile::TempDir::new().expect("temporary fixture should be created");
+    let workshop = temp.path().join("Workshop");
+    std::fs::create_dir_all(&workshop).expect("workshop fixture should be created");
+    let identity = crate::paths::root_identity(&workshop).expect("identity should resolve");
+
+    // When
+    let key = crate::paths::PackRoot::from_workshop(&workshop.join("."))
+        .settings_key()
+        .expect("settings key should resolve");
+
+    // Then (AR-10): the stored key is unchanged, lower-cased only on Windows.
+    let expected = if cfg!(windows) {
+        identity.to_lowercase()
+    } else {
+        identity
+    };
+    assert_eq!(key, expected);
+}

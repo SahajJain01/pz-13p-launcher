@@ -31,13 +31,9 @@ pub(crate) fn config_root(app: &tauri::AppHandle) -> BackendResult<PathBuf> {
         .map_err(|error| BackendError::InvalidPath(error.to_string()))
 }
 
-fn identity(workshop: &Path) -> BackendResult<String> {
-    let identity = paths::root_identity(workshop)?;
-    Ok(if cfg!(windows) {
-        identity.to_lowercase()
-    } else {
-        identity
-    })
+/// Preferences are keyed by [`paths::PackRoot::settings_key`] (AR-10).
+fn key(root: &Path) -> BackendResult<String> {
+    paths::PackRoot::from_workshop(root).settings_key()
 }
 
 fn with_file<T>(
@@ -121,7 +117,7 @@ fn persist(root: &Path, settings: &SettingsFile) -> BackendResult<()> {
 }
 
 pub(crate) fn read_at(config: &Path, workshop: &Path) -> BackendResult<LauncherSettings> {
-    let key = identity(workshop)?;
+    let key = key(workshop)?;
     with_file(config, |_, file| {
         Ok(file.installations.get(&key).cloned().unwrap_or_default())
     })
@@ -167,7 +163,7 @@ pub(crate) fn save_at(
             "Select an available RAM allocation".into(),
         ));
     }
-    let key = identity(workshop)?;
+    let key = key(workshop)?;
     with_file(config, |root, file| {
         file.installations.insert(key, value.clone());
         persist(root, file)?;
@@ -180,7 +176,7 @@ pub(crate) fn reconcile_at(
     workshop: &Path,
     available: &[u32],
 ) -> BackendResult<LauncherSettings> {
-    let key = identity(workshop)?;
+    let key = key(workshop)?;
     with_file(config, |root, file| {
         let mut value = file.installations.get(&key).cloned().unwrap_or_default();
         if value

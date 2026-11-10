@@ -3,8 +3,7 @@ use std::{fs, io, path::Path};
 use crate::{
     error::{BackendError, BackendResult},
     paths::{
-        ensure_existing_components_safe, open_read_no_reparse, open_write_no_reparse,
-        optimization_backup_root,
+        ensure_existing_components_safe, open_read_no_reparse, open_write_no_reparse, PackRoot,
     },
 };
 
@@ -16,7 +15,7 @@ use super::{
 
 pub(super) fn prepare_entry(
     destination_root: &Path,
-    workshop: &Path,
+    pack: &PackRoot,
     source: &SourceFile,
 ) -> BackendResult<ManifestEntry> {
     let destination = destination_root.join(source.relative.as_path());
@@ -37,18 +36,18 @@ pub(super) fn prepare_entry(
             )));
         }
         let backup_relative = source.relative.clone();
-        let backup = optimization_backup_root(workshop).join(backup_relative.as_path());
-        ensure_existing_components_safe(workshop, &backup)?;
+        let backup = pack.backup_root().join(backup_relative.as_path());
+        ensure_existing_components_safe(pack.root(), &backup)?;
         if let Some(parent) = backup.parent() {
-            ensure_existing_components_safe(workshop, parent)?;
+            ensure_existing_components_safe(pack.root(), parent)?;
             fs::create_dir_all(parent)
                 .map_err(|error| BackendError::io("create backup directory", parent, error))?;
         }
         ensure_existing_components_safe(destination_root, &destination)?;
-        ensure_existing_components_safe(workshop, &backup)?;
-        copy_file_no_reparse(destination_root, &destination, workshop, &backup, true)?;
+        ensure_existing_components_safe(pack.root(), &backup)?;
+        copy_file_no_reparse(destination_root, &destination, pack.root(), &backup, true)?;
         let (original_size, original_hash) = hash_file_in(destination_root, &destination)?;
-        let (copied_size, copied_hash) = hash_file_in(workshop, &backup)?;
+        let (copied_size, copied_hash) = hash_file_in(pack.root(), &backup)?;
         if original_size != copied_size || original_hash != copied_hash {
             return Err(BackendError::InvalidManifest(format!(
                 "backup verification failed for {}",
@@ -110,13 +109,13 @@ pub(super) fn install(
 }
 
 pub(super) fn rollback(
-    workshop: &Path,
+    pack: &PackRoot,
     destination_root: &Path,
     entries: &[ManifestEntry],
 ) -> BackendResult<()> {
     let mut failures = Vec::new();
     for entry in entries.iter().rev() {
-        if let Err(error) = restore_entry(workshop, destination_root, entry) {
+        if let Err(error) = restore_entry(pack, destination_root, entry) {
             failures.push(format!("{}: {error}", entry.relative_path));
         }
     }
@@ -131,13 +130,13 @@ pub(super) fn rollback(
 }
 
 pub(super) fn preflight_rollback(
-    workshop: &Path,
+    pack: &PackRoot,
     destination_root: &Path,
     entries: &[ManifestEntry],
 ) -> BackendResult<()> {
     let mut failures = Vec::new();
     for entry in entries.iter().rev() {
-        if let Err(error) = preflight_entry(workshop, destination_root, entry) {
+        if let Err(error) = preflight_entry(pack, destination_root, entry) {
             failures.push(format!("{}: {error}", entry.relative_path));
         }
     }
@@ -152,11 +151,11 @@ pub(super) fn preflight_rollback(
 }
 
 pub(super) fn restore_entry(
-    workshop: &Path,
+    pack: &PackRoot,
     destination_root: &Path,
     entry: &ManifestEntry,
 ) -> BackendResult<()> {
-    preflight_entry(workshop, destination_root, entry)?;
+    preflight_entry(pack, destination_root, entry)?;
     let relative = entry.relative()?;
     let destination = destination_root.join(relative.as_path());
     ensure_existing_components_safe(destination_root, &destination)?;
@@ -181,9 +180,9 @@ pub(super) fn restore_entry(
             let backup_relative = entry
                 .backup_relative()?
                 .ok_or_else(|| BackendError::InvalidManifest("missing backup path".to_owned()))?;
-            let backup = optimization_backup_root(workshop).join(backup_relative.as_path());
-            ensure_existing_components_safe(workshop, &backup)?;
-            let (size, hash) = hash_file_in(workshop, &backup)?;
+            let backup = pack.backup_root().join(backup_relative.as_path());
+            ensure_existing_components_safe(pack.root(), &backup)?;
+            let (size, hash) = hash_file_in(pack.root(), &backup)?;
             if Some(size) != entry.backup_size || Some(hash) != entry.backup_sha256 {
                 return Err(BackendError::InvalidManifest(format!(
                     "backup changed for {}",
@@ -195,7 +194,7 @@ pub(super) fn restore_entry(
                 fs::create_dir_all(parent)
                     .map_err(|error| BackendError::io("create restore directory", parent, error))?;
             }
-            ensure_existing_components_safe(workshop, &backup)?;
+            ensure_existing_components_safe(pack.root(), &backup)?;
             ensure_existing_components_safe(destination_root, &destination)?;
             if !matches!(current_state, DestinationState::Restored) {
                 if matches!(
@@ -204,9 +203,9 @@ pub(super) fn restore_entry(
                 ) {
                     return Ok(());
                 }
-                ensure_existing_components_safe(workshop, &backup)?;
+                ensure_existing_components_safe(pack.root(), &backup)?;
                 ensure_existing_components_safe(destination_root, &destination)?;
-                copy_file_no_reparse(workshop, &backup, destination_root, &destination, false)?;
+                copy_file_no_reparse(pack.root(), &backup, destination_root, &destination, false)?;
             }
         }
     }
@@ -230,7 +229,7 @@ fn copy_file_no_reparse(
 }
 
 fn preflight_entry(
-    workshop: &Path,
+    pack: &PackRoot,
     destination_root: &Path,
     entry: &ManifestEntry,
 ) -> BackendResult<()> {
@@ -242,9 +241,9 @@ fn preflight_entry(
         let backup_relative = entry
             .backup_relative()?
             .ok_or_else(|| BackendError::InvalidManifest("missing backup path".to_owned()))?;
-        let backup = optimization_backup_root(workshop).join(backup_relative.as_path());
-        ensure_existing_components_safe(workshop, &backup)?;
-        let (size, hash) = hash_file_in(workshop, &backup)?;
+        let backup = pack.backup_root().join(backup_relative.as_path());
+        ensure_existing_components_safe(pack.root(), &backup)?;
+        let (size, hash) = hash_file_in(pack.root(), &backup)?;
         if Some(size) != entry.backup_size || Some(hash) != entry.backup_sha256 {
             return Err(BackendError::InvalidManifest(format!(
                 "backup changed for {}",

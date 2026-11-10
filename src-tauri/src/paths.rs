@@ -6,8 +6,8 @@ use std::{
 
 use crate::error::{BackendError, BackendResult};
 
-pub(crate) const MODPACK_DIR: &str = "13thPandemic";
-pub(crate) const LAUNCHER_DIR: &str = "Launcher";
+const MODPACK_DIR: &str = "13thPandemic";
+const LAUNCHER_DIR: &str = "Launcher";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NormalizedRelativePath(PathBuf);
@@ -47,26 +47,69 @@ impl NormalizedRelativePath {
     }
 }
 
-pub(crate) fn workshop_zomboid_root(workshop: &Path) -> PathBuf {
-    workshop.join("mods").join(MODPACK_DIR).join("Zomboid")
+/// The installed pack and the single source of its on-disk layout (AR-9, SEAM-1).
+///
+/// `root` is the trust anchor every mutation is checked from: today the Steam Workshop item
+/// directory, later the launcher-owned install root, whose layout mirrors the Workshop item.
+/// Every derived path is `<root>/mods/13thPandemic/...` and byte-identical to the paths the
+/// launcher has always used. Construction does no I/O; callers decide when to canonicalize.
+#[derive(Clone, Debug)]
+pub(crate) struct PackRoot {
+    root: PathBuf,
 }
 
-#[cfg(test)]
-pub(crate) fn optimization_source_root(workshop: &Path) -> PathBuf {
-    workshop
-        .join("mods")
-        .join(MODPACK_DIR)
-        .join("ProjectZomboid")
-}
+impl PackRoot {
+    pub(crate) fn from_workshop(workshop: &Path) -> Self {
+        Self {
+            root: workshop.to_path_buf(),
+        }
+    }
 
-pub(crate) fn launcher_root(workshop: &Path) -> PathBuf {
-    workshop.join("mods").join(MODPACK_DIR).join(LAUNCHER_DIR)
-}
+    /// The trust anchor (the directory supplied as `workshopPath` over IPC).
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
 
-pub(crate) fn optimization_backup_root(workshop: &Path) -> PathBuf {
-    launcher_root(workshop)
-        .join("backup")
-        .join("ProjectZomboid")
+    fn pack_dir(&self) -> PathBuf {
+        self.root.join("mods").join(MODPACK_DIR)
+    }
+
+    /// The Data folder, also passed to Project Zomboid as `-cachedir`.
+    pub(crate) fn data_root(&self) -> PathBuf {
+        self.pack_dir().join("Zomboid")
+    }
+
+    /// The required optimization ZIP (`Launcher.xml`), beside Data and outside cleanup.
+    pub(crate) fn archive_path(&self) -> PathBuf {
+        self.pack_dir().join("Launcher.xml")
+    }
+
+    /// Launcher-owned state: maintenance lock, markers, manifest, owner sidecar and backups.
+    pub(crate) fn launcher_root(&self) -> PathBuf {
+        self.pack_dir().join(LAUNCHER_DIR)
+    }
+
+    pub(crate) fn backup_root(&self) -> PathBuf {
+        self.launcher_root().join("backup").join("ProjectZomboid")
+    }
+
+    /// The legacy directory optimization source; only the directory-source test double uses it.
+    #[cfg(test)]
+    pub(crate) fn legacy_source_root(&self) -> PathBuf {
+        self.pack_dir().join("ProjectZomboid")
+    }
+
+    /// The key launcher preferences are stored under (AR-10): today the canonical root
+    /// identity, lower-cased on Windows. Moving the pack to a launcher-owned root changes
+    /// this one function (plus a one-time key migration), not the settings store.
+    pub(crate) fn settings_key(&self) -> BackendResult<String> {
+        let identity = root_identity(&self.root)?;
+        Ok(if cfg!(windows) {
+            identity.to_lowercase()
+        } else {
+            identity
+        })
+    }
 }
 
 pub(crate) fn canonical_directory(path: &Path) -> BackendResult<PathBuf> {

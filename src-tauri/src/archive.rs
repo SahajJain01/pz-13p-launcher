@@ -8,18 +8,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use tempfile::{NamedTempFile, TempDir};
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
-pub(crate) fn source_path(workshop: &Path) -> PathBuf {
-    workshop
-        .join("mods")
-        .join(paths::MODPACK_DIR)
-        .join("Launcher.xml")
+#[cfg(test)]
+pub(crate) fn source_path(workshop: &Path) -> std::path::PathBuf {
+    paths::PackRoot::from_workshop(workshop).archive_path()
 }
 
 fn invalid(message: impl std::fmt::Display) -> BackendError {
@@ -44,7 +42,7 @@ pub(crate) struct Bundle {
 impl Bundle {
     pub(crate) fn open(workshop: &Path) -> BackendResult<Self> {
         let workshop = paths::canonical_directory(workshop)?;
-        let source = source_path(&workshop);
+        let source = paths::PackRoot::from_workshop(&workshop).archive_path();
         paths::ensure_existing_components_safe(&workshop, &source)?;
         let metadata = fs::symlink_metadata(&source).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {

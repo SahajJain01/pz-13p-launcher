@@ -415,8 +415,11 @@ fn delete_everything_retry_reports_planned_count_after_clear_before_phase_commit
         Some(crate::paths::root_identity(&game).expect("game identity should resolve")),
         1,
     );
-    crate::lock::write_delete_everything_state(&workshop, &state)
-        .expect("clearing phase should be durable before Data mutation");
+    crate::lock::write_delete_everything_state(
+        &crate::paths::PackRoot::from_workshop(&workshop),
+        &state,
+    )
+    .expect("clearing phase should be durable before Data mutation");
     fs::remove_dir_all(data_root.join("Saves"))
         .expect("fixture should model a crash after clear but before phase commit");
 

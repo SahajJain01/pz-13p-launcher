@@ -9,19 +9,21 @@ use std::path::{Path, PathBuf};
 use crate::{
     discovery,
     error::{BackendError, BackendResult},
-    paths::{canonical_directory, identities_match, workshop_zomboid_root},
+    paths::{canonical_directory, identities_match, PackRoot},
 };
 
 const WORKSHOP_UNAVAILABLE: &str = "Detected Steam Workshop item is unavailable";
 
 /// Validates a non-empty IPC `workshopPath` against the detected Workshop item and returns
-/// its canonical form.
-pub(crate) fn trusted_workshop(workshop_path: &str) -> Result<PathBuf, String> {
+/// the pack rooted at its canonical form.
+pub(crate) fn trusted_pack_root(workshop_path: &str) -> Result<PackRoot, String> {
     if workshop_path.is_empty() {
         return Err("Workshop path is empty".to_owned());
     }
     let detected = detected_workshop()?;
-    validate_workshop_path(Path::new(workshop_path), &detected).map_err(|error| error.to_string())
+    validate_workshop_path(Path::new(workshop_path), &detected)
+        .map(|workshop| PackRoot::from_workshop(&workshop))
+        .map_err(|error| error.to_string())
 }
 
 fn detected_workshop() -> Result<PathBuf, String> {
@@ -90,7 +92,7 @@ pub(crate) fn trusted_open_path_from_roots(
     let supplied = canonical_directory(supplied)?;
     let mut allowed = vec![canonical_directory(game)?, canonical_directory(workshop)?];
     // The Data root is created by the first Play; before that it is simply not offered (NS-21).
-    let data = workshop_zomboid_root(workshop);
+    let data = PackRoot::from_workshop(workshop).data_root();
     match std::fs::symlink_metadata(&data) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         _ => allowed.push(canonical_directory(&data)?),

@@ -12,14 +12,14 @@ pub(crate) use delete_marker::{
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use crate::{
     error::{BackendError, BackendResult},
     paths::{
-        canonical_directory, ensure_existing_components_safe, launcher_root,
-        reject_open_handle_reparse, reject_reparse, set_open_reparse_point,
+        canonical_directory, ensure_existing_components_safe, reject_open_handle_reparse,
+        reject_reparse, set_open_reparse_point, PackRoot,
     },
 };
 use sysinfo::System;
@@ -29,13 +29,14 @@ const LOCK_FILE: &str = "maintenance.lock";
 /// Holds the per-Workshop OS lock until dropped; the OS also releases it on process termination.
 pub(crate) struct MaintenanceLock {
     _file: File,
-    workshop: PathBuf,
+    pack: PackRoot,
 }
 
 impl MaintenanceLock {
     pub(crate) fn acquire(workshop: &Path) -> BackendResult<Self> {
         let workshop = canonical_directory(workshop)?;
-        let launcher = launcher_root(&workshop);
+        let pack = PackRoot::from_workshop(&workshop);
+        let launcher = pack.launcher_root();
         ensure_existing_components_safe(&workshop, &launcher)?;
         fs::create_dir_all(&launcher)
             .map_err(|error| BackendError::io("create launcher directory", &launcher, error))?;
@@ -54,10 +55,7 @@ impl MaintenanceLock {
         match file.try_lock() {
             Ok(()) => {
                 ensure_project_zomboid_not_running()?;
-                Ok(Self {
-                    _file: file,
-                    workshop,
-                })
+                Ok(Self { _file: file, pack })
             }
             Err(TryLockError::WouldBlock) => Err(BackendError::MaintenanceBusy),
             Err(TryLockError::Error(error)) => {
@@ -66,8 +64,9 @@ impl MaintenanceLock {
         }
     }
 
-    pub(crate) fn workshop(&self) -> &Path {
-        &self.workshop
+    /// The canonical pack root this lock guards; all maintenance paths derive from it.
+    pub(crate) fn pack(&self) -> &PackRoot {
+        &self.pack
     }
 }
 
@@ -81,7 +80,7 @@ pub(crate) fn acquire_maintenance_lock(workshop: &Path) -> BackendResult<Mainten
 pub(crate) fn ensure_no_interrupted_delete_locked(
     maintenance: &MaintenanceLock,
 ) -> BackendResult<()> {
-    if load_or_recover_delete_everything_state(maintenance.workshop())?.is_some() {
+    if load_or_recover_delete_everything_state(maintenance.pack())?.is_some() {
         Err(BackendError::InvalidManifest(
             "Delete Everything was interrupted; retry Delete Everything to finish recovery"
                 .to_owned(),
