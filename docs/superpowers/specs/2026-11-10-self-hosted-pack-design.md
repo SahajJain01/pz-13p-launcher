@@ -2,6 +2,8 @@
 
 Status: approved for build (hosting revised 2026-11-11: owner's Windows 10 server instead of R2) by Sahaj (2026-11-10, "start the work and complete it end to end").
 Calls marked **[call]** were made by the agent under that delegation and are listed for review.
+Built as v0.5.0 (2026-11-11). Where the build differs from this design, the text below was
+updated in place and the change is listed under [As built: deviations](#as-built-deviations-v050).
 
 ## Intent
 
@@ -136,11 +138,30 @@ SHA-256. Blobs are content-addressed by uncompressed SHA-256 and deduplicated ac
 3. Fetch: group needed blobs by pack, merge ranges with gaps ≤ 1 MiB, download with bounded
    concurrency (4), retries with backoff, resumable. Decompress, verify SHA-256, write into
    `<root>\.pack\staging\` keyed by hash.
-4. Commit: under the existing maintenance lock, journalled (`installed.json` records
-   `in_progress` target), move each verified staged file into place (atomic rename, reparse
-   checks through `paths.rs`), then delete removed files, then write `installed.json` with the new
-   release id. An interrupted commit resumes from the journal on next start.
-5. Emits `pack-sync-progress` events `{ phase, done_bytes, total_bytes, done_files, total_files }`.
+4. Commit: under the existing maintenance lock (held for the whole run, from planning to the
+   final write), journalled. Right before it, every staged blob the commit will place is flushed
+   to disk in one pass (blobs are not fsynced one by one while downloading; they are re-hashed
+   before reuse). `installed.json` first records the target as `in_progress`; then files absent
+   from the target are deleted (only while unchanged, re-checked against the scan), folders
+   those deletes left empty are pruned, copies of content shared by several paths are written
+   and flushed, every file is
+   renamed into place (reparse checks through `paths.rs`), `index.json` is written, and finally
+   `installed.json` gets the new release with `in_progress` cleared. `journal.log` records each
+   step for diagnosis only.
+
+   **Resume is by re-plan, not journal replay.** An interrupted target stays recorded. The next
+   sync plans the *current* channel release against the installed manifest plus every
+   interrupted target's manifest (`in_progress` and the older `interrupted` list): a file is
+   deleted when it is unchanged relative to any of those manifests and absent from the target,
+   and writes depend only on the target, so nothing from an abandoned release is downloaded.
+   Already-placed files hash equal and are skipped. The list keeps the newest
+   **8** interrupted targets; older ones are forgotten (their leftover files are kept, never
+   deleted). An interrupted manifest is read from `.pack/manifests/`, else downloaded; a 404 or
+   failed verification drops that release (its files are kept), a transient failure fails the
+   sync. Success clears `in_progress` and `interrupted`.
+5. Emits `pack-sync-progress` events `{ phase, doneBytes, totalBytes, doneFiles, totalFiles }`
+   (camelCase over IPC), throttled to 10/s plus a final event; `phase` is `checking`,
+   `scanning`, `downloading`, `installing`, `done`, or `import` for the Workshop import.
 
 Sync refuses while Project Zomboid is running and while an optimization operation holds the lock.
 Sync never touches the Game folder; optimization Apply stays a separate explicit action reading
@@ -148,24 +169,32 @@ Sync never touches the Game folder; optimization Apply stays a separate explicit
 
 ### Launcher UI
 
-Status union becomes `not_installed | needs_update | updating | ready | playing` (`Record<Status,…>`
-maps kept). Main button: Install / Update / (progress) / Play / Playing…. Settings shows install
+Status union (as built): `not_installed | checking | needs_update | needs_repair | updating |
+ready | playing | waiting` (`Record<Status,…>` maps kept). Main button: Install / Checking... /
+Update / Repair / Updating... / Play / Playing... / Waiting for game.... Settings shows install
 root, installed release, channel release, and "Verify files" (full rehash + repair). Offline:
 `ready` with warning text when the last install is complete.
 
 ### Self-update
 
 `tauri-plugin-updater` + `tauri-plugin-process`; endpoint `<base>/launcher/latest.json`; pubkey in
-`tauri.conf.json`. Checked at startup before pack sync; prompts "Update launcher" and restarts.
+`tauri.conf.json`. Checked at startup before the pack checks; a non-blocking banner offers
+"Update now" / "Later"; the NSIS installer runs in passive mode and relaunches the launcher.
 Base URL and pack public key are compiled in from `src-tauri/distribution.json` **[call]**.
+Right before `install()` the frontend calls the native `prepare_self_update` probe (see
+deviations).
 
 ### Publisher (`src-tauri/crates/pz13p-publish`, workspace member) **[call]**
 
 ```text
-pz13p-publish keygen --out <dir>                         ed25519 pack-signing keypair
-pz13p-publish publish --pack <folder> --site <webroot> --signing-key <file> [--dry-run]
-pz13p-publish launcher --bundle <dir> --site <webroot> --notes <text>
-pz13p-publish prune --site <webroot> --keep <N>
+pz13p-publish keygen   --out <dir> [--site <webroot>]       ed25519 pack-signing keypair
+pz13p-publish publish  [--config publish.toml] [--pack <folder>] [--site <webroot>]
+                       [--signing-key <file>] [--release <id>] [--seed-glob <glob>]...
+                       [--dry-run] [--force] [--quiet]
+pz13p-publish launcher --bundle <dir> --site <webroot> --version <x.y.z> --base-url <https://…>
+                       [--notes <text>] [--force]
+pz13p-publish prune    --site <webroot> --keep <N> [--dry-run] [--accept-history]
+pz13p-publish verify   --site <webroot> --public-key <pack-signing.pub | base64>
 ```
 
 `--pack` points at a folder laid out like `<root>` (`mods/13thPandemic/...`). `--site` is the web
@@ -179,8 +208,9 @@ covers Caddy install, the Caddyfile, running it as a service, firewall and DNS.
 
 On first run with no configured root, if the Workshop item is detected:
 
-1. If the Workshop root has applied optimization state, run the existing full restore on it first
-   (existing code, existing confirmation) so no safety state has to move.
+1. If the Workshop root has applied optimization state, the import is refused and the player runs
+   the existing full restore on it first (existing code, existing confirmation, Data left
+   alone) so no safety state has to move.
 2. Choose the install root; copy the Workshop `mods/13thPandemic` tree (excluding `Launcher/`
    state) into it; then run a normal sync, which only downloads what differs.
 3. Re-key saved preferences from the Workshop identity to the new root; tell the player they can
@@ -196,3 +226,56 @@ constants, test fixture shapes.
 1. Read-only four-angle audit (native safety, frontend/IPC, architecture/tests, deps/packaging).
 2. Behaviour-preserving fixes + migration seams (decouple "pack root" from "Workshop path").
 3. This design: format + publisher, sync engine, UI, self-update, migration, docs.
+
+## As built: deviations (v0.5.0)
+
+Each item was a reviewed ruling during the build; the user-facing docs are `README.md`,
+`docs/hosting-windows.md` and `docs/publishing.md`, the agent contract is `AGENTS.md`.
+
+- **Workshop trust.** The install root is the trust anchor for every command. The detected
+  Workshop item is trusted **only** by `get_optimization_status` and `restore_optimizations`
+  (so migration step 1 can restore it); Delete Data and Delete Everything never accept it,
+  because they would wipe the saves the import carries. Apply on the install root and the import
+  refuse while the Workshop copy still has optimization state (`E_WORKSHOP_OPTIMIZED`), is
+  reached through a link (`E_WORKSHOP_LINKED`), or holds an unfinished v0.4 Delete Everything
+  marker (`E_WORKSHOP_DELETE_INTERRUPTED`). Both take the Workshop copy's `maintenance.lock`
+  first (creating that file in the Workshop copy).
+- **Migration step 1** refuses instead of restoring automatically; the UI offers "Restore
+  original game files on the old Workshop copy" and retries the import. Import copies
+  `mods/13thPandemic/**` except `Launcher/` and links (counted as `skippedLinks`), keeps source
+  modification times, resumes by size+mtime, and does not write `installed.json`, so the next
+  sync hashes everything once and downloads only differences.
+- **Install root changes.** The root can be replaced only while it is missing or empty (empty
+  folders and a bare `maintenance.lock` allowed); a configured root that was deleted is
+  re-validated and recreated by the next Install. Shape rules: absolute local fixed-drive path,
+  no drive root, no `.`/`..`, no links, no reserved/trailing-dot names, not overlapping Steam
+  libraries, the Game root or the Workshop item, not under Program Files, Windows or cloud-sync
+  folders.
+- **Needs repair.** Delete Data and Delete Everything set `needsRepair` in `installed.json`
+  before deleting anything; `get_install_state` and `check_pack_update` report it; Play refuses
+  (`E_NEEDS_REPAIR`) online and offline until a finished `verify_pack`/`sync_pack` clears it. The
+  UI's Repair button runs `verify_pack`.
+- **Play gating details.** The channel check has a 5 s total deadline; a network failure counts
+  as offline. A channel older than the install (`channelOlder`, owner rollback) allows Play; sync
+  still refuses the downgrade (`E_DOWNGRADE`).
+- **Error codes.** Every command error is `[E_CODE] message`; the code list is shared with the
+  frontend through `src-tauri/tests/fixtures/error-codes.json`.
+- **Self-update probe.** `prepare_self_update()` refuses (`E_BUSY` / `E_GAME_RUNNING`) while a pack
+  operation, a maintenance lock (Workshop copy or install root, including a Play session lease)
+  or the game is active. It is not atomic with `install()`: a pack operation started by another
+  launcher process in between is not blocked.
+- **Updater configuration** is checked by `build.rs`: the endpoint must be
+  `<distribution base_url>/launcher/latest.json`, https (plain http only to loopback in debug
+  builds). Release builds with the staging values fail on purpose; staging builds use
+  `tauri build --debug`. The updater signature does not bind the version (tauri-cli 2.12
+  limitation); downgrade protection is the plugin's "must be newer" rule.
+- **Transport.** Sync uses ureq with rustls and the built-in Mozilla roots (not the Windows
+  certificate store or system proxy); the updater uses the platform verifier and system proxy.
+  Trailing bytes after a range body are fatal (not retried); the zstd decoder caps the window at
+  2^25, so the publisher must never encode with a larger window.
+- **Empty folders** are not part of the manifest, so a fresh install does not recreate them;
+  sync prunes only folders its own deletes left empty.
+- **Publisher.** Extra `verify` command; `publish.toml`; exit code 2 when the new release is live
+  but bookkeeping failed; release ids lower case, never reused (compared ignoring case); prune
+  counts only releases in `.publisher/history.json` and deletes nothing while that history is
+  incomplete until `--accept-history` (two-step).
