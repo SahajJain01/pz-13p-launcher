@@ -747,7 +747,7 @@ describe("App", () => {
     act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: false } }));
 
     const waiting = await screen.findByRole("button", { name: "Waiting for game..." });
-    expectBusyLocked(waiting);
+    expect(waiting).toBeDisabled();
     expect(screen.queryByText(/Ready to play!/)).not.toBeInTheDocument();
     expect(screen.getByText(/Project Zomboid was not detected yet/)).toHaveTextContent("close and reopen the launcher to clear this");
     invokeMock.mockClear();
@@ -767,6 +767,83 @@ describe("App", () => {
     expect(logText()).toContain("Game session ended. Cachedir: data");
   });
 
+  it("FF-5: the waiting main button is natively disabled, not announced busy indefinitely", async () => {
+    mockWith({ play: () => Promise.resolve(undefined) });
+    render(<App />);
+    await clickPlay();
+    act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: false } }));
+    const waiting = await screen.findByRole("button", { name: "Waiting for game..." });
+    expect(waiting).toBeDisabled();
+    expect(waiting).not.toHaveAttribute("aria-busy", "true");
+    expect(waiting).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("FF-2: reloads launcher settings on the real session end when they could not be loaded", async () => {
+    // A webview reload during a session: the native lease makes the settings read fail.
+    let locked = true;
+    mockWith({
+      get_launcher_settings: () => locked
+        ? Promise.reject(new Error("Another launcher instance is using optimization or maintenance state"))
+        : Promise.resolve({ useAgent: false, allocationGb: 8 }),
+    });
+    render(<App />);
+    await screen.findByText("Launcher settings could not be loaded. Open Settings and Refresh.");
+    await waitFor(() => expect(listeners["pz-session-ended"]).toBeDefined());
+    const play = screen.getByRole("button", { name: "Play" });
+    expect(play).toBeDisabled();
+    const settingsCalls = () => invokeMock.mock.calls.filter(([command]) => command === "get_launcher_settings").length;
+    const before = settingsCalls();
+
+    locked = false;
+    act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(settingsCalls()).toBe(before + 1);
+    expect(invokeMock).toHaveBeenLastCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path });
+    expect(screen.getByText(/Ready to play!/)).toBeInTheDocument();
+  });
+
+  it("FF-2: does not reload settings on a session end when they are already loaded", async () => {
+    mockWith({ play: () => Promise.resolve(undefined) });
+    render(<App />);
+    await clickPlay();
+    const settingsCalls = () => invokeMock.mock.calls.filter(([command]) => command === "get_launcher_settings").length;
+    const before = settingsCalls();
+    act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(settingsCalls()).toBe(before);
+  });
+
+  it("FF-3: moves focus to the main button after a main-panel Refresh finds the mod", async () => {
+    let found = false;
+    mockWith({ auto_detect: () => Promise.resolve(found ? detectedPaths : { steam_root: "C:\\Steam", workshop_path: "" }) });
+    render(<App />);
+    const refresh = await screen.findByRole("button", { name: "Refresh" });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    refresh.focus();
+    expect(document.activeElement).toBe(refresh);
+
+    found = true;
+    fireEvent.click(refresh);
+
+    const play = await screen.findByRole("button", { name: "Play" });
+    await waitFor(() => expect(document.activeElement).toBe(play));
+    expect(screen.queryByRole("button", { name: "Refresh" })).not.toBeInTheDocument();
+  });
+
+  it("FF-3: keeps focus on Refresh when the mod is still missing", async () => {
+    mockWith({ auto_detect: () => Promise.resolve({ steam_root: "C:\\Steam", workshop_path: "" }) });
+    render(<App />);
+    const refresh = await screen.findByRole("button", { name: "Refresh" });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    refresh.focus();
+    fireEvent.click(refresh);
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "auto_detect")).toHaveLength(2));
+    await waitFor(() => expect(refresh).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Download" })).not.toBe(document.activeElement);
+    expect(document.activeElement).toBe(refresh);
+  });
+
   it("FE-2: shows a rejected Play in the main panel with Settings closed and clears it on the next operation", async () => {
     let fail = true;
     mockWith({ play: () => fail ? Promise.reject(new Error("Delete Everything was interrupted")) : Promise.resolve(undefined) });
@@ -781,7 +858,7 @@ describe("App", () => {
   });
 
   it("NS-1: surfaces the fail-closed ownership error with its recovery steps in the main panel", async () => {
-    const ns1 = "Invalid optimization manifest: pending manifest ownership sidecar is missing; optimization backups were kept for manual recovery in C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid. To recover: in Steam, open Project Zomboid > Properties > Installed Files > Verify integrity of game files; after it finishes, delete C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\optimizations.pending.json and the folder C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid, then click Refresh.";
+    const ns1 = "Invalid optimization manifest: pending manifest ownership sidecar is missing; optimization backups were kept for manual recovery in C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid. To recover: in Steam, open Project Zomboid > Properties > Installed Files > Verify integrity of game files. Verify restores overwritten game files but does not remove files the optimization added: delete from the Project Zomboid folder every file listed as created (\"state\": \"created\", path in \"relative_path\") in C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\optimizations.pending.json. Then delete C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\optimizations.pending.json and the folder C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid, and click Refresh.";
     mockWith({ play: () => Promise.reject(ns1) });
     render(<App />);
     await clickPlay();
@@ -870,6 +947,10 @@ describe("App", () => {
     fireEvent.click(play);
     const playing = await screen.findByRole("button", { name: "Playing..." });
     expect(playing).toBe(play);
+    // jsdom never blurs a natively disabled button, so focus alone cannot catch a
+    // regression; the real signal is that busy keeps the button natively enabled (FR-8d).
+    expect(play).not.toBeDisabled();
+    expect(play).toHaveAttribute("aria-disabled", "true");
     expect(document.activeElement).toBe(play);
     expect(play).toHaveAttribute("aria-busy", "true");
     fireEvent.click(play);

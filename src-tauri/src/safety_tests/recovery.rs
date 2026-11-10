@@ -546,9 +546,24 @@ fn pending_manifest_without_owner_keeps_backups_and_fails_closed() {
     let delete_everything = delete_everything_at_roots(&workshop, Some(&game));
     let restore = crate::optimization::restore_to_root(&workshop, &game);
     let apply = apply_to_root(&workshop, &game);
+    // Play (FN-5/FR-7): the Data folder is removed first so a refusal that still created the
+    // cachedir is visible.
+    let data_root = workshop.join("mods/13thPandemic/Zomboid");
+    let data_snapshot = fs::read(&data_file).expect("Data fixture exists");
+    fs::remove_dir_all(&data_root).expect("Data fixture should be removable for the Play check");
+    let pack = crate::paths::PackRoot::from_workshop(&workshop);
+    let play_game = game.clone();
+    let play = prepare_session(&pack, |_| Ok(Default::default()), move || Some(play_game));
+    let play_created_cachedir = data_root.exists();
+    write(&data_file, &data_snapshot);
 
     // Then: all refuse with the same fail-closed error and nothing is mutated
+    assert!(
+        !play_created_cachedir,
+        "Play must refuse before creating the cachedir"
+    );
     for (name, result) in [
+        ("play", play.map(|_| ())),
         ("recover", recovery.map(|_| ())),
         ("status", status.map(|_| ())),
         ("delete data", delete_data.map(|_| ())),
@@ -576,6 +591,8 @@ fn pending_manifest_without_owner_keeps_backups_and_fails_closed() {
         b"optimized"
     );
     assert!(launcher.join("optimizations.pending.json").exists());
+    // The refused Play did not keep its session lease.
+    assert!(crate::lock::acquire_maintenance_lock(&workshop).is_ok());
 }
 
 // NS-1 follow-up: the fail-closed error blocks every maintenance path, so it must name the
@@ -614,7 +631,20 @@ fn pending_manifest_without_owner_error_names_backups_and_next_step() {
         message.contains("Verify integrity of game files"),
         "{message}"
     );
-    assert!(message.contains("then click Refresh"), "{message}");
+    // FR-9/FN-2: Verify does not remove files Apply created, so the files listed as created
+    // in the pending manifest must be removed before that manifest (their only list) is.
+    assert!(
+        message.contains("does not remove files the optimization added"),
+        "{message}"
+    );
+    let created_step = message
+        .find("every file listed as created")
+        .expect("message must tell the user to remove created files");
+    let delete_manifest_step = message
+        .find("Then delete ")
+        .expect("message must tell the user to delete the pending manifest afterwards");
+    assert!(created_step < delete_manifest_step, "{message}");
+    assert!(message.contains("and click Refresh"), "{message}");
 }
 
 // NS-9: status-driven recovery is idempotent; the second call performs no mutation.

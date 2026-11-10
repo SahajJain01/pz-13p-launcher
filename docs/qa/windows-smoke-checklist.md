@@ -28,21 +28,34 @@ install folder, for every step that mutates files.
       binary to a temporary `ProjectZomboid64.exe`, runs it, and expects `GameRunning`.
 - [ ] NS-7 lock reparse: in a scratch Workshop copy, replace
       `mods\13thPandemic\Launcher\maintenance.lock` with a symlink or junction pointing
-      outside the pack (`mklink`, elevated prompt). Refresh/Apply/Delete must fail with an
-      unsafe-path error and must not create or modify the link target. Repeat for
+      outside the pack (`mklink`, elevated prompt). The optimization status loaded after
+      Refresh (`get_optimization_status`, which takes the lock; detection itself does not),
+      and Apply/Delete where reachable, must fail with an unsafe-path error and must not
+      create or modify the link target. Repeat for
       `%APPDATA%\com.administrator.tauri-app\launcher-settings.lock` (Settings must fail).
 
 ## 2. Installer
 
 - [ ] `bun run tauri build` produces only the NSIS `*-setup.exe`.
-- [ ] Fresh install starts, and the app title, icon and publisher are correct.
-- [ ] On a machine with an earlier MSI install: the MSI must be uninstalled first
-      (README "What's new"). Confirm saved preferences survive the switch.
+- [ ] Fresh install starts, and the app title and icon are correct. Settings > Apps shows
+      publisher `administrator` (Tauri's default, kept so the MSI migration below works).
+- [ ] Upgrade over a v0.4.1 `setup.exe` install: install v0.4.1 setup.exe, save a
+      preference, run the v0.4.2 setup. Expect an in-place upgrade: one entry in
+      Settings > Apps showing 0.4.2, and the saved preference still loaded.
+- [ ] Upgrade over a v0.4.1 MSI install: install the v0.4.1 `.msi`, save a preference, run
+      the v0.4.2 setup. Expect the setup to find and uninstall the MSI automatically
+      (Tauri MSI-to-NSIS migration; requires the publisher to stay unset/`administrator`),
+      then one entry in Settings > Apps showing 0.4.2, and the saved preference still loaded.
+- [ ] The uninstaller's **Delete application data** checkbox: unchecked keeps
+      `%APPDATA%\com.administrator.tauri-app\launcher-settings.json`; checked removes it.
 
 ## 3. WebView2, CSP and IPC
 
-- [ ] No CSP violations in the WebView2 devtools console (release build:
-      `bun run tauri build --debug` enables devtools).
+- [ ] No CSP violations in the WebView2 devtools console of a debug bundle
+      (`bun run tauri build --debug`, devtools enabled). Also run the release bundle
+      (`bun run tauri build`) and confirm it renders styled and IPC works under the same CSP.
+- [ ] `bun run tauri dev` renders styled with working HMR (edit `src/app.css`, see the
+      change without a reload).
 - [ ] Auto-detect runs on startup and fills the Workshop/Game/Data paths.
 - [ ] Opening Settings loads preferences and optimization status (IPC under the strict
       `connect-src ipc: http://ipc.localhost`).
@@ -68,7 +81,11 @@ install folder, for every step that mutates files.
       offline mode with no cached login). After two minutes the UI shows
       "Waiting for game..." with actions disabled. Then either start the game (it should
       track it and return to Ready on exit) or fully exit Steam and restart the launcher.
-- [ ] With the game running, any maintenance action reports "Project Zomboid is running".
+- [ ] Start Project Zomboid directly from Steam (not from the launcher) while the launcher
+      is idle, then Refresh, open Settings, or Apply: expect "Project Zomboid is running".
+      (A game started from the launcher holds the session lock, so maintenance is disabled
+      instead.) Pressing Play in this state reports "Project Zomboid is already running.
+      Close it before launching again."
 
 ## 6. Keyboard and layout
 

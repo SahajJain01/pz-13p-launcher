@@ -150,12 +150,19 @@ fn real_project_zomboid_named_process_blocks_native_maintenance() {
         }
         thread::sleep(Duration::from_millis(100));
     }
+    // FN-3: Play refuses with launch wording, not the maintenance wording.
+    let pack = crate::paths::PackRoot::from_workshop(&workshop);
+    let play = crate::launch::prepare_session(&pack, |_| Ok(Default::default()), || None);
     let _ = child.kill();
     let _ = child.wait();
 
     assert!(
         blocked,
         "native maintenance must observe the real process table"
+    );
+    assert!(
+        matches!(play, Err(BackendError::GameAlreadyRunning)),
+        "Play must report the game as already running"
     );
 }
 

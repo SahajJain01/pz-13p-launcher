@@ -34,10 +34,19 @@
 ## What's new in v0.4.2
 
 - **Installer:** v0.4.2 ships as an NSIS installer (`*-setup.exe`) only; the MSI and portable
-  exe are no longer produced. The NSIS installer does **not** upgrade an earlier install in
-  place: if you installed an earlier `.msi`, uninstall it first (Settings > Apps), then run the
-  setup; if you used the portable exe, delete it and use the installed launcher instead.
-  Preferences in `%APPDATA%\com.administrator.tauri-app` are kept either way.
+  exe are no longer produced. What to do depends on how you installed v0.4.1:
+  - **v0.4.1 `setup.exe`:** run the v0.4.2 setup. It upgrades the existing install in place.
+  - **v0.4.1 `.msi`:** run the v0.4.2 setup. It finds the MSI install and removes it
+    automatically before installing (Tauri's built-in MSI-to-NSIS migration; it matches
+    the product name and the publisher, which v0.4.2 deliberately keeps unchanged). This
+    follows the Tauri 2.12.4 installer template and is expected behaviour to confirm in the
+    Windows smoke checklist.
+  - **Portable exe:** switch manually: delete the portable exe, run the setup, and use the
+    installed launcher.
+
+  Preferences live in `%APPDATA%\com.administrator.tauri-app` and survive these steps. If
+  you ever run the uninstaller yourself, leave **Delete application data** unchecked:
+  checking it removes that folder, including your saved preferences.
 - **Waiting state:** if the game has not appeared two minutes after Play, the launcher shows
   "Waiting for game..." instead of Ready and keeps Play and maintenance disabled until the
   game starts and exits (see Safety and Maintenance).
@@ -46,9 +55,13 @@
   logged.
 - **Fail-closed recovery:** a pending optimization whose ownership file is missing no longer
   deletes its backups. Status, Apply, Play, restore and both Delete actions refuse with a
-  message naming the kept backup folder and the manual recovery steps.
+  message naming the kept backup folder and the manual recovery steps: Steam's "Verify
+  integrity of game files" restores overwritten files but does not remove files the
+  optimization added, so delete the files listed as created in the pending manifest
+  (`mods\13thPandemic\Launcher\optimizations.pending.json`) before deleting that manifest
+  and the backup folder.
 - **Hardening:** a strict Content-Security-Policy, the unused opener plugin removed, Tauri 2.12,
-  "Project Zomboid is running" reported as its own error, and maintenance work moved off the
+  "Project Zomboid is running" reported as its own error (Play says "already running"), and maintenance work moved off the
   async runtime.
 
 ## Quick Start
@@ -157,9 +170,11 @@ rollback without pretending that Data was preserved or clearing it a second time
 Delete Data and Delete Everything require a native confirmation dialog;
 cancelling leaves the filesystem and native command state unchanged. Confirmation
 is enforced inside each native command, so direct IPC callers cannot bypass it and
-the React UI does not display a duplicate dialog. The dialog answer mints a
-`Confirmed` token that every destructive native entry point requires, so a command
-wrapper that skips the dialog does not compile. Unit tests cover the approve/cancel
+the React UI does not display a duplicate dialog. Every destructive native entry
+point requires a `Confirmed` value, which production code obtains only from
+`require_confirmation`'s dialog answer. `maintenance::confirm(bool)` is `pub(crate)`,
+so this is guaranteed by convention and code review, not by the compiler: the token
+makes skipping the dialog explicit and easy to find. Unit tests cover the approve/cancel
 boundary and the token; the platform dialog itself is not exercised by automated
 tests and requires interactive Windows QA (see `docs/qa/windows-smoke-checklist.md`).
 
@@ -310,7 +325,7 @@ Commit both `bun.lock` and `src-tauri/Cargo.lock`. Before publishing, run the co
 - "Optimizations already applied" ? The optimization files in your game folder match the workshop versions. No action needed.
 - Steam not detected ? Make sure Steam is installed and has run at least once on this account.
 - Stuck on "Waiting for game..." ? Steam did not start the game. Fully exit Steam (tray icon > Exit), close and reopen the launcher, then press Play again.
-- Old version still listed after upgrading ? Uninstall the old MSI version from Settings > Apps; the NSIS installer does not replace it.
+- Old version still listed after upgrading ? The v0.4.2 setup normally removes a v0.4.1 MSI install itself. If an old entry remains (for example, the MSI removal was cancelled), uninstall it from Settings > Apps. Leave **Delete application data** unchecked in any uninstaller to keep your preferences.
 
 ## Contributing
 

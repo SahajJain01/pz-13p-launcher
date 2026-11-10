@@ -210,6 +210,11 @@ fn allocation_change_after_apply_requires_restore_before_reapply() {
 
 // TG-2: preferences live outside cleanup, so a corrupt preferences file neither blocks
 // Delete Data / Delete Everything nor is touched by them.
+//
+// Regression pin (FR-8a): this cannot fail today. By design no cleanup path reads
+// preferences (`delete_*_at_path` take no config directory) and the config directory is
+// outside the Workshop, so it only pins that structure. It fails if a future change makes
+// cleanup load preferences or widens cleanup to reach the config directory.
 #[test]
 fn cleanup_succeeds_and_leaves_corrupt_preferences_untouched() {
     let temp = TempDir::new().unwrap();

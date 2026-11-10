@@ -18,9 +18,12 @@ const GAME_ROOT_MISSING: &str = "Could not locate ProjectZomboid install directo
 
 /// Proof that the user approved a destructive action in the native dialog (AR-4).
 ///
-/// Only [`confirm`] can mint one outside tests, and every destructive entry point requires
-/// it, so a wrapper that forgets to await the dialog no longer compiles. The gated entry
-/// points are the three `*_at_path` commands and [`delete_data_resolving_game_root`].
+/// Every destructive entry point requires one, and production code obtains it only from
+/// [`confirm`] applied to `require_confirmation`'s native dialog answer in `main.rs`. That is
+/// a convention enforced by review, not by the compiler: `confirm(bool)` is `pub(crate)`, so
+/// any crate code could call `confirm(true)`. The token makes skipping the dialog explicit
+/// and greppable (`confirm(` has exactly one production caller), not impossible. The gated
+/// entry points are the three `*_at_path` commands and [`delete_data_resolving_game_root`].
 ///
 /// Deliberately ungated: the lower-level primitives they compose. Those either need a
 /// [`MaintenanceLock`] that only these entry points (and `play`'s session preparation, which

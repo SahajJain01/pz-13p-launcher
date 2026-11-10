@@ -45,8 +45,12 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "publisher": "Sahaj Jain",
     "copyright": "Copyright © 2026 Sahaj Jain",
-    "shortDescription": "Launcher for the Project Zomboid 13th Pandemic modpack"
+    "shortDescription": "Launcher for the Project Zomboid 13th Pandemic modpack",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
   }
 }

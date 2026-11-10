@@ -39,6 +39,15 @@ pub(crate) struct Bundle {
     pub(crate) sha256: String,
 }
 
+/// The compressed-size limit, checked from metadata before a single byte is copied into the
+/// snapshot (the streaming check below is only a backstop for a file growing mid-read).
+fn check_source_metadata(metadata: &fs::Metadata) -> BackendResult<()> {
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err(invalid("not a regular archive within the 32 GiB limit"));
+    }
+    Ok(())
+}
+
 impl Bundle {
     pub(crate) fn open(workshop: &Path) -> BackendResult<Self> {
         let workshop = paths::canonical_directory(workshop)?;
@@ -54,9 +63,7 @@ impl Bundle {
                 BackendError::io("inspect archive", &source, error)
             }
         })?;
-        if !metadata.is_file() || metadata.len() > MAX_BYTES {
-            return Err(invalid("not a regular archive within the 32 GiB limit"));
-        }
+        check_source_metadata(&metadata)?;
         let mut input = paths::open_read_no_reparse(&workshop, &source)?;
         let mut snapshot = NamedTempFile::new().map_err(invalid)?;
         let mut hash = Sha256::new();
@@ -487,8 +494,18 @@ mod limit_tests {
         let at_limit = tempfile::TempDir::new().unwrap();
         declared_size_archive(at_limit.path(), &sizes);
         let bundle = Bundle::open(at_limit.path()).expect("exactly 32 GiB is within the limit");
-        // The declared sizes are fiction, so staging must still fail closed on verification.
-        assert!(bundle.stage(8).is_err());
+        // The declared sizes are fiction, so staging must still fail closed, and specifically on
+        // the per-entry size verification rather than on some unrelated error (FR-8b).
+        let staged = bundle
+            .stage(8)
+            .expect_err("staging fictional sizes must fail");
+        assert!(
+            matches!(
+                &staged,
+                BackendError::InvalidArchive(message) if message.ends_with("entry size mismatch")
+            ),
+            "{staged:?}"
+        );
 
         *sizes.last_mut().unwrap() += 1;
         let over = tempfile::TempDir::new().unwrap();
@@ -504,14 +521,32 @@ mod limit_tests {
 
     // A sparse file costs no disk on Unix filesystems; NTFS would allocate it, so the
     // Windows run relies on the same code path being exercised here.
+    //
+    // Fail-fast guard (FR-8c/FN-7): if the metadata pre-check regressed, `Bundle::open` would
+    // stream 32 GiB of zeros into a real temp file. So the pre-check is asserted on its own
+    // first, and the archive is made unreadable: a regressed `open` then fails at once on the
+    // read (wrong message) instead of filling TMPDIR. Where permissions cannot block reads
+    // (running as root), the end-to-end call is skipped and only the pre-check is asserted.
     #[cfg(unix)]
     #[test]
     fn compressed_limit_rejects_an_archive_larger_than_32_gib_before_reading_it() {
+        use std::os::unix::fs::PermissionsExt;
+
         let temp = tempfile::TempDir::new().unwrap();
-        File::create(pack(temp.path()))
+        let archive = pack(temp.path());
+        File::create(&archive)
             .unwrap()
             .set_len(MAX_BYTES + 1)
             .unwrap();
+        let metadata = fs::symlink_metadata(&archive).unwrap();
+        let precheck = check_source_metadata(&metadata).err().unwrap();
+        assert!(precheck.to_string().contains("32 GiB limit"), "{precheck}");
+
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&archive).is_ok() {
+            eprintln!("skipping end-to-end compressed-limit check: permissions do not block reads");
+            return;
+        }
         let error = Bundle::open(temp.path()).err().unwrap();
         assert!(error.to_string().contains("32 GiB limit"), "{error}");
     }

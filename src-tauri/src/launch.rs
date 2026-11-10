@@ -167,7 +167,8 @@ pub(crate) fn prepare_session(
 ) -> BackendResult<PreparedSession> {
     let cachedir = pack.data_root();
     ensure_existing_components_safe(pack.root(), &cachedir)?;
-    let maintenance = lock::acquire_maintenance_lock(pack.root())?;
+    let maintenance =
+        lock::acquire_maintenance_lock(pack.root()).map_err(BackendError::for_play)?;
     lock::ensure_no_interrupted_delete_locked(&maintenance)?;
     let settings = load_settings(pack.root())?;
     if optimization::recover_and_check_pending_locked(&maintenance)? {

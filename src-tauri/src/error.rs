@@ -12,6 +12,8 @@ pub(crate) enum BackendError {
     DestinationChanged,
     MaintenanceBusy,
     GameRunning,
+    /// `GameRunning` as seen by Play: the same condition, worded for a launch (FN-3).
+    GameAlreadyRunning,
     Cancelled,
     Io {
         operation: &'static str,
@@ -21,6 +23,15 @@ pub(crate) enum BackendError {
 }
 
 impl BackendError {
+    /// Play reaches the shared lock/process guard too; reword its refusal so it does not
+    /// talk about optimization or maintenance state.
+    pub(crate) fn for_play(self) -> Self {
+        match self {
+            Self::GameRunning => Self::GameAlreadyRunning,
+            other => other,
+        }
+    }
+
     pub(crate) fn io(operation: &'static str, path: &Path, source: io::Error) -> Self {
         Self::Io {
             operation,
@@ -59,6 +70,9 @@ impl fmt::Display for BackendError {
             Self::GameRunning => formatter.write_str(
                 "Project Zomboid is running; close the game before changing optimization or maintenance state",
             ),
+            Self::GameAlreadyRunning => formatter.write_str(
+                "Project Zomboid is already running. Close it before launching again.",
+            ),
             Self::Cancelled => formatter.write_str("Operation cancelled; no files were changed"),
             Self::Io {
                 operation,
@@ -83,6 +97,7 @@ impl std::error::Error for BackendError {
             | Self::DestinationChanged
             | Self::MaintenanceBusy
             | Self::GameRunning
+            | Self::GameAlreadyRunning
             | Self::Cancelled => None,
         }
     }
@@ -115,8 +130,31 @@ mod tests {
             .to_string()
             .starts_with("Another launcher instance"));
         assert_eq!(
+            BackendError::GameAlreadyRunning.to_string(),
+            "Project Zomboid is already running. Close it before launching again."
+        );
+        assert_eq!(
             BackendError::Cancelled.to_string(),
             "Operation cancelled; no files were changed"
         );
+    }
+
+    // FN-3: Play shares the lock/process guard with maintenance but must not tell the user
+    // to stop changing "optimization or maintenance state"; maintenance keeps its wording.
+    #[test]
+    fn play_rewords_only_the_game_running_refusal() {
+        let play = BackendError::GameRunning.for_play().to_string();
+        assert_eq!(
+            play,
+            "Project Zomboid is already running. Close it before launching again."
+        );
+        assert!(!play.contains("maintenance"));
+        assert!(BackendError::GameRunning
+            .to_string()
+            .contains("optimization or maintenance state"));
+        assert!(matches!(
+            BackendError::MaintenanceBusy.for_play(),
+            BackendError::MaintenanceBusy
+        ));
     }
 }

@@ -85,6 +85,15 @@ function App() {
   const [launcherSettings, setLauncherSettings] = useState<LauncherSettings | null>(null);
   const [saveOutcome, setSaveOutcome] = useState<"idle" | "saved" | "failed">("idle");
   const settingsToggleRef = useRef<HTMLButtonElement>(null);
+  const mainButtonRef = useRef<HTMLButtonElement>(null);
+  // Set by the main-panel Refresh: once detection settles in ready, that Refresh button has
+  // unmounted, so focus moves to the main button instead of falling to <body> (FF-3).
+  const focusMainAfterRefresh = useRef(false);
+  // Read by the session listener, which is bound once and must see current values (FF-2).
+  const launcherSettingsRef = useRef<LauncherSettings | null>(null);
+  const workshopPathRef = useRef("");
+  useEffect(() => { launcherSettingsRef.current = launcherSettings; }, [launcherSettings]);
+  useEffect(() => { workshopPathRef.current = workshopPath; }, [workshopPath]);
 
   const beginOperation = useCallback((next: Exclude<NativeOperation, null>) => {
     if (operationInFlight.current !== null) return false;
@@ -178,6 +187,13 @@ function App() {
           setStatus(previous => previous === "playing" || previous === "waiting" ? "ready" : previous);
         }
         if (operationInFlight.current === "play") endOperation();
+        // FF-2: after a webview reload during a session, settings could not be read while
+        // native held the session lease, which leaves Play disabled. The lease is released
+        // before found:true is emitted, so reload them now.
+        const path = workshopPathRef.current;
+        if (event.payload?.found !== false && launcherSettingsRef.current === null && path && beginOperation("refresh")) {
+          void refreshOptimizationStatus(path).finally(endOperation);
+        }
       })));
       try {
         await Promise.all([launchedRegistration, endedRegistration]);
@@ -197,7 +213,7 @@ function App() {
       disposed = true;
       cleanup();
     };
-  }, [addLog, endOperation, reportError]);
+  }, [addLog, beginOperation, endOperation, refreshOptimizationStatus, reportError]);
 
   const handleMainButton = async () => {
     if (status === "not_found") {
@@ -227,6 +243,16 @@ function App() {
   };
 
   const sessionActive = status === "playing" || status === "waiting";
+
+  const handleMainRefresh = () => {
+    focusMainAfterRefresh.current = true;
+    void runAutoDetect();
+  };
+  useEffect(() => {
+    if (!focusMainAfterRefresh.current || operation !== null) return;
+    focusMainAfterRefresh.current = false;
+    if (status === "ready") mainButtonRef.current?.focus();
+  }, [operation, status]);
 
   const handleApply = async () => {
     if (sessionActive || !launcherSettings?.allocationGb || !beginOperation("apply")) return;
@@ -291,13 +317,15 @@ function App() {
         {/* At <=1200px the main panel is hidden while Settings is open, so Settings renders
             the alert instead: exactly one alert at a time. */}
         {lastError && !showSettings ? <p className="main-alert" role="alert">{lastError}</p> : null}
-        <ActionButton variant="primary" size="main"
-          busy={operation === "play" || operation === "refresh" || operation === "openWorkshop" || status === "waiting"}
+        {/* Waiting has no operation in flight and may last indefinitely, so the button is
+            natively disabled rather than announced busy forever (FF-5). */}
+        <ActionButton ref={mainButtonRef} variant="primary" size="main"
+          busy={operation === "play" || operation === "refresh" || operation === "openWorkshop"}
           disabled={disabled} onClick={handleMainButton}>
           {MAIN_LABELS[status]}
         </ActionButton>
         {status === "not_found" ? (
-          <ActionButton busy={operation === "refresh"} disabled={operation !== null} onClick={runAutoDetect}>Refresh</ActionButton>
+          <ActionButton busy={operation === "refresh"} disabled={operation !== null} onClick={handleMainRefresh}>Refresh</ActionButton>
         ) : null}
       </section>
 

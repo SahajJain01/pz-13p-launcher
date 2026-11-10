@@ -267,12 +267,16 @@ fn discard_unowned_pending_state(pack: &PackRoot) -> BackendResult<()> {
 
 /// The fail-closed NS-1 error blocks Status, Apply, Play and both Delete commands, so it must
 /// name the kept backups and a concrete way out. Steam's file verification restores the
-/// vanilla Game files; only then are the unverifiable Launcher state files safe to remove.
+/// overwritten vanilla Game files but does not remove files Apply added, and the pending
+/// manifest is the only list of those, so the user removes them before deleting it. Only
+/// then are the unverifiable Launcher state files safe to remove.
 fn unowned_pending_recovery_message(pack: &PackRoot) -> String {
     format!(
         "pending manifest ownership sidecar is missing; optimization backups were kept for manual recovery in {backups}. \
-         To recover: in Steam, open Project Zomboid > Properties > Installed Files > Verify integrity of game files; \
-         after it finishes, delete {pending} and the folder {backups}, then click Refresh.",
+         To recover: in Steam, open Project Zomboid > Properties > Installed Files > Verify integrity of game files. \
+         Verify restores overwritten game files but does not remove files the optimization added: \
+         delete from the Project Zomboid folder every file listed as created (\"state\": \"created\", path in \"relative_path\") in {pending}. \
+         Then delete {pending} and the folder {backups}, and click Refresh.",
         backups = pack.backup_root().display(),
         pending = pending_path(pack).display(),
     )
