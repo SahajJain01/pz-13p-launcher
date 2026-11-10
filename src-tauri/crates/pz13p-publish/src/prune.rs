@@ -279,18 +279,18 @@ impl PruneSummary {
                 format!(": {}", self.deleted_releases.join(", "))
             }
         );
-        println!(
-            "{verb} {} pack(s) ({}), kept {}",
-            self.deleted_packs.len(),
-            crate::fsutil::human_bytes(self.freed_bytes),
-            self.kept_packs
-        );
         if !self.orphan_releases.is_empty() {
             println!(
                 "  of which never published (left by a failed publish): {}",
                 self.orphan_releases.join(", ")
             );
         }
+        println!(
+            "{verb} {} pack(s) ({}), kept {}",
+            self.deleted_packs.len(),
+            crate::fsutil::human_bytes(self.freed_bytes),
+            self.kept_packs
+        );
         if self.history_missing {
             println!(
                 "note: no publish history (.publisher/history.json); releases were ordered by file time"
