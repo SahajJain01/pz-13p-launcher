@@ -132,6 +132,9 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
             site_dir.display()
         );
     }
+    // The web server publishes everything in the site: the key must live elsewhere.
+    fsutil::ensure_outside_site("signing key", &options.signing_key, site_dir)?;
+    fsutil::ensure_site_has_no_keys(site_dir)?;
 
     // Dry runs write nothing, not even the lock file.
     let _lock = if options.dry_run {
@@ -223,13 +226,14 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         })
         .collect();
 
-    // Reusable blobs: everything the live manifest stores in a pack that is still on disk.
+    // Reusable blobs: everything the live manifest stores in a pack that is still on disk with
+    // the listed size and whose bytes still hash to its id.
     let mut pack_sizes: BTreeMap<String, u64> = BTreeMap::new();
     let mut known: BTreeMap<String, BlobRef> = BTreeMap::new();
     if let Some(previous) = previous {
-        for pack in &previous.packs {
-            let on_disk = fs::metadata(site::pack_path(site_dir, &pack.id)).map(|m| m.len());
-            if on_disk.as_ref().is_ok_and(|size| *size == pack.size) {
+        let intact = verify_packs(site_dir, &previous.packs, quiet);
+        for (pack, ok) in previous.packs.iter().zip(intact) {
+            if ok {
                 pack_sizes.insert(pack.id.clone(), pack.size);
             } else {
                 say!(
@@ -466,6 +470,43 @@ fn batches<'a, 'b>(items: &'b [&'a Hashed<'a>]) -> Vec<&'b [&'a Hashed<'a>]> {
     out
 }
 
+/// True when `path` exists with `size` bytes whose SHA-256 is `id`.
+fn pack_is_intact(path: &Path, id: &str, size: u64) -> bool {
+    if fs::metadata(path).map(|m| m.len()).ok() != Some(size) {
+        return false;
+    }
+    fs::File::open(path)
+        .and_then(|file| {
+            pack_core::hash_reader(std::io::BufReader::with_capacity(256 * 1024, file))
+        })
+        .is_ok_and(|(len, sha)| len == size && sha == id)
+}
+
+/// Checks every pack of the live manifest in parallel (size, then full SHA-256 against the id).
+fn verify_packs(site_dir: &Path, packs: &[PackRef], quiet: bool) -> Vec<bool> {
+    let total: u64 = packs.iter().map(|p| p.size).sum();
+    if !packs.is_empty() {
+        say!(
+            quiet,
+            "Checking {} existing pack(s) ({})...",
+            packs.len(),
+            human_bytes(total)
+        );
+    }
+    let progress = Progress::new("checking packs", packs.len() as u64, total, quiet);
+    progress.run(|| {
+        packs
+            .par_iter()
+            .map(|pack| {
+                let ok = pack_is_intact(&site::pack_path(site_dir, &pack.id), &pack.id, pack.size);
+                progress.add_file();
+                progress.add_bytes(pack.size);
+                ok
+            })
+            .collect()
+    })
+}
+
 fn store_pack(
     site_dir: &Path,
     sealed: SealedPack,
@@ -475,8 +516,9 @@ fn store_pack(
 ) -> Result<()> {
     let size = sealed.bytes.len() as u64;
     let path = site::pack_path(site_dir, &sealed.id);
-    // Packs are content-addressed: an existing file of the right size is this pack.
-    if fs::metadata(&path).map(|m| m.len()).ok() != Some(size) {
+    // Packs are content-addressed: an existing file is reused only when its bytes hash to the
+    // id. Anything else (missing, truncated, bit rot) is rewritten.
+    if !pack_is_intact(&path, &sealed.id, size) {
         write_atomic(&path, &sealed.bytes)?;
     }
     for placed in sealed.blobs {

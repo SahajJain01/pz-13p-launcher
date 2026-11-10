@@ -83,7 +83,7 @@ fn fixture() -> Fixture {
             &noise(100 + n, 2_500),
         );
     }
-    let files = keygen(&dir.path().join("keys")).unwrap();
+    let files = keygen(&dir.path().join("keys"), None).unwrap();
     let verifying = decode_public_key(&files.public_key).unwrap();
     Fixture {
         pack,
@@ -376,7 +376,7 @@ fn failure_before_channel_swap_leaves_old_channel_valid() {
 fn publish_refuses_a_channel_signed_by_another_key_and_invalid_paths() {
     let fx = fixture();
     publish(&options(&fx, "r1")).unwrap();
-    let other = keygen(&fx.site.parent().unwrap().join("other")).unwrap();
+    let other = keygen(&fx.site.parent().unwrap().join("other"), None).unwrap();
     let mut wrong = options(&fx, "r2");
     wrong.signing_key = other.key;
     wrong.force = true;
@@ -472,7 +472,7 @@ fn prune_keeps_every_pack_the_newest_releases_need() {
 #[test]
 fn keygen_refuses_to_overwrite_and_restricts_permissions() {
     let dir = tempfile::tempdir().unwrap();
-    let files = keygen(dir.path()).unwrap();
+    let files = keygen(dir.path(), None).unwrap();
     let key_text = fs::read_to_string(&files.key).unwrap();
     let key = decode_signing_key(&key_text).unwrap();
     assert_eq!(
@@ -489,7 +489,7 @@ fn keygen_refuses_to_overwrite_and_restricts_permissions() {
         let mode = fs::metadata(&files.key).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    let error = keygen(dir.path()).err().unwrap();
+    let error = keygen(dir.path(), None).err().unwrap();
     assert!(error.to_string().contains("refusing to overwrite"));
     assert_eq!(
         fs::read_to_string(dir.path().join(KEY_FILE)).unwrap(),
@@ -522,6 +522,7 @@ fn launcher_writes_installer_and_tauri_latest_json() {
         version: "0.5.0".to_owned(),
         base_url: "https://cdn.example.net/".to_owned(),
         notes: "Self-hosted pack".to_owned(),
+        force: false,
     })
     .unwrap();
     assert_eq!(
@@ -565,6 +566,7 @@ fn launcher_writes_installer_and_tauri_latest_json() {
         version: "0.5.0".to_owned(),
         base_url: "https://cdn.example.net".to_owned(),
         notes: String::new(),
+        force: false,
     };
     assert!(publish_launcher(&options).is_err());
     options.base_url = "http://cdn.example.net".to_owned();
@@ -582,7 +584,7 @@ fn a_pack_of_only_empty_files_publishes_with_no_packs() {
     fs::create_dir_all(&site_dir).unwrap();
     put(&pack, "mods/13thPandemic/a.txt", b"");
     put(&pack, "mods/13thPandemic/b/c.txt", b"");
-    let key = keygen(&dir.path().join("keys")).unwrap();
+    let key = keygen(&dir.path().join("keys"), None).unwrap();
     let mut options = PublishOptions::new(pack, site_dir.clone(), key.key);
     options.release = Some("empty".to_owned());
     options.quiet = true;
@@ -591,4 +593,357 @@ fn a_pack_of_only_empty_files_publishes_with_no_packs() {
     let (manifest, files) = reconstruct(&site_dir, &decode_public_key(&key.public_key).unwrap());
     assert!(manifest.packs.is_empty());
     assert!(files.values().all(Vec::is_empty));
+}
+
+// ---- Review round 1 ----
+
+fn history_releases(site_dir: &Path) -> Vec<String> {
+    site::read_history(site_dir)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.release)
+        .collect()
+}
+
+/// r1 and r2 published (r2 live), then r3 fails before its channel swap.
+fn site_with_orphan(fx: &Fixture) -> (Manifest, Manifest, Manifest) {
+    publish(&options(fx, "r1")).unwrap();
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m5/a.txt",
+        &text(50, 4_000),
+    );
+    publish(&options(fx, "r2")).unwrap();
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m6/orphan.bin",
+        &noise(60, 9_000),
+    );
+    let mut failing = options(fx, "r3");
+    failing.fail_before_channel = true;
+    publish(&failing).unwrap_err();
+    let read = |r: &str| site::read_manifest(&fx.site, r, None).unwrap();
+    (read("r1"), read("r2"), read("r3"))
+}
+
+#[test]
+fn prune_never_counts_orphan_manifests_toward_keep_and_deletes_them() {
+    let fx = fixture();
+    let (r1, r2, r3) = site_with_orphan(&fx);
+    let r3_only: BTreeSet<String> = {
+        let older: BTreeSet<&str> = r1
+            .packs
+            .iter()
+            .chain(&r2.packs)
+            .map(|p| p.id.as_str())
+            .collect();
+        r3.packs
+            .iter()
+            .filter(|p| !older.contains(p.id.as_str()))
+            .map(|p| p.id.clone())
+            .collect()
+    };
+    assert!(!r3_only.is_empty(), "the orphan wrote packs of its own");
+
+    let dry = prune(&fx.site, 2, true).unwrap();
+    assert_eq!(dry.kept_releases, ["r1", "r2"]);
+    assert_eq!(dry.deleted_releases, ["r3"]);
+    assert_eq!(dry.orphan_releases, ["r3"]);
+    assert!(site::manifest_path(&fx.site, "r3").exists());
+
+    let summary = prune(&fx.site, 2, false).unwrap();
+    assert_eq!(summary.kept_releases, ["r1", "r2"]);
+    assert_eq!(summary.deleted_releases, ["r3"]);
+    assert!(summary.failed.is_empty());
+    assert!(!site::manifest_path(&fx.site, "r3").exists());
+    let deleted: BTreeSet<String> = summary.deleted_packs.iter().cloned().collect();
+    assert_eq!(deleted, r3_only);
+    rebuild(&fx.site, &r1);
+    let (live, _) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(live.release, "r2");
+    assert_eq!(history_releases(&fx.site), ["r1", "r2"]);
+
+    // --keep 1 now drops r1 and keeps the live r2.
+    let summary = prune(&fx.site, 1, false).unwrap();
+    assert_eq!(
+        (summary.kept_releases, summary.deleted_releases),
+        (vec!["r2".to_owned()], vec!["r1".to_owned()])
+    );
+    reconstruct(&fx.site, &fx.verifying);
+}
+
+#[test]
+fn prune_without_history_orders_by_file_time_and_always_keeps_live() {
+    let fx = fixture();
+    let (r1, _, _) = site_with_orphan(&fx);
+    fs::remove_file(site::history_path(&fx.site)).unwrap();
+    // r1's manifest looks newest on disk; the live r2 still ranks newest.
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+    fs::File::options()
+        .write(true)
+        .open(site::manifest_path(&fx.site, "r1"))
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    let dry = prune(&fx.site, 1, true).unwrap();
+    assert!(dry.history_missing);
+    assert_eq!(dry.kept_releases, ["r2"]);
+    let summary = prune(&fx.site, 2, false).unwrap();
+    assert!(summary.history_missing && summary.orphan_releases.is_empty());
+    assert_eq!(summary.kept_releases, ["r1", "r2"]);
+    assert_eq!(summary.deleted_releases, ["r3"]);
+    rebuild(&fx.site, &r1);
+    reconstruct(&fx.site, &fx.verifying);
+}
+
+/// Makes `dir` read-only; returns false when that does not stop deletions (running as root).
+#[cfg(unix)]
+fn make_read_only(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = dir.join(".probe");
+    if fs::write(&probe, b"x").is_ok() {
+        let _ = fs::remove_file(probe);
+        make_writable(dir);
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+fn make_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_skips_files_it_cannot_delete_and_finishes_on_the_next_run() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    fs::remove_dir_all(fx.pack.join("mods/13thPandemic/Zomboid/Mods/m3")).unwrap();
+    publish(&options(&fx, "r2")).unwrap();
+    let r2 = site::read_manifest(&fx.site, "r2", None).unwrap();
+
+    // A manifest that cannot be deleted keeps its packs and its history entry.
+    let manifests = fx.site.join("manifests");
+    if !make_read_only(&manifests) {
+        eprintln!("skipped: running with permissions that ignore read-only folders");
+        return;
+    }
+    let summary = prune(&fx.site, 1, false).unwrap();
+    make_writable(&manifests);
+    assert_eq!(summary.failed.len(), 1, "{:?}", summary.failed);
+    assert!(summary.deleted_releases.is_empty());
+    assert!(summary.deleted_packs.is_empty());
+    assert!(site::manifest_path(&fx.site, "r1").exists());
+    assert_eq!(history_releases(&fx.site), ["r1", "r2"]);
+    rebuild(
+        &fx.site,
+        &site::read_manifest(&fx.site, "r1", None).unwrap(),
+    );
+
+    // Packs that cannot be deleted are skipped; the manifest and history still move on.
+    let packs = fx.site.join("packs");
+    assert!(make_read_only(&packs));
+    let summary = prune(&fx.site, 1, false).unwrap();
+    make_writable(&packs);
+    assert_eq!(summary.deleted_releases, ["r1"]);
+    assert!(!summary.failed.is_empty());
+    assert!(summary.deleted_packs.is_empty());
+    assert_eq!(history_releases(&fx.site), ["r2"]);
+    rebuild(&fx.site, &r2);
+
+    // The next run removes what was left.
+    let summary = prune(&fx.site, 1, false).unwrap();
+    assert!(summary.failed.is_empty());
+    assert!(!summary.deleted_packs.is_empty());
+    let (live, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(live.release, "r2");
+    assert_eq!(files, source_files(&fx.pack));
+}
+
+fn launcher_bundle(dir: &Path, exe: &str, bytes: &[u8]) -> PathBuf {
+    let bundle = dir.join("nsis");
+    put(&bundle, exe, bytes);
+    put(&bundle, &format!("{exe}.sig"), b"c2lnbmF0dXJl\n");
+    bundle
+}
+
+fn launcher_options(bundle: &Path, site_dir: &Path, version: &str) -> LauncherOptions {
+    LauncherOptions {
+        bundle: bundle.to_path_buf(),
+        site: site_dir.to_path_buf(),
+        version: version.to_owned(),
+        base_url: "https://cdn.example.net".to_owned(),
+        notes: String::new(),
+        force: false,
+    }
+}
+
+#[test]
+fn launcher_refuses_an_installer_named_for_another_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let site_dir = dir.path().join("site");
+    fs::create_dir_all(&site_dir).unwrap();
+    let bundle = launcher_bundle(dir.path(), "PZ Launcher_0.5.0_x64-setup.exe", b"exe");
+    let error = publish_launcher(&launcher_options(&bundle, &site_dir, "0.6.0"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no installer for version 0.6.0"), "{error}");
+    assert!(error.contains("PZ Launcher_0.5.0_x64-setup.exe"), "{error}");
+    assert!(!site_dir.join("launcher").exists());
+    // The matching version works.
+    publish_launcher(&launcher_options(&bundle, &site_dir, "0.5.0")).unwrap();
+    // A name without the `_<version>_` tag is refused even when it is the only one.
+    let other = tempfile::tempdir().unwrap();
+    let bundle = launcher_bundle(other.path(), "launcher-setup.exe", b"exe");
+    assert!(publish_launcher(&launcher_options(&bundle, &site_dir, "0.7.0")).is_err());
+}
+
+#[test]
+fn launcher_requires_a_semantic_version() {
+    use crate::launcher::validate_version;
+    for good in [
+        "0.5.0",
+        "1.2.3",
+        "10.20.30",
+        "1.0.0-beta.1",
+        "1.0.0-rc-1",
+        "0.0.0-0",
+    ] {
+        validate_version(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+    for bad in [
+        "",
+        "1.0",
+        "1",
+        "1.0.0.0",
+        "01.0.0",
+        "1.02.0",
+        "1.0.0-",
+        "1.0.0-beta..1",
+        "1.0.0-01",
+        "1.0.0+build",
+        "v1.0.0",
+        "1.0.0-beta_1",
+        "1.0.x",
+    ] {
+        assert!(validate_version(bad).is_err(), "{bad:?} accepted");
+    }
+}
+
+#[test]
+fn launcher_never_silently_replaces_a_published_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let site_dir = dir.path().join("site");
+    fs::create_dir_all(&site_dir).unwrap();
+    let exe = "PZ Launcher_0.5.0_x64-setup.exe";
+    let bundle = launcher_bundle(dir.path(), exe, b"first build");
+    let options = launcher_options(&bundle, &site_dir, "0.5.0");
+    publish_launcher(&options).unwrap();
+    // An identical re-run succeeds (only latest.json is rewritten).
+    publish_launcher(&options).unwrap();
+
+    put(&bundle, exe, b"second build");
+    let error = publish_launcher(&options).unwrap_err().to_string();
+    assert!(error.contains("--force"), "{error}");
+    let published = site_dir.join("launcher/0.5.0").join(exe);
+    assert_eq!(fs::read(&published).unwrap(), b"first build");
+    // A changed signature alone is also a different build.
+    put(&bundle, exe, b"first build");
+    put(&bundle, &format!("{exe}.sig"), b"b3RoZXI=\n");
+    assert!(publish_launcher(&options).is_err());
+
+    put(&bundle, exe, b"second build");
+    let mut forced = options.clone();
+    forced.force = true;
+    publish_launcher(&forced).unwrap();
+    assert_eq!(fs::read(&published).unwrap(), b"second build");
+}
+
+#[test]
+fn keys_are_refused_inside_the_site() {
+    let fx = fixture();
+    // keygen into the site (explicit --site, or a folder that looks like a site) is refused.
+    let error = keygen(&fx.site.join("keys"), Some(&fx.site))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("inside the site folder"), "{error}");
+    assert!(!fx.site.join("keys").exists());
+    publish(&options(&fx, "r1")).unwrap();
+    let error = keygen(&fx.site.join("deep/keys"), None)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("looks like a site"), "{error}");
+    keygen(&fx.site.parent().unwrap().join("keys2"), Some(&fx.site)).unwrap();
+
+    // publish refuses a signing key inside the site, through a differently spelled path too.
+    let inside = fx.site.join("private");
+    fs::create_dir_all(&inside).unwrap();
+    fs::copy(&fx.key, inside.join("signing.txt")).unwrap();
+    let mut opts = options(&fx, "r2");
+    opts.force = true;
+    opts.signing_key = fx.site.join("packs/../private/signing.txt");
+    let error = publish(&opts).unwrap_err().to_string();
+    assert!(error.contains("inside the site folder"), "{error}");
+    fs::remove_dir_all(&inside).unwrap();
+
+    // A stray key file anywhere in the site blocks publish and launcher.
+    put(&fx.site, "launcher/old/pack-signing.key", b"secret");
+    let mut opts = options(&fx, "r2");
+    opts.force = true;
+    let error = publish(&opts).unwrap_err().to_string();
+    assert!(error.contains("contains key files"), "{error}");
+    let bundle = launcher_bundle(
+        fx.site.parent().unwrap(),
+        "PZ Launcher_0.5.0_x64-setup.exe",
+        b"exe",
+    );
+    let error = publish_launcher(&launcher_options(&bundle, &fx.site, "0.5.0"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("contains key files"), "{error}");
+    assert!(!fx.site.join("launcher/0.5.0").exists());
+}
+
+#[test]
+fn a_damaged_pack_of_the_same_size_is_never_reused() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    let public = fx.key.with_file_name(crate::keygen::PUBLIC_FILE);
+    let public = public.to_str().unwrap().to_owned();
+    let (first, _) = reconstruct(&fx.site, &fx.verifying);
+    let flip = |id: &str| {
+        let path = site::pack_path(&fx.site, id);
+        let mut bytes = fs::read(&path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x55;
+        fs::write(&path, bytes).unwrap();
+    };
+
+    // Live-manifest reuse: the damaged pack's blobs are stored again.
+    flip(&first.packs[0].id);
+    assert!(crate::verify::verify(&fx.site, &public).is_err());
+    let mut again = options(&fx, "r2");
+    again.force = true;
+    publish(&again).unwrap();
+    crate::verify::verify(&fx.site, &public).unwrap();
+    let (_, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(files, source_files(&fx.pack));
+
+    // store_pack: a fresh publish onto a site whose same-id pack file is damaged rewrites it.
+    // With no live release every blob is new, packed exactly as in r1.
+    let victim = first.packs[1].id.clone();
+    flip(&victim);
+    for dir in ["channel", "manifests", ".publisher"] {
+        fs::remove_dir_all(fx.site.join(dir)).unwrap();
+    }
+    publish(&options(&fx, "r3")).unwrap();
+    let (third, files) = reconstruct(&fx.site, &fx.verifying);
+    assert!(third.packs.iter().any(|p| p.id == victim));
+    assert_eq!(files, source_files(&fx.pack));
+    crate::verify::verify(&fx.site, &public).unwrap();
 }

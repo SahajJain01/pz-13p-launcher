@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pz13p_publish::config::PublishConfig;
 use pz13p_publish::fsutil::human_bytes;
@@ -25,6 +25,10 @@ enum Command {
         /// Folder for the key files (keep it off the web root and back it up).
         #[arg(long)]
         out: PathBuf,
+        /// The site web root; --out inside it is refused. (A folder that looks like a site is
+        /// always refused.)
+        #[arg(long)]
+        site: Option<PathBuf>,
     },
     /// Publish the pack folder as a new release.
     Publish {
@@ -74,6 +78,9 @@ enum Command {
         /// Release notes shown in the update prompt.
         #[arg(long, default_value = "")]
         notes: String,
+        /// Replace an existing, different installer already published under this version.
+        #[arg(long)]
+        force: bool,
     },
     /// Check the live release on a site end to end (signature, manifest, packs, every file).
     Verify {
@@ -97,8 +104,8 @@ enum Command {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Keygen { out } => {
-            let files = keygen::keygen(&out)?;
+        Command::Keygen { out, site } => {
+            let files = keygen::keygen(&out, site.as_deref())?;
             println!("Wrote {}", files.key.display());
             println!("Wrote {}", files.public.display());
             if let Some(warning) = files.permission_warning {
@@ -153,6 +160,7 @@ fn run(cli: Cli) -> Result<()> {
             version,
             base_url,
             notes,
+            force,
         } => {
             let summary = publish_launcher(&LauncherOptions {
                 bundle,
@@ -160,6 +168,7 @@ fn run(cli: Cli) -> Result<()> {
                 version,
                 base_url,
                 notes,
+                force,
             })?;
             println!("Wrote {}", summary.installer.display());
             println!("Wrote {} -> {}", summary.latest.display(), summary.url);
@@ -180,7 +189,14 @@ fn run(cli: Cli) -> Result<()> {
             keep,
             dry_run,
         } => {
-            prune::prune(&site, keep, dry_run)?.print(dry_run);
+            let summary = prune::prune(&site, keep, dry_run)?;
+            summary.print(dry_run);
+            if !summary.failed.is_empty() {
+                bail!(
+                    "{} file(s) could not be deleted (in use?); everything else was pruned. Run prune again later",
+                    summary.failed.len()
+                );
+            }
         }
     }
     Ok(())

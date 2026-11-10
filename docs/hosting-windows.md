@@ -79,9 +79,16 @@ only uses HTTPS.
    folder is still empty). Stop it with Ctrl+C.
 
 What the Caddyfile does: serves `C:\pz13p\site` as static files (Range requests, which the
-launcher uses for partial downloads, are built in), never serves `.publisher\` or temp files,
-marks packs and manifests as cacheable forever and the channel as always-revalidate, and only
-gzips the small JSON files. Do **not** add `encode` for `/packs` or `/manifests`.
+launcher uses for partial downloads, are built in), answers 404 for anything whose name starts
+with a dot (`.publisher\`, temp files, any other dot-folder) and for key files (`*.key`,
+`*.pem`, `*.p12`, `*.pfx`), sends packs and manifests as `application/octet-stream` and the JSON
+files as `application/json`, marks packs and manifests as cacheable forever and the channel as
+always-revalidate, and only gzips the small JSON files. Do **not** add `encode` for `/packs` or
+`/manifests`.
+
+The service in the next step runs as the LocalSystem account, which has its own certificate
+storage, so Caddy obtains the certificate once more the first time the service starts. That is
+expected.
 
 ## 5. Run Caddy as a Windows service
 
@@ -121,6 +128,18 @@ pz13p-publish.exe keygen --out C:\pz13p\keys
 It writes `C:\pz13p\keys\pack-signing.key` (secret) and `pack-signing.pub`, and prints the
 **public key**. Send the public key (not the `.key` file) to the launcher developer; it is built
 into the launcher. `keygen` refuses to overwrite an existing key.
+
+**Where the key may live.** Everything inside `C:\pz13p\site` can be downloaded by anyone, so
+the key must never be inside it. The tool enforces this:
+
+- `keygen` refuses an `--out` folder inside a folder that looks like a site (one with
+  `.publisher\`, `channel\stable.json`, or `packs\` and `manifests\`). Add
+  `--site C:\pz13p\site` to have it check against your site even before the first publish.
+- `publish` refuses a `signing_key` inside the site. The check resolves the real path, so
+  `..`, links/junctions and differences in upper/lower case do not get around it.
+- `publish` and `launcher` refuse to run while any key file (`*.key`, `*.pem`, `*.p12`,
+  `*.pfx`) is anywhere in the site. If that happens, move the file out; if it was
+  `pack-signing.key`, treat the key as leaked (see below).
 
 On Windows the tool tries to restrict `pack-signing.key` to your user account (`icacls`). This is
 best effort: if it prints a warning, right-click the file → Properties → Security and make sure
@@ -164,6 +183,8 @@ Fix what the message says and run it again. Common messages:
   that signed the live release.
 - *changed while publishing*: a file was modified during the publish; wait for the server's mod
   update to finish, then run again.
+- *is inside the site folder* / *contains key files*: a key is in (or `signing_key` points into)
+  the web root. Move it out (see section 6).
 
 The first publish of the full pack takes a while (all ~10 GB are compressed at high zstd level);
 later publishes only compress changed files.
@@ -173,6 +194,22 @@ published without writing anything; `--release <id>` sets the release name (defa
 time, `YYYYMMDD-HHMMSS`); `--force` publishes even if nothing changed.
 
 Check from outside: `https://cdn.13thpandemic.net/channel/stable.json` shows the new `release`.
+
+Check the whole release end to end (after the first publish, after restoring a backup and after
+moving servers):
+
+```bat
+cd C:\pz13p\publisher
+pz13p-publish.exe verify --site C:\pz13p\site --public-key C:\pz13p\keys\pack-signing.pub
+```
+
+`verify` does what a launcher does: it checks the channel signature with the public key, the
+manifest hash, every pack's size and SHA-256, and unpacks every file against its hash. It prints
+`Release ... verified` or names the damaged file. It only reads.
+
+Each publish also re-checks the SHA-256 of every pack of the live release before reusing it
+(this adds a read of the existing packs to every publish). A damaged pack is never reused: its
+files are stored again, so publishing again repairs a damaged site.
 
 ## 9. Prune old releases
 
@@ -190,6 +227,16 @@ the live one) and every pack they use, and deletes older manifests, unused packs
 temp files. Do not prune right after publishing with `--keep 1`; keep at least 2 so players in
 the middle of an update can finish.
 
+Only releases that actually went live count toward N (they are listed in
+`site\.publisher\history.json`). A manifest left behind by a publish that failed before its
+final switch was never seen by players; prune reports it as "never published" and deletes it
+without counting it. If `history.json` is missing (for example the site was copied without the
+`.publisher` folder), prune orders releases by file date instead and says so.
+
+If Caddy is in the middle of sending a pack, Windows may not let prune delete it. Prune then
+prints `warning: could not delete ...`, carries on with everything else, and exits with an
+error that says how many files were left. Run it again later; the next run removes them.
+
 ## 10. Launcher updates
 
 When the developer sends a new launcher build (a folder with `... _x64-setup.exe` and
@@ -203,12 +250,21 @@ pz13p-publish.exe launcher --bundle C:\path\to\nsis --site C:\pz13p\site --versi
 It copies the installer and signature to `site\launcher\<version>\` and replaces
 `site\launcher\latest.json` last. Running launchers offer the update on their next start.
 
+- `--version` must be a version such as `0.5.0` or `0.5.0-beta.1`, and the installer's file
+  name must contain it (`..._0.5.0_x64-setup.exe`, which is how Tauri names it). A mismatch is
+  refused, because it would make every launcher install the same build over and over.
+- A version that was already published is never replaced silently: installers are cached as
+  "never changes". Running the same command again with the same files is fine; a different
+  build under the same version is refused. Give the new build a new version number (preferred),
+  or add `--force` if you really must replace it.
+
 ## 11. Backups and moving servers
 
 Back up `C:\pz13p\keys\` (most important), `C:\pz13p\publisher\publish.toml` and
 `C:\pz13p\caddy\Caddyfile`. The `site` folder can be rebuilt by publishing again, but copying it
 keeps players' downloads incremental. To move servers, copy `C:\pz13p` to the new machine,
-repeat steps 3–5 and point the DNS record at the new address.
+repeat steps 3–5 and point the DNS record at the new address. Keep `keys\` outside `site\` on
+the new machine too, and run `pz13p-publish.exe verify` (section 8) once the copy is done.
 
 ## Building the publisher (developer)
 
