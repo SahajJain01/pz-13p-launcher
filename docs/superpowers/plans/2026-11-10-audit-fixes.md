@@ -19,7 +19,8 @@ Branch: `feat/self-hosted-pack`. Tasks run sequentially (they touch shared files
   `bun x vitest run` (run 3x for flakiness), `bun run lint`, `bun run build`,
   `cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check`,
   `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`,
-  `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets` (no new warnings).
+  `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets` (no new warnings), and the Windows cross-check
+  `PATH=/usr/lib/llvm-21/bin:$PATH cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --all-targets`.
   Linux is the dev host; Windows-only code must stay behind `cfg(windows)` with non-Windows stubs.
 - Commit per task on the branch with a conventional message. Never push.
 
