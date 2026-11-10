@@ -25,6 +25,12 @@ pub(crate) enum ErrorCode {
     Busy,
     /// The Steam Workshop copy still owns applied optimizations (Apply or import refused).
     WorkshopOptimized,
+    /// The Steam Workshop copy is reached through a symbolic link or junction, so its
+    /// optimization state cannot be checked (Apply or import refused).
+    WorkshopLinked,
+    /// The Steam Workshop copy holds an unfinished v0.4 Delete Everything marker (Apply or
+    /// import refused).
+    WorkshopDeleteInterrupted,
     /// The modpack is not installed (Play).
     NotInstalled,
     /// The import target already holds an install.
@@ -68,12 +74,14 @@ pub(crate) enum ErrorCode {
 impl ErrorCode {
     /// Every code, in fixture order (the fixture test keeps it complete).
     #[cfg(test)]
-    pub(crate) const ALL: [ErrorCode; 28] = [
+    pub(crate) const ALL: [ErrorCode; 30] = [
         Self::Cancelled,
         Self::GameRunning,
         Self::GameAlreadyRunning,
         Self::Busy,
         Self::WorkshopOptimized,
+        Self::WorkshopLinked,
+        Self::WorkshopDeleteInterrupted,
         Self::NotInstalled,
         Self::AlreadyInstalled,
         Self::UpdateInterrupted,
@@ -106,6 +114,8 @@ impl ErrorCode {
             Self::GameAlreadyRunning => "E_GAME_ALREADY_RUNNING",
             Self::Busy => "E_BUSY",
             Self::WorkshopOptimized => "E_WORKSHOP_OPTIMIZED",
+            Self::WorkshopLinked => "E_WORKSHOP_LINKED",
+            Self::WorkshopDeleteInterrupted => "E_WORKSHOP_DELETE_INTERRUPTED",
             Self::NotInstalled => "E_NOT_INSTALLED",
             Self::AlreadyInstalled => "E_ALREADY_INSTALLED",
             Self::UpdateInterrupted => "E_UPDATE_INTERRUPTED",

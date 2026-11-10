@@ -226,6 +226,7 @@ pub(crate) fn import_workshop(
     report: &dyn Fn(ProgressEvent),
     cancel: &AtomicBool,
 ) -> BackendResult<ImportResult> {
+    super::ensure_workshop_not_linked(workshop)?;
     let workshop = canonical_directory(workshop)?;
     let install_root = canonical_directory(install_root)?;
     if roots_overlap(&workshop, &install_root) {
@@ -242,7 +243,7 @@ pub(crate) fn import_workshop(
 
     // Step 1: the Workshop copy must carry no optimization state (existing recovery code).
     let workshop_lock = MaintenanceLock::acquire(&workshop)?;
-    ensure_no_interrupted_delete_locked(&workshop_lock)?;
+    super::ensure_no_workshop_delete_marker(&workshop_lock)?;
     if optimization::recover_and_check_applied_locked(&workshop_lock)? {
         return Err(BackendError::Refused(
             ErrorCode::WorkshopOptimized,

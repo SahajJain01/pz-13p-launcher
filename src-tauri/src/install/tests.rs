@@ -1468,3 +1468,309 @@ fn deletes_mark_the_install_for_repair_until_a_sync_or_verify_finishes() {
     assert!(installed_json(&install).get("needsRepair").is_none());
     prepare(&install, &online).unwrap();
 }
+
+// ---------------------------------------------------------------------------------------
+// Fix round 2 (re-review N-1 to N-4)
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn windows_shape_accepts_disk_and_verbatim_disk_paths_only() {
+    // Accepted, with the drive letter (N-1: the canonical verbatim form too).
+    for (text, drive) in [
+        (r"C:\13thPandemic", 'C'),
+        (r"d:\Games\13thPandemic", 'D'),
+        ("C:/Games/13thPandemic", 'C'),
+        (r"\\?\C:\Users\x\AppData\Local\13thPandemic", 'C'),
+        (r"\\?\e:\13thPandemic\", 'E'),
+        (r"C:\a\\b\", 'C'),
+    ] {
+        assert_eq!(root::windows_shape(text), Ok(drive), "{text}");
+    }
+    // Refused: network, device and other verbatim forms.
+    for text in [
+        r"\\server\share\13thPandemic",
+        "//server/share/13thPandemic",
+        r"\\?\UNC\server\share\13thPandemic",
+        r"\\.\C:\13thPandemic",
+        r"\\?\Volume{0000}\13thPandemic",
+        r"\\?\GLOBALROOT\Device\x",
+    ] {
+        let why = root::windows_shape(text).unwrap_err();
+        assert!(why.contains("local drive"), "{text}: {why}");
+    }
+    // Refused: relative, root-relative and drive-relative.
+    for text in [
+        "",
+        "13thPandemic",
+        r"\13thPandemic",
+        "C:13thPandemic",
+        "C:",
+        r"\\?\C:",
+    ] {
+        let why = root::windows_shape(text).unwrap_err();
+        assert!(why.contains("absolute"), "{text:?}: {why}");
+    }
+    // Refused: drive roots, dot components, names Windows alters or reserves.
+    for text in [r"C:\", r"\\?\C:\", "C:/"] {
+        assert!(
+            root::windows_shape(text).unwrap_err().contains("root"),
+            "{text}"
+        );
+    }
+    for text in [r"C:\a\..\b", r"\\?\C:\a\.\b", r"C:\.."] {
+        assert!(
+            root::windows_shape(text).unwrap_err().contains(". or .."),
+            "{text}"
+        );
+    }
+    for text in [
+        r"C:\games.",
+        r"C:\games \x",
+        r"C:\a:stream",
+        r"C:\a?b",
+        r"\\?\C:\a/b",
+        r"C:\NUL",
+        r"C:\x\con.txt",
+        r"C:\COM1",
+        r"\\?\C:\lpt9",
+    ] {
+        assert!(
+            root::windows_shape(text).unwrap_err().contains("reserved"),
+            "{text}"
+        );
+    }
+    // Names that merely resemble reserved ones are fine.
+    for text in [r"C:\CONSOLE", r"C:\COM10", r"C:\nul_x", r"C:\.hidden"] {
+        assert!(root::windows_shape(text).is_ok(), "{text}");
+    }
+}
+
+#[test]
+fn verbatim_prefixes_are_normalized_for_display_and_comparison() {
+    assert_eq!(root::normalize_verbatim(r"\\?\C:\x\y"), r"C:\x\y");
+    assert_eq!(
+        root::normalize_verbatim(r"\\?\UNC\server\share\x"),
+        r"\\server\share\x"
+    );
+    assert_eq!(root::normalize_verbatim(r"C:\x"), r"C:\x");
+    assert_eq!(root::normalize_verbatim("/home/x"), "/home/x");
+    assert_eq!(
+        root::display_path(Path::new(r"\\?\D:\Games")),
+        r"D:\Games".to_owned()
+    );
+}
+
+/// N-1 end to end on Windows: canonical (`\\?\C:\…`) paths pass validation and creation,
+/// and the stored root is the plain form.
+#[cfg(windows)]
+#[test]
+fn windows_install_roots_validate_in_canonical_form() {
+    let temp = TempDir::new().unwrap();
+    let canonical_base = fs::canonicalize(temp.path()).unwrap();
+    assert!(canonical_base.to_string_lossy().starts_with(r"\\?\"));
+    // Validation of a canonical (verbatim) path, existing and missing.
+    assert!(root::validate_candidate(&canonical_base.join("new"), None, &no_forbidden()).is_ok());
+    let plain = PathBuf::from(root::display_path(&canonical_base));
+    // Creation through the plain form re-validates the canonical result.
+    let created = root::create_root(&plain.join("a").join("b"), None, &no_forbidden()).unwrap();
+    assert_eq!(
+        created,
+        fs::canonicalize(plain.join("a").join("b")).unwrap()
+    );
+    // And through the verbatim form.
+    assert!(root::create_root(&canonical_base.join("c"), None, &no_forbidden()).is_ok());
+    // choose_install_root stores the plain form.
+    let env = Env::new();
+    let target = PathBuf::from(root::display_path(
+        &fs::canonicalize(env.temp.path()).unwrap(),
+    ))
+    .join("install");
+    let state = env.choose(&target).unwrap();
+    let stored = state.install_root.unwrap();
+    assert!(!stored.starts_with(r"\\?\"), "{stored}");
+    assert!(target.is_dir());
+    // A forbidden root given in plain form still contains a canonical candidate.
+    let forbidden = ForbiddenRoots {
+        overlap: vec![plain.join("library")],
+        containing: vec![plain.join("Program Files")],
+    };
+    assert!(
+        root::validate_candidate(&canonical_base.join("library").join("x"), None, &forbidden)
+            .is_err()
+    );
+    assert!(root::validate_candidate(
+        &canonical_base.join("Program Files").join("x"),
+        None,
+        &forbidden
+    )
+    .is_err());
+}
+
+#[test]
+fn forbidden_roots_compare_across_verbatim_and_plain_forms() {
+    // `resolve_forbidden` may keep a forbidden path unresolved (plain form) while the
+    // candidate is canonical (verbatim on Windows): both must still compare as nested.
+    if cfg!(windows) {
+        assert!(root::is_within(
+            Path::new(r"\\?\C:\Program Files\x"),
+            Path::new(r"C:\Program Files")
+        ));
+        assert!(root::is_within(
+            Path::new(r"c:\program files\x"),
+            Path::new(r"\\?\C:\Program Files")
+        ));
+    }
+    assert!(root::is_within(Path::new("/a/b/c"), Path::new("/a/b")));
+    assert!(!root::is_within(Path::new("/a/bc"), Path::new("/a/b")));
+}
+
+#[test]
+fn root_creation_creates_one_component_at_a_time() {
+    let temp = TempDir::new().unwrap();
+    // A file in the middle of the chain stops creation at that component.
+    write(&temp.path().join("a/file"), b"x");
+    assert!(root::create_root(&temp.path().join("a/file/b/c"), None, &no_forbidden()).is_err());
+    assert!(!temp.path().join("a/file/b").exists());
+    let created = root::create_root(&temp.path().join("a/b/c/d"), None, &no_forbidden()).unwrap();
+    assert!(created.is_dir());
+    #[cfg(unix)]
+    {
+        // A link inside the chain is refused and nothing is created through it.
+        let target = temp.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(temp.path().join("x")).unwrap();
+        std::os::unix::fs::symlink(&target, temp.path().join("x/link")).unwrap();
+        assert!(
+            root::create_root(&temp.path().join("x/link/deep"), None, &no_forbidden()).is_err()
+        );
+        assert!(!target.join("deep").exists());
+    }
+}
+
+#[test]
+fn a_workshop_delete_everything_marker_gets_a_workshop_specific_refusal() {
+    let env = Env::new();
+    let workshop = Workshop::new(&env);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let pack = PackRoot::from_workshop(&fs::canonicalize(&workshop.root).unwrap());
+    crate::lock::write_delete_everything_state(
+        &pack,
+        &crate::lock::DeleteEverythingState::clearing(None, 0),
+    )
+    .unwrap();
+    let marker = pack.launcher_root().join(super::DELETE_EVERYTHING_MARKER);
+    assert!(
+        marker.is_file(),
+        "the constant names the lock module's marker"
+    );
+
+    let message = refused(
+        super::ensure_workshop_unoptimized(
+            Some(&workshop.root),
+            &install,
+            super::WORKSHOP_OPTIMIZED_APPLY,
+        )
+        .map(|lock| lock.is_some()),
+    );
+    assert_eq!(message, super::workshop_delete_marker_message(&marker));
+    assert_eq!(
+        refused_ipc(
+            super::ensure_workshop_unoptimized(
+                Some(&workshop.root),
+                &install,
+                super::WORKSHOP_OPTIMIZED_APPLY,
+            )
+            .map(|lock| lock.is_some()),
+        ),
+        format!("[E_WORKSHOP_DELETE_INTERRUPTED] {message}")
+    );
+    assert!(message.contains("v0.4.x"), "{message}");
+    assert!(message.contains(&root::display_path(&marker)), "{message}");
+    // The import says the same.
+    assert_eq!(refused(import(&env, &workshop)), message);
+    // Removing the marker as instructed unblocks Apply.
+    fs::remove_file(&marker).unwrap();
+    assert!(super::ensure_workshop_unoptimized(
+        Some(&workshop.root),
+        &install,
+        super::WORKSHOP_OPTIMIZED_APPLY
+    )
+    .is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_workshop_copy_behind_a_link_gets_a_workshop_specific_refusal() {
+    let env = Env::new();
+    let _workshop = Workshop::new(&env);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let linked_library = env.path("linked-steam");
+    std::os::unix::fs::symlink(env.path("steam"), &linked_library).unwrap();
+    let linked = linked_library.join("workshop/content/108600/3487726294");
+    let message = refused(
+        super::ensure_workshop_unoptimized(
+            Some(&linked),
+            &install,
+            super::WORKSHOP_OPTIMIZED_APPLY,
+        )
+        .map(|lock| lock.is_some()),
+    );
+    assert_eq!(message, super::workshop_linked_message(&linked));
+    assert_eq!(
+        refused_ipc(
+            super::ensure_workshop_unoptimized(
+                Some(&linked),
+                &install,
+                super::WORKSHOP_OPTIMIZED_APPLY,
+            )
+            .map(|lock| lock.is_some()),
+        ),
+        format!("[E_WORKSHOP_LINKED] {message}")
+    );
+    assert!(message.contains("linked folder"), "{message}");
+    let imported = run_import(
+        &env.slot,
+        &env.config,
+        Some(&linked),
+        &no_forbidden(),
+        &|_| {},
+    );
+    assert_eq!(refused(imported), message);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_corrupt_settings_fall_back_to_the_default_root_for_cleanup() {
+    let env = Env::new();
+    let default_root = env.path("default");
+    write(
+        &default_root.join(".pack/installed.json"),
+        br#"{"format":1,"release":null,"in_progress":null}"#,
+    );
+    fs::create_dir_all(&env.config).unwrap();
+    let anchors = roots::Anchors {
+        config: &env.config,
+        default_root: &default_root,
+        workshop: None,
+    };
+    let default_path = default_root.to_string_lossy().into_owned();
+    let preferences = env.config.join("launcher-settings.json");
+    // Corrupt: the fallback applies.
+    fs::write(&preferences, b"broken").unwrap();
+    assert!(roots::trusted_cleanup_root(&anchors, &default_path).is_ok());
+    // A link in place of the preferences (not a parse error): no fallback.
+    fs::remove_file(&preferences).unwrap();
+    let elsewhere = env.path("elsewhere.json");
+    fs::write(&elsewhere, b"broken").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &preferences).unwrap();
+    let message = roots::trusted_cleanup_root(&anchors, &default_path)
+        .map(|pack| pack.root().to_path_buf())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !message.contains("only the default install folder"),
+        "{message}"
+    );
+}

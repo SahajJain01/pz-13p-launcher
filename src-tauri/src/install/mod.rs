@@ -27,9 +27,9 @@ use serde::Serialize;
 use crate::{
     error::{BackendError, BackendResult},
     ipc_error::ErrorCode,
-    lock::{ensure_no_interrupted_delete_locked, MaintenanceLock},
+    lock::{load_or_recover_delete_everything_state, MaintenanceLock},
     optimization,
-    paths::{canonical_directory, identities_match},
+    paths::{canonical_directory, identities_match, reject_reparse, walk_reparse_chain},
     settings,
     sync::{self, SyncConfig, SyncMode, SyncProgress},
 };
@@ -40,6 +40,10 @@ pub(crate) use import::ImportResult;
 /// wording as the import refusal, [`import::OPTIMIZATION_APPLIED`]).
 pub(crate) const WORKSHOP_OPTIMIZED_APPLY: &str = "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then apply again.";
 use root::{display_path, ForbiddenRoots};
+
+/// The Delete Everything marker's file name under `Launcher/` (owned by
+/// `lock::delete_marker`; a test pins that both name the same file).
+pub(crate) const DELETE_EVERYTHING_MARKER: &str = "delete-everything.json";
 
 /// Timeout for the status check's channel/manifest requests (no retries).
 pub(crate) const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -308,6 +312,49 @@ pub(crate) fn run_import(
     }
 }
 
+/// Review N-2: the Steam Workshop copy is reached through a symbolic link or junction (a
+/// Steam library behind a link), so its optimization state cannot be checked safely.
+pub(crate) fn workshop_linked_message(workshop: &Path) -> String {
+    format!(
+        "The Steam Workshop copy of the modpack ({}) is in a Steam library reached through a linked folder (a symbolic link or junction), so the launcher cannot check it for optimizations still applied to the game folder. To continue, add that Steam library in Steam under its real folder instead of the link, or, if you no longer need the Workshop copy, unsubscribe from the 13th Pandemic Workshop item in Steam; then try again.",
+        display_path(workshop)
+    )
+}
+
+/// Review N-2: an interrupted Delete Everything from launcher v0.4.x on the Workshop copy,
+/// which this launcher no longer runs there.
+pub(crate) fn workshop_delete_marker_message(marker: &Path) -> String {
+    format!(
+        "The Steam Workshop copy of the modpack has an unfinished Delete Everything from launcher v0.4. This launcher no longer runs Delete Everything on the Workshop copy. Finish it with launcher v0.4.x (Settings, Delete Everything), or delete the marker file {} (optimizations still applied from that copy are then reported so you can restore them); then try again.",
+        display_path(marker)
+    )
+}
+
+/// Refuses a Workshop copy reached through a link with [`workshop_linked_message`].
+pub(crate) fn ensure_workshop_not_linked(workshop: &Path) -> BackendResult<()> {
+    match walk_reparse_chain(workshop, reject_reparse) {
+        Err(BackendError::InvalidPath(_)) => Err(BackendError::Refused(
+            ErrorCode::WorkshopLinked,
+            workshop_linked_message(workshop),
+        )),
+        other => other,
+    }
+}
+
+/// The interrupted-Delete-Everything guard for the Workshop copy (held `lock`), worded for
+/// it with [`workshop_delete_marker_message`].
+pub(crate) fn ensure_no_workshop_delete_marker(lock: &MaintenanceLock) -> BackendResult<()> {
+    if load_or_recover_delete_everything_state(lock.pack())?.is_some() {
+        let marker = lock.pack().launcher_root().join(DELETE_EVERYTHING_MARKER);
+        Err(BackendError::Refused(
+            ErrorCode::WorkshopDeleteInterrupted,
+            workshop_delete_marker_message(&marker),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Migration safety across roots (review I-2): while the detected Steam Workshop copy still
 /// owns applied, pending or half-cleaned optimization state (or an interrupted Delete
 /// Everything), new optimization state must not be created on the install root, or two
@@ -315,7 +362,9 @@ pub(crate) fn run_import(
 ///
 /// Returns the Workshop copy's maintenance lock, to be held while the caller acts on
 /// `install_root` (lock order: Workshop copy, then install root, as in the import). `None`
-/// when there is no Workshop copy or it is the install root itself.
+/// when there is no Workshop copy or it is the install root itself. A Workshop copy behind
+/// a link or with a v0.4 Delete Everything marker is refused with a Workshop-specific
+/// message (review N-2).
 pub(crate) fn ensure_workshop_unoptimized(
     workshop: Option<&Path>,
     install_root: &Path,
@@ -324,18 +373,18 @@ pub(crate) fn ensure_workshop_unoptimized(
     let Some(workshop) = workshop else {
         return Ok(None);
     };
-    let workshop = match canonical_directory(workshop) {
-        Ok(workshop) => workshop,
-        // Gone since detection (unsubscribed): nothing left to protect.
-        Err(_) if std::fs::symlink_metadata(workshop).is_err() => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    // Gone since detection (unsubscribed): nothing left to protect.
+    if std::fs::symlink_metadata(workshop).is_err() {
+        return Ok(None);
+    }
+    ensure_workshop_not_linked(workshop)?;
+    let workshop = canonical_directory(workshop)?;
     let install_root = canonical_directory(install_root)?;
     if identities_match(&workshop.to_string_lossy(), &install_root.to_string_lossy()) {
         return Ok(None);
     }
     let lock = MaintenanceLock::acquire(&workshop)?;
-    ensure_no_interrupted_delete_locked(&lock)?;
+    ensure_no_workshop_delete_marker(&lock)?;
     if optimization::recover_and_check_applied_locked(&lock)? {
         return Err(BackendError::Refused(
             ErrorCode::WorkshopOptimized,
