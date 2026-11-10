@@ -12,6 +12,7 @@
   --color-text-disabled: #888888;
   --color-danger: #ff7f8f;
   --color-danger-surface: #3b2530;
+  --color-warning: #ffd27f;
   --color-focus: #a9c6ff;
   --shadow-ink-25: #00000044;
   --shadow-ink-40: #00000066;
@@ -174,6 +175,95 @@ summary:focus-visible {
 
 .settings-panel__alert {
   text-align: start;
+}
+
+.main-warning,
+.main-hint {
+  max-width: 100%;
+  margin: var(--space-0) var(--space-0) var(--space-6);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-body);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.main-warning {
+  color: var(--color-warning);
+}
+
+.main-hint {
+  color: var(--color-text-muted);
+}
+
+.sync-progress {
+  display: grid;
+  width: 100%;
+  justify-items: center;
+  gap: var(--space-4);
+  margin-bottom: var(--space-6);
+}
+
+.sync-progress__bar {
+  width: 100%;
+  height: var(--space-5);
+  accent-color: var(--color-accent);
+}
+
+.sync-progress__details {
+  margin: var(--space-0);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.first-run {
+  display: grid;
+  width: 100%;
+  gap: var(--space-7);
+  margin-bottom: var(--space-6);
+}
+
+.first-run__import {
+  padding: var(--space-6);
+  border: var(--border-thin) solid var(--color-surface-raised);
+  border-radius: var(--radius-section);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-body);
+}
+
+.first-run__import h2 {
+  margin: var(--space-0) var(--space-0) var(--space-4);
+  color: var(--color-text);
+  font-size: var(--text-md);
+}
+
+.first-run__import p {
+  margin: var(--space-0) var(--space-0) var(--space-4);
+  overflow-wrap: anywhere;
+}
+
+.release-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-0) var(--space-0) var(--space-5);
+  font-size: var(--text-sm);
+}
+
+.release-list div {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-6);
+}
+
+.release-list dt {
+  color: var(--color-text-muted);
+}
+
+.release-list dd {
+  margin: var(--space-0);
+  font-family: var(--font-mono);
 }
 
 .action-button {

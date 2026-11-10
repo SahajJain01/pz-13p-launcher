@@ -5,7 +5,12 @@ import { SettingsSection } from "./SettingsSection";
 
 export type NativeOperation =
   | "refresh"
-  | "openWorkshop"
+  | "chooseFolder"
+  | "install"
+  | "import"
+  | "update"
+  | "verify"
+  | "restoreLegacy"
   | "play"
   | "apply"
   | "deleteData"
@@ -27,8 +32,14 @@ type SettingsPanelProps = {
   readonly optimizationError: string | null;
   /** The launcher's current operation error; shown here while Settings is open. */
   readonly lastError: string | null;
+  readonly installRoot: string;
   readonly dataPath: string;
   readonly gamePath: string;
+  readonly installedRelease: string | null;
+  /** The published release, or null when unknown (offline or the check failed). */
+  readonly channelRelease: string | null;
+  readonly offline: boolean;
+  readonly onVerify: () => void;
   readonly log: readonly string[];
   readonly onApply: () => void;
   readonly onClose: () => void;
@@ -38,7 +49,8 @@ type SettingsPanelProps = {
   readonly operation: NativeOperation;
   readonly optimizationStatus: OptimizationStatus | null;
   readonly isPlaying: boolean;
-  readonly workshopDetected: boolean;
+  /** False until an install folder is configured; maintenance actions need one. */
+  readonly installRootConfigured: boolean;
   readonly launcherSettings: LauncherSettings | null;
   readonly saveOutcome: "idle" | "saved" | "failed";
   readonly onSettingsChange: (settings: LauncherSettings) => void;
@@ -59,7 +71,7 @@ function optimizationSummary(status: OptimizationStatus | null): string {
 }
 
 export function SettingsPanel(props: SettingsPanelProps) {
-  const disabled = props.operation !== null || props.isPlaying || !props.workshopDetected;
+  const disabled = props.operation !== null || props.isPlaying || !props.installRootConfigured;
   const pathControlsDisabled = props.operation !== null || props.isPlaying;
   const allocations = props.optimizationStatus?.available_allocations ?? [];
 
@@ -76,14 +88,27 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
       {props.lastError ? <p className="main-alert settings-panel__alert" role="alert">{props.lastError}</p> : null}
 
-      <SettingsSection title="Folders" description="Detected locations used by the launcher.">
+      <SettingsSection title="Folders" description="Locations used by the launcher.">
         <div className="path-list">
+          <PathRow label="Install Folder" path={props.installRoot} disabled={pathControlsDisabled} onOpen={() => props.onOpenPath(props.installRoot)} />
           <PathRow label="Data Folder" path={props.dataPath} disabled={pathControlsDisabled} onOpen={() => props.onOpenPath(props.dataPath)} />
           <PathRow label="Game Folder" path={props.gamePath} disabled={pathControlsDisabled} onOpen={() => props.onOpenPath(props.gamePath)} />
         </div>
       </SettingsSection>
 
-      <SettingsSection title="Launch options" description="Preferences are saved per Workshop installation, outside the Data Folder.">
+      <SettingsSection title="Modpack" description="Verify files re-checks every installed file against the published release and repairs any that changed.">
+        <dl className="release-list">
+          <div><dt>Installed release</dt><dd>{props.installedRelease ?? "Not installed"}</dd></div>
+          <div><dt>Available release</dt><dd>{props.channelRelease ?? (props.offline ? "Unavailable (offline)" : "Unknown")}</dd></div>
+        </dl>
+        <div className="settings-actions">
+          <ActionButton busy={props.operation === "verify"} disabled={disabled || props.installedRelease === null} onClick={props.onVerify}>
+            {props.operation === "verify" ? "Verifying…" : "Verify files"}
+          </ActionButton>
+        </div>
+      </SettingsSection>
+
+      <SettingsSection title="Launch options" description="Preferences are saved per install folder, outside the Data Folder.">
         <label className="setting-checkbox">
           <input type="checkbox" checked={props.launcherSettings?.useAgent ?? false}
             disabled={disabled || !props.launcherSettings}
@@ -109,8 +134,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
         {props.archivePath ? <p className="setting-hint">Expected archive: <code>{props.archivePath}</code></p> : null}
         {props.optimizationError
           ? <p className="setting-hint" role="alert">Optimization unavailable: {props.optimizationError}</p>
-          : !allocations.length && props.workshopDetected
-            ? <p className="setting-hint">No RAM presets found at the expected archive path. Update the modpack in Steam, then Refresh. Launcher.xml must be beside the Zomboid folder.</p>
+          : !allocations.length && props.installRootConfigured
+            ? <p className="setting-hint">No RAM presets found at the expected archive path. Install or update the modpack, then Refresh. Launcher.xml must be beside the Zomboid folder.</p>
             : null}
         <div className="settings-actions">
           <ActionButton busy={props.operation === "apply"} disabled={disabled || !props.launcherSettings?.allocationGb || !allocations.includes(props.launcherSettings.allocationGb)} onClick={props.onApply}>

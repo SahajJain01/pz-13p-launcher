@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import App from "./app";
 import { DevelopmentTools } from "./components/PrimitiveShowcase";
@@ -18,11 +19,20 @@ const { listeners, listenMock } = vi.hoisted(() => {
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
-const detectedPaths = {
-  steam_root: "C:\\Steam",
-  workshop_path: "C:\\Steam\\workshop\\3487726294",
-} as const;
+const ROOT = "C:\\Users\\p\\AppData\\Local\\13thPandemic";
+const installedState = { installRoot: ROOT, defaultInstallRoot: ROOT, installedRelease: "r42", inProgress: false, legacyWorkshopPath: null } as const;
+const upToDate = { channelRelease: "r42", installedRelease: "r42", upToDate: true, offline: false, downloadBytes: 0 } as const;
+const DEFAULT_ROOT = "C:\\Users\\p\\AppData\\Local\\13thPandemic";
+const LEGACY = "C:\\Steam\\steamapps\\workshop\\content\\108600\\3487726294";
+const firstRunState = { installRoot: null, defaultInstallRoot: DEFAULT_ROOT, installedRelease: null, inProgress: false, legacyWorkshopPath: null } as const;
+const offlineUpdate = { channelRelease: null, installedRelease: "r42", upToDate: false, offline: true, downloadBytes: 0 } as const;
+const freshInstall = { channelRelease: "r42", installedRelease: null, upToDate: false, offline: false, downloadBytes: 2_430_000_000 } as const;
+const behind = { channelRelease: "r43", installedRelease: "r42", upToDate: false, offline: false, downloadBytes: 48_300_000 } as const;
+function readyBase(command: string): Promise<unknown> {
+  return Promise.resolve(command === "get_install_state" ? installedState : upToDate);
+}
 const optimizationStatus = { state: "applied", files: 7, destination_root: "C:\\ProjectZomboid", available_allocations: [8, 12] } as const;
 
 describe("App", () => {
@@ -42,7 +52,8 @@ describe("App", () => {
   function mockReadyDetection(): void {
     invokeMock.mockImplementation((command: string) => {
       switch (command) {
-        case "auto_detect": return Promise.resolve(detectedPaths);
+        case "get_install_state": return Promise.resolve(installedState);
+        case "check_pack_update": return Promise.resolve(upToDate);
         case "resolve_game_root": return Promise.resolve("C:\\ProjectZomboid");
         case "get_optimization_status": return Promise.resolve(optimizationStatus);
         case "get_launcher_settings": return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -77,7 +88,7 @@ describe("App", () => {
       : ready(command, payload));
     render(<App />);
     await openSettings();
-    expect(screen.getByText(detectedPaths.workshop_path + "\\mods\\13thPandemic\\Launcher.xml")).toBeInTheDocument();
+    expect(screen.getByText(ROOT + "\\mods\\13thPandemic\\Launcher.xml")).toBeInTheDocument();
     expect(screen.getByText(/No RAM presets found at the expected archive path/)).toBeInTheDocument();
     expect(screen.getByText(/The top-level Launcher.xml is preserved/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
@@ -104,7 +115,7 @@ describe("App", () => {
   it("loads saved settings and requires manual RAM selection with exact settings IPC", async () => {
     let preferences = { useAgent: false, allocationGb: null as number | null };
     invokeMock.mockImplementation((command: string, payload: typeof preferences) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve(preferences);
@@ -113,24 +124,24 @@ describe("App", () => {
     });
     render(<App />);
     await openSettings();
-    expect(invokeMock).toHaveBeenCalledWith("get_launcher_settings", { workshopPath: detectedPaths.workshop_path });
+    expect(invokeMock).toHaveBeenCalledWith("get_launcher_settings", { workshopPath: ROOT });
     expect(screen.getByLabelText("Enable zbNative agent")).not.toBeChecked();
     expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
     expect(screen.queryByRole("option", { name: "Automatic" })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("RAM allocation"), { target: { value: "12" } });
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: detectedPaths.workshop_path, useAgent: false, allocationGb: 12 }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: ROOT, useAgent: false, allocationGb: 12 }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
     fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: detectedPaths.workshop_path, useAgent: true, allocationGb: 12 }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: ROOT, useAgent: true, allocationGb: 12 }));
     await waitFor(() => expect(screen.getByLabelText("Enable zbNative agent")).toBeChecked());
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("play", { appid: "108600", workshopId: "3487726294", workshopPath: detectedPaths.workshop_path }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("play", { appid: "108600", workshopId: "3487726294", workshopPath: ROOT }));
   });
 
   it("keeps saved settings on save failure and locks every action while saving", async () => {
     let failSave: ((error: Error) => void) | undefined;
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -152,33 +163,23 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
   });
 
-  it("preserves download/open Workshop and refresh behavior", async () => {
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve({ steam_root: "", workshop_path: "" });
-      if (command === "resolve_game_root") return Promise.resolve("");
-      return Promise.resolve(undefined);
-    });
+  it("never calls the removed Workshop detection or Download commands", async () => {
+    mockReadyDetection();
     render(<App />);
-    expect(await screen.findByText(/Mod not found/i)).toBeInTheDocument();
-    // "not_found" is also the initial status, so the message alone does not prove detection
-    // finished. Wait until the initial auto_detect releases the operation lock before clicking.
-    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
-    expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "Download" }));
-    expect(screen.getByRole("button", { name: "Download" })).toHaveAttribute("aria-busy", "true");
-    expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_workshop", { workshopId: "3487726294" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());
-    invokeMock.mockClear();
+    await openSettings();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("auto_detect", { workshopId: "3487726294" }));
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "get_install_state")).toHaveLength(2));
+    const commands = invokeMock.mock.calls.map(([command]) => command);
+    expect(commands).not.toContain("auto_detect");
+    expect(commands).not.toContain("open_workshop");
+    expect(screen.queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
   });
 
   it("clears a removed preset on Refresh but retains available presets after full cleanup", async () => {
     let removed = false;
     let applied = true;
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: true, allocationGb: removed ? null : 8 });
       if (command === "get_optimization_status") return Promise.resolve({ ...optimizationStatus, state: applied ? "applied" : "not_applied", files: applied ? 7 : 0, available_allocations: removed ? [] : [8, 12] });
@@ -209,7 +210,7 @@ describe("App", () => {
 
   it("keeps ordinary Play and agent settings available when the optimization archive is invalid", async () => {
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: true, allocationGb: null });
       if (command === "get_optimization_status") return Promise.reject(new Error("Launcher.xml is malformed"));
@@ -227,7 +228,7 @@ describe("App", () => {
   it("does not let a late session event unlock pending settings IPC", async () => {
     let finishSave: ((value: { useAgent: boolean; allocationGb: number }) => void) | undefined;
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
@@ -244,33 +245,29 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
   });
 
-  it("marks Refresh busy while detection IPC is pending", async () => {
-    type TestDetectionResult = { readonly steam_root: string; readonly workshop_path: string };
-    let detectionCalls = 0;
-    let finishRefresh: ((result: TestDetectionResult) => void) | undefined;
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") {
-        detectionCalls += 1;
-        return detectionCalls === 1
-          ? Promise.resolve({ steam_root: "", workshop_path: "" })
-          : new Promise<TestDetectionResult>(resolve => { finishRefresh = resolve; });
-      }
-      if (command === "resolve_game_root") return Promise.resolve("");
-      return Promise.resolve(undefined);
+  it("marks Refresh busy while the install-state IPC is pending", async () => {
+    let calls = 0;
+    let finishRefresh: ((state: unknown) => void) | undefined;
+    mockWith({
+      get_install_state: () => {
+        calls += 1;
+        return calls === 1 ? Promise.resolve(installedState) : new Promise(resolve => { finishRefresh = resolve; });
+      },
+      check_pack_update: () => Promise.resolve(offlineUpdate),
     });
     render(<App />);
-    expect(await screen.findByText(/Mod not found/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     const refresh = await screen.findByRole("button", { name: "Refresh" });
-    expectBusyLocked(refresh);
-    finishRefresh?.({ steam_root: "", workshop_path: "" });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    fireEvent.click(refresh);
+    expectBusyLocked(screen.getByRole("button", { name: "Refresh" }));
+    await act(async () => finishRefresh?.(installedState));
     await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
   });
 
   it("marks Play busy while launch IPC is pending", async () => {
     let rejectPlay: ((reason?: unknown) => void) | undefined;
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -303,9 +300,11 @@ describe("App", () => {
     mockReadyDetection();
     const { unmount } = render(<App />);
 
-    await waitFor(() => expect(listenMock).toHaveBeenCalledTimes(2));
+    // The third registration is the independent pack-sync-progress listener.
+    await waitFor(() => expect(listenMock).toHaveBeenCalledTimes(3));
     expect(listenMock).toHaveBeenNthCalledWith(1, "pz-session-launched", expect.any(Function));
     expect(listenMock).toHaveBeenNthCalledWith(2, "pz-session-ended", expect.any(Function));
+    expect(listenMock).toHaveBeenNthCalledWith(3, "pack-sync-progress", expect.any(Function));
     releaseLaunch?.();
     await waitFor(() => expect(listeners["pz-session-launched"]).toBeDefined());
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
@@ -327,7 +326,7 @@ describe("App", () => {
   it("disables maintenance and path controls while the session is playing", async () => {
     mockReadyDetection();
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -345,8 +344,10 @@ describe("App", () => {
       "Apply Optimization",
       "Delete Data",
       "Delete Everything",
+      "Open Install Folder",
       "Open Data Folder",
       "Open Game Folder",
+      "Verify files",
     ]) {
       expect(screen.getByRole("button", { name })).toBeDisabled();
     }
@@ -383,7 +384,12 @@ describe("App", () => {
           saveOutcome="idle"
           onSettingsChange={() => {}}
           onRefresh={() => {}}
-          workshopDetected
+          installRootConfigured
+          installRoot={ROOT}
+          installedRelease="r42"
+          channelRelease="r42"
+          offline={false}
+          onVerify={() => {}}
         />,
       );
 
@@ -391,8 +397,10 @@ describe("App", () => {
         "Apply Optimization",
         "Delete Data",
         "Delete Everything",
+        "Open Install Folder",
         "Open Data Folder",
         "Open Game Folder",
+        "Verify files",
       ]) {
         expect(screen.getByRole("button", { name })).toBeDisabled();
       }
@@ -403,7 +411,7 @@ describe("App", () => {
 
   it("logs resolve_game_root failures while clearing the unavailable Game Folder", async () => {
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.reject(new Error("game root unavailable"));
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -416,23 +424,27 @@ describe("App", () => {
     expect(screen.getByRole("log")).toHaveTextContent("Game root resolution failed: game root unavailable");
   });
 
-  it("renders exactly the two safe read-only path rows and opens them", async () => {
+  it("renders exactly the three safe read-only path rows and opens them", async () => {
     mockReadyDetection();
     render(<App />);
     await openSettings();
+    expect(screen.getAllByRole("textbox")).toHaveLength(3);
+    expect(screen.getByRole("textbox", { name: "Install Folder" })).toHaveValue(ROOT);
+    fireEvent.click(screen.getByRole("button", { name: "Open Install Folder" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_path", { path: ROOT }));
     const dataPath = screen.getByRole("textbox", { name: "Data Folder" });
     const gamePath = screen.getByRole("textbox", { name: "Game Folder" });
     expect(dataPath).toHaveAttribute("readonly");
     expect(gamePath).toHaveAttribute("readonly");
-    expect(dataPath).toHaveValue("C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Zomboid");
-    expect(dataPath).toHaveAttribute("title", "C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Zomboid");
+    expect(dataPath).toHaveValue(ROOT + "\\mods\\13thPandemic\\Zomboid");
+    expect(dataPath).toHaveAttribute("title", ROOT + "\\mods\\13thPandemic\\Zomboid");
     expect(gamePath).toHaveValue("C:\\ProjectZomboid");
     expect(gamePath).toHaveAttribute("title", "C:\\ProjectZomboid");
     expect(screen.queryByText(/Steam Root/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Workshop Parent/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Open Data Folder" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_path", {
-      path: "C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Zomboid",
+      path: ROOT + "\\mods\\13thPandemic\\Zomboid",
     }));
   });
 
@@ -533,7 +545,7 @@ describe("App", () => {
       available_allocations: [8, 12],
     } as const;
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(destinationChangedStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -549,7 +561,7 @@ describe("App", () => {
   it("applies optimization with exact IPC and refreshes status after success", async () => {
     mockReadyDetection();
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -561,8 +573,8 @@ describe("App", () => {
     invokeMock.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
     expect(screen.getByRole("button", { name: "Applying…" })).toHaveAttribute("aria-busy", "true");
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("apply_optimizations", { workshopPath: detectedPaths.workshop_path }));
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("apply_optimizations", { workshopPath: ROOT }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: ROOT }));
     expect(await screen.findByText(/Copied 3, replaced 2/i)).toBeInTheDocument();
   });
 
@@ -571,7 +583,7 @@ describe("App", () => {
     ["Delete Everything", "delete_everything", { removed: 9 }],
   ] as const)("delegates %s confirmation to native %s with workshopPath", async (label, command, result) => {
     invokeMock.mockImplementation((calledCommand: string) => {
-      if (calledCommand === "auto_detect") return Promise.resolve(detectedPaths);
+      if (calledCommand === "get_install_state" || calledCommand === "check_pack_update") return readyBase(calledCommand);
       if (calledCommand === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (calledCommand === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (calledCommand === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -582,7 +594,7 @@ describe("App", () => {
     await openSettings();
     invokeMock.mockClear();
     fireEvent.click(screen.getByRole("button", { name: label }));
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith(command, { workshopPath: detectedPaths.workshop_path }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith(command, { workshopPath: ROOT }));
     await waitFor(() => expect(screen.getByRole("log")).toHaveTextContent(
       command === "delete_everything"
         ? `${label} completed. Removed ${result.removed} items. Optimization-owned Game files were restored automatically.`
@@ -592,7 +604,7 @@ describe("App", () => {
 
   it("surfaces native destructive cancellation without optimistic success", async () => {
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -605,9 +617,9 @@ describe("App", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Delete Data" }));
     await waitFor(() => expect(logText()).toContain("Delete Data cancelled; no files were changed."));
-    expect(invokeMock).toHaveBeenCalledWith("delete_data", { workshopPath: detectedPaths.workshop_path });
+    expect(invokeMock).toHaveBeenCalledWith("delete_data", { workshopPath: ROOT });
     // Status is still refreshed inside the lock after cancellation.
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: ROOT }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled());
     expect(screen.queryByText(/Delete Data completed/i)).not.toBeInTheDocument();
     expect(logText()).not.toMatch(/Delete Data failed/i);
@@ -647,7 +659,7 @@ describe("App", () => {
     mockReadyDetection();
     let resolveDelete: ((result: { readonly removed: number }) => void) | undefined;
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -667,7 +679,7 @@ describe("App", () => {
       fireEvent.click(deleteEverything);
     });
 
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("delete_data", { workshopPath: detectedPaths.workshop_path }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("delete_data", { workshopPath: ROOT }));
     expect(invokeMock).not.toHaveBeenCalledWith("delete_everything", expect.anything());
     expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
     expectBusyLocked(screen.getByRole("button", { name: "Deleting Data…" }));
@@ -681,7 +693,7 @@ describe("App", () => {
     type ApplyResult = { readonly copied: number; readonly replaced: number; readonly source: string; readonly dest: string };
     let finishApply: ((value: ApplyResult) => void) | undefined;
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -701,7 +713,7 @@ describe("App", () => {
 
   it("logs failures without optimistic success and preserves session lifecycle", async () => {
     invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "get_install_state" || command === "check_pack_update") return readyBase(command);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
       if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
       if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
@@ -712,7 +724,7 @@ describe("App", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Play" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("play", {
-      appid: "108600", workshopId: "3487726294", workshopPath: detectedPaths.workshop_path,
+      appid: "108600", workshopId: "3487726294", workshopPath: ROOT,
     }));
     act(() => {
       listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } });
@@ -736,7 +748,7 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("play", {
-      appid: "108600", workshopId: "3487726294", workshopPath: detectedPaths.workshop_path,
+      appid: "108600", workshopId: "3487726294", workshopPath: ROOT,
     }));
   }
 
@@ -799,7 +811,7 @@ describe("App", () => {
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
     expect(settingsCalls()).toBe(before + 1);
-    expect(invokeMock).toHaveBeenLastCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path });
+    expect(invokeMock).toHaveBeenLastCalledWith("get_optimization_status", { workshopPath: ROOT });
     expect(screen.getByText(/Ready to play!/)).toBeInTheDocument();
   });
 
@@ -814,33 +826,32 @@ describe("App", () => {
     expect(settingsCalls()).toBe(before);
   });
 
-  it("FF-3: moves focus to the main button after a main-panel Refresh finds the mod", async () => {
-    let found = false;
-    mockWith({ auto_detect: () => Promise.resolve(found ? detectedPaths : { steam_root: "C:\\Steam", workshop_path: "" }) });
+  it("FF-3: moves focus to the main button after a main-panel Refresh reaches the server again", async () => {
+    let reachable = false;
+    mockWith({ check_pack_update: () => Promise.resolve(reachable ? upToDate : offlineUpdate) });
     render(<App />);
     const refresh = await screen.findByRole("button", { name: "Refresh" });
     await waitFor(() => expect(refresh).toBeEnabled());
     refresh.focus();
     expect(document.activeElement).toBe(refresh);
 
-    found = true;
+    reachable = true;
     fireEvent.click(refresh);
 
     const play = await screen.findByRole("button", { name: "Play" });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Refresh" })).not.toBeInTheDocument());
     await waitFor(() => expect(document.activeElement).toBe(play));
-    expect(screen.queryByRole("button", { name: "Refresh" })).not.toBeInTheDocument();
   });
 
-  it("FF-3: keeps focus on Refresh when the mod is still missing", async () => {
-    mockWith({ auto_detect: () => Promise.resolve({ steam_root: "C:\\Steam", workshop_path: "" }) });
+  it("FF-3: keeps focus on Refresh when the server is still unreachable", async () => {
+    mockWith({ check_pack_update: () => Promise.resolve(offlineUpdate) });
     render(<App />);
     const refresh = await screen.findByRole("button", { name: "Refresh" });
     await waitFor(() => expect(refresh).toBeEnabled());
     refresh.focus();
     fireEvent.click(refresh);
-    await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "auto_detect")).toHaveLength(2));
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "get_install_state")).toHaveLength(2));
     await waitFor(() => expect(refresh).toBeEnabled());
-    expect(screen.getByRole("button", { name: "Download" })).not.toBe(document.activeElement);
     expect(document.activeElement).toBe(refresh);
   });
 
@@ -874,26 +885,27 @@ describe("App", () => {
     await openSettings();
     fireEvent.click(screen.getByRole("button", { name: label }));
     expect(await screen.findByRole("alert")).toHaveTextContent(message);
-    expect(invokeMock).toHaveBeenCalledWith(command, { workshopPath: detectedPaths.workshop_path });
+    expect(invokeMock).toHaveBeenCalledWith(command, { workshopPath: ROOT });
   });
 
-  it("FE-2/FE-7: alerts on a failed Download and marks only the main button busy while Steam opens", async () => {
-    let rejectOpen: ((reason: unknown) => void) | undefined;
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve({ steam_root: "", workshop_path: "" });
-      if (command === "open_workshop") return new Promise((_resolve, reject) => { rejectOpen = reject; });
-      return Promise.resolve("");
+  it("FE-2/FE-7: alerts on a failed Install and marks only the main button busy while it runs", async () => {
+    let rejectSync: ((reason: unknown) => void) | undefined;
+    mockWith({
+      get_install_state: () => Promise.resolve(firstRunState),
+      check_pack_update: () => Promise.resolve(freshInstall),
+      choose_install_root: () => Promise.resolve({ ...firstRunState, installRoot: DEFAULT_ROOT }),
+      sync_pack: () => new Promise((_resolve, reject) => { rejectSync = reject; }),
     });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Download" }));
-    expectBusyLocked(screen.getByRole("button", { name: "Download" }));
-    const refresh = screen.getByRole("button", { name: "Refresh" });
-    expect(refresh).toBeDisabled();
-    expect(refresh).toHaveAttribute("aria-busy", "false");
-    await act(async () => rejectOpen?.(new Error("steam.exe missing")));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Failed to open Workshop: steam.exe missing");
-    expect(invokeMock).toHaveBeenCalledWith("open_workshop", { workshopId: "3487726294" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    expectBusyLocked(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sync_pack"));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveAttribute("aria-busy", "false");
+    await act(async () => rejectSync?.(new Error("server returned 500")));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Install failed: server returned 500");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
   });
 
   it("FE-3: disables Play and explains when a session listener cannot be bound", async () => {
@@ -905,7 +917,7 @@ describe("App", () => {
     mockReadyDetection();
     render(<App />);
     expect(await screen.findByRole("alert")).toHaveTextContent("Failed to bind session listeners: event bridge down");
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: ROOT }));
     expect(await screen.findByText(/Session tracking is unavailable, so Play is disabled/)).toBeInTheDocument();
     const play = screen.getByRole("button", { name: "Play" });
     expect(play).toBeDisabled();
@@ -969,8 +981,8 @@ describe("App", () => {
     invokeMock.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Delete Everything" }));
     await waitFor(() => expect(screen.getByText("Not applied · 0 files")).toBeInTheDocument());
-    expect(invokeMock).toHaveBeenCalledWith("delete_everything", { workshopPath: detectedPaths.workshop_path });
-    expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path });
+    expect(invokeMock).toHaveBeenCalledWith("delete_everything", { workshopPath: ROOT });
+    expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: ROOT });
     expect(screen.getByRole("alert")).toHaveTextContent("Delete Everything failed: restore failed after Data was cleared");
   });
 
@@ -993,7 +1005,7 @@ describe("App", () => {
     fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", expect.anything()));
     const sent = invokeMock.mock.calls.find(([command]) => command === "set_launcher_settings")?.[1];
-    expect(sent).toStrictEqual({ workshopPath: detectedPaths.workshop_path, useAgent: true, allocationGb: 8 });
+    expect(sent).toStrictEqual({ workshopPath: ROOT, useAgent: true, allocationGb: 8 });
   });
 
   it("FE-10: shows an unknown native optimization state instead of undefined", async () => {
@@ -1003,15 +1015,15 @@ describe("App", () => {
     expect(screen.getByText("Unknown state · 0 files")).toBeInTheDocument();
   });
 
-  it("FE-11: joins display paths with a single separator when the Workshop path ends in one", async () => {
-    mockWith({ auto_detect: () => Promise.resolve({ ...detectedPaths, workshop_path: detectedPaths.workshop_path + "\\" }) });
+  it("FE-11: joins display paths with a single separator when the install root ends in one", async () => {
+    mockWith({ get_install_state: () => Promise.resolve({ ...installedState, installRoot: ROOT + "\\" }) });
     render(<App />);
     await openSettings();
-    expect(screen.getByRole("textbox", { name: "Data Folder" })).toHaveValue(detectedPaths.workshop_path + "\\mods\\13thPandemic\\Zomboid");
-    expect(screen.getByText(detectedPaths.workshop_path + "\\mods\\13thPandemic\\Launcher.xml")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Data Folder" })).toHaveValue(ROOT + "\\mods\\13thPandemic\\Zomboid");
+    expect(screen.getByText(ROOT + "\\mods\\13thPandemic\\Launcher.xml")).toBeInTheDocument();
   });
 
-  it("FE-12: runs auto-detect once under StrictMode and leaves no listeners after unmount", async () => {
+  it("FE-12: reads the install state once under StrictMode and leaves no listeners after unmount", async () => {
     const active = new Map<string, Set<unknown>>();
     listenMock.mockImplementation((event: string, handler: (event: EventPayload) => void) => {
       const handlers = active.get(event) ?? new Set();
@@ -1022,7 +1034,8 @@ describe("App", () => {
     mockReadyDetection();
     const { unmount } = render(<StrictMode><App /></StrictMode>);
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
-    expect(invokeMock.mock.calls.filter(([command]) => command === "auto_detect")).toHaveLength(1);
+    expect(invokeMock.mock.calls.filter(([command]) => command === "get_install_state")).toHaveLength(1);
+    expect(invokeMock.mock.calls.filter(([command]) => command === "check_pack_update")).toHaveLength(1);
     expect(listenMock.mock.calls.filter(([event]) => event === "pz-session-launched")).toHaveLength(2);
     expect(listenMock.mock.calls.filter(([event]) => event === "pz-session-ended")).toHaveLength(2);
     expect(active.get("pz-session-ended")?.size).toBe(1);
@@ -1051,5 +1064,443 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "Settings & Console" });
     expect(logText()).toContain("Game session ended. Cachedir: data");
     expect(logText()).not.toContain("Waiting for Project Zomboid to exit");
+  });
+
+  // ---- Self-hosted pack (v0.5.0): install, import, update, progress, offline, verify ----
+
+  const NATIVE_CANCELLED = "Operation cancelled; no files were changed";
+  const OPTIMIZATION_APPLIED = "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then import again.";
+  const openMock = open as unknown as Mock;
+
+  function callsOf(command: string): unknown[][] {
+    return invokeMock.mock.calls.filter(([called]) => called === command);
+  }
+
+  function emitProgress(payload: Record<string, unknown>): void {
+    act(() => listeners["pack-sync-progress"]?.({ payload }));
+  }
+
+  type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void };
+  function deferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  // A stateful native double: install state follows choose_install_root and successful syncs.
+  function mockPack(options: {
+    state?: Record<string, unknown>;
+    update?: Record<string, unknown>;
+    overrides?: Record<string, (payload: unknown) => unknown>;
+  } = {}): { current: () => Record<string, unknown> } {
+    let state: Record<string, unknown> = { ...(options.state ?? firstRunState) };
+    let update: Record<string, unknown> = { ...(options.update ?? freshInstall) };
+    mockReadyDetection();
+    const ready = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, payload: unknown) => {
+      if (options.overrides && command in options.overrides) return options.overrides[command](payload);
+      switch (command) {
+        case "get_install_state": return Promise.resolve(state);
+        case "check_pack_update": return Promise.resolve(update);
+        case "choose_install_root":
+          state = { ...state, installRoot: (payload as { path: string }).path };
+          return Promise.resolve(state);
+        case "sync_pack":
+        case "verify_pack":
+          state = { ...state, installedRelease: "r42", inProgress: false };
+          update = upToDate;
+          return Promise.resolve({ release: "r42", downloadedBytes: 1_500_000, files: 3 });
+        default: return ready(command, payload);
+      }
+    });
+    return { current: () => state };
+  }
+
+  it("first run without a Workshop copy: default folder, download size, Install with exact IPC", async () => {
+    mockPack();
+    render(<App />);
+    expect(await screen.findByText("Choose where to install the modpack, then click Install.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue(DEFAULT_ROOT);
+    expect(screen.getByText("Download size: about 2.43 GB")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Import from Steam Workshop copy" })).not.toBeInTheDocument();
+    expect(callsOf("get_install_state")).toStrictEqual([["get_install_state"]]);
+    expect(callsOf("check_pack_update")).toStrictEqual([["check_pack_update"]]);
+    // No install root yet: no per-root preference or optimization reads.
+    expect(callsOf("get_launcher_settings")).toHaveLength(0);
+    expect(callsOf("get_optimization_status")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(callsOf("choose_install_root")).toStrictEqual([["choose_install_root", { path: DEFAULT_ROOT }]]);
+    expect(callsOf("sync_pack")).toStrictEqual([["sync_pack"]]);
+    expect(invokeMock).toHaveBeenCalledWith("get_launcher_settings", { workshopPath: DEFAULT_ROOT });
+    expect(screen.queryByRole("textbox", { name: "Install folder" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("Change folder uses the native folder picker and Install stores the picked folder", async () => {
+    mockPack();
+    openMock.mockReset();
+    openMock.mockResolvedValueOnce(null).mockResolvedValueOnce("D:\\Games\\13thPandemic");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Change folder" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Change folder" }));
+    await waitFor(() => expect(openMock).toHaveBeenCalledTimes(1));
+    expect(openMock.mock.calls[0]).toStrictEqual([{ directory: true, multiple: false, defaultPath: DEFAULT_ROOT, title: "Choose the install folder" }]);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Change folder" })).toBeEnabled());
+    expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue(DEFAULT_ROOT);
+    fireEvent.click(screen.getByRole("button", { name: "Change folder" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue("D:\\Games\\13thPandemic"));
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(callsOf("choose_install_root")).toStrictEqual([["choose_install_root", { path: "D:\\Games\\13thPandemic" }]]));
+  });
+
+  it("a refused install folder alerts once and keeps the first-run chooser", async () => {
+    mockPack({ overrides: { choose_install_root: () => Promise.reject("The install folder must be empty") } });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Install failed: The install folder must be empty");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(callsOf("sync_pack")).toHaveLength(0);
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue(DEFAULT_ROOT));
+  });
+
+  it("shows an accessible progressbar with phase, sizes, file counts and ETA while updating", async () => {
+    const sync = deferred<unknown>();
+    mockPack({ state: installedState, update: behind, overrides: { sync_pack: () => sync.promise } });
+    const now = vi.spyOn(Date, "now");
+    try {
+      render(<App />);
+      await waitFor(() => expect(listeners["pack-sync-progress"]).toBeDefined());
+      // Events outside a pack operation are ignored.
+      emitProgress({ phase: "downloading", doneBytes: 1, totalBytes: 2, doneFiles: 1, totalFiles: 2 });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+      expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+      expect(screen.getByText("A modpack update is available. Update before playing.")).toBeInTheDocument();
+      expect(screen.getByText("Download size: about 48.3 MB")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Update" }));
+      const bar = await screen.findByRole("progressbar", { name: "Updating the modpack" });
+      expect(screen.getByRole("button", { name: "Updating..." })).toHaveAttribute("aria-busy", "true");
+      expect(screen.getByText("Starting…")).toBeInTheDocument();
+
+      now.mockReturnValue(1_000);
+      emitProgress({ phase: "scanning", doneBytes: 0, totalBytes: 0, doneFiles: 0, totalFiles: 0 });
+      expect(bar).not.toHaveAttribute("aria-valuenow");
+      expect(screen.getByText("Checking installed files")).toBeInTheDocument();
+
+      now.mockReturnValue(2_000);
+      emitProgress({ phase: "downloading", doneBytes: 0, totalBytes: 48_300_000, doneFiles: 0, totalFiles: 3000 });
+      expect(bar).toHaveAttribute("aria-valuenow", "0");
+      now.mockReturnValue(12_000);
+      emitProgress({ phase: "downloading", doneBytes: 24_150_000, totalBytes: 48_300_000, doneFiles: 1500, totalFiles: 3000 });
+      expect(bar).toHaveAttribute("aria-valuenow", "50");
+      expect(bar).toHaveAttribute("aria-valuemin", "0");
+      expect(bar).toHaveAttribute("aria-valuemax", "100");
+      expect(screen.getByText("Downloading · 24.1 MB of 48.3 MB · 1,500 of 3,000 files · about 10 s left")).toBeInTheDocument();
+      expect(bar.getAttribute("aria-valuetext")).toBe("50% · Downloading · 24.1 MB of 48.3 MB · 1,500 of 3,000 files · about 10 s left");
+
+      now.mockReturnValue(13_000);
+      emitProgress({ phase: "weird", doneBytes: 0, totalBytes: 0, doneFiles: 2, totalFiles: 4 });
+      expect(screen.getByText("Working · 2 of 4 files")).toBeInTheDocument();
+
+      await act(async () => sync.resolve({ release: "r43", downloadedBytes: 48_300_000, files: 37 }));
+      expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+      expect(callsOf("sync_pack")).toStrictEqual([["sync_pack"]]);
+      fireEvent.click(screen.getByTitle("Show Settings & Console"));
+      expect(logText()).toContain("Updated to release r43: 48.3 MB downloaded, 37 files written.");
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("Cancel calls cancel_sync with no payload and treats the cancellation as a log entry, not an error", async () => {
+    const sync = deferred<unknown>();
+    mockPack({ overrides: { sync_pack: () => sync.promise, cancel_sync: () => Promise.resolve(undefined) } });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    const cancel = await screen.findByRole("button", { name: "Cancel" });
+    fireEvent.click(cancel);
+    expectBusyLocked(screen.getByRole("button", { name: "Cancelling…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancelling…" }));
+    expect(callsOf("cancel_sync")).toStrictEqual([["cancel_sync"]]);
+    await act(async () => sync.reject(NATIVE_CANCELLED));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    expect(logText()).toContain("Install cancelled. " + NATIVE_CANCELLED);
+    expect(logText()).not.toContain("Install failed");
+  });
+
+  it("an interrupted first install offers Install again and explains reuse", async () => {
+    mockPack({ state: { ...installedState, installedRelease: null, inProgress: true } });
+    render(<App />);
+    expect(await screen.findByText("The last install did not finish. Click Install to continue; files already downloaded are reused.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    // The folder is already configured: no chooser, and Install does not choose again.
+    expect(screen.queryByRole("textbox", { name: "Install folder" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(callsOf("choose_install_root")).toHaveLength(0);
+  });
+
+  it("an interrupted update needs Update even when the channel reports up to date", async () => {
+    mockPack({ state: { ...installedState, inProgress: true }, update: upToDate });
+    render(<App />);
+    expect(await screen.findByText("The last modpack update did not finish. Update the modpack before playing.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Play" })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["with the new skippedLinks field", { copiedFiles: 6, copiedBytes: 3_000_000, skippedLinks: 2 }, true],
+    ["without skippedLinks (Task 4 shape)", { copiedFiles: 6, copiedBytes: 3_000_000 }, false],
+    ["with skippedLinks: 0", { copiedFiles: 6, copiedBytes: 3_000_000, skippedLinks: 0 }, false],
+  ] as const)("first run with a Workshop copy imports then syncs %s", async (_label, imported, skippedLogged) => {
+    const importProgress = () => emitProgress({ phase: "import", doneBytes: 1_500_000, totalBytes: 3_000_000, doneFiles: 3, totalFiles: 6 });
+    mockPack({
+      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
+      overrides: {
+        import_workshop: () => { importProgress(); return Promise.resolve(imported); },
+      },
+    });
+    render(<App />);
+    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
+    expect(screen.getByText(/You can unsubscribe from the\s+Workshop item in Steam|Afterwards you can unsubscribe/)).toBeInTheDocument();
+    expect(screen.getByText(LEGACY)).toBeInTheDocument();
+    await waitFor(() => expect(importButton).toBeEnabled());
+    fireEvent.click(importButton);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(callsOf("choose_install_root")).toStrictEqual([["choose_install_root", { path: DEFAULT_ROOT }]]);
+    expect(callsOf("import_workshop")).toStrictEqual([["import_workshop"]]);
+    expect(callsOf("sync_pack")).toStrictEqual([["sync_pack"]]);
+    const commands = invokeMock.mock.calls.map(([command]) => command as string);
+    expect(commands.indexOf("choose_install_root")).toBeLessThan(commands.indexOf("import_workshop"));
+    expect(commands.indexOf("import_workshop")).toBeLessThan(commands.indexOf("sync_pack"));
+    // The Workshop copy is never the target of a maintenance or preference command.
+    for (const [command, payload] of invokeMock.mock.calls) {
+      if (command === "restore_optimizations" || command === "get_optimization_status") continue;
+      expect(payload).not.toStrictEqual(expect.objectContaining({ workshopPath: LEGACY }));
+    }
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    expect(logText()).toContain("Imported 6 files (3.0 MB) from the Steam Workshop copy.");
+    expect(logText()).toContain("You can unsubscribe from the Steam Workshop item.");
+    if (skippedLogged) expect(logText()).toContain("Skipped 2 linked files or folders");
+    else expect(logText()).not.toContain("Skipped");
+  });
+
+  it("shows import progress with the import phase", async () => {
+    const importing = deferred<unknown>();
+    mockPack({ state: { ...firstRunState, legacyWorkshopPath: LEGACY }, overrides: { import_workshop: () => importing.promise } });
+    render(<App />);
+    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
+    await waitFor(() => expect(importButton).toBeEnabled());
+    fireEvent.click(importButton);
+    const bar = await screen.findByRole("progressbar", { name: "Importing the modpack" });
+    emitProgress({ phase: "import", doneBytes: 750_000, totalBytes: 3_000_000, doneFiles: 1, totalFiles: 6 });
+    expect(bar).toHaveAttribute("aria-valuenow", "25");
+    expect(screen.getByText("Copying from the Steam Workshop copy · 0.8 MB of 3.0 MB · 1 of 6 files")).toBeInTheDocument();
+    await act(async () => importing.reject("Import cancelled. Files copied so far stay in the install folder and are reused by the next import or install."));
+    await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("a refused import offers the restore on the old Workshop copy, then imports again", async () => {
+    let applied = true;
+    mockPack({
+      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
+      overrides: {
+        import_workshop: () => applied ? Promise.reject(OPTIMIZATION_APPLIED) : Promise.resolve({ copiedFiles: 6, copiedBytes: 3_000_000, skippedLinks: 0 }),
+        restore_optimizations: () => { applied = false; return Promise.resolve({ restored: true, files: 7 }); },
+      },
+    });
+    render(<App />);
+    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
+    await waitFor(() => expect(importButton).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Restore original game files on the old Workshop copy" })).not.toBeInTheDocument();
+    fireEvent.click(importButton);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Import failed: " + OPTIMIZATION_APPLIED);
+    expect(callsOf("sync_pack")).toHaveLength(0);
+    const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
+    await waitFor(() => expect(restore).toBeEnabled());
+    // The root was stored by the first attempt; no Delete action is ever offered for the old copy.
+    expect(screen.queryByRole("button", { name: /Delete/ })).not.toBeInTheDocument();
+    fireEvent.click(restore);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(callsOf("restore_optimizations")).toStrictEqual([["restore_optimizations", { workshopPath: LEGACY }]]);
+    expect(callsOf("import_workshop")).toHaveLength(2);
+    expect(callsOf("choose_install_root")).toHaveLength(1);
+    expect(callsOf("sync_pack")).toStrictEqual([["sync_pack"]]);
+    expect(callsOf("delete_data")).toHaveLength(0);
+    expect(callsOf("delete_everything")).toHaveLength(0);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("a cancelled restore on the old Workshop copy is logged and does not import again", async () => {
+    mockPack({
+      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
+      overrides: {
+        import_workshop: () => Promise.reject(OPTIMIZATION_APPLIED),
+        restore_optimizations: () => Promise.reject(NATIVE_CANCELLED),
+      },
+    });
+    render(<App />);
+    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
+    await waitFor(() => expect(importButton).toBeEnabled());
+    fireEvent.click(importButton);
+    const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
+    await waitFor(() => expect(restore).toBeEnabled());
+    fireEvent.click(restore);
+    await waitFor(() => expect(callsOf("restore_optimizations")).toHaveLength(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" })).toBeEnabled());
+    expect(callsOf("import_workshop")).toHaveLength(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    expect(logText()).toContain("Restore original game files cancelled; no files were changed.");
+  });
+
+  it("offline with a complete install keeps Play available with a warning and no alert", async () => {
+    mockPack({ state: installedState, update: offlineUpdate });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(screen.getByText("Couldn't reach the update server; you can still play the last installed version.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Download size/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    expect(screen.getByText("Unavailable (offline)")).toBeInTheDocument();
+    expect(screen.getByText("r42")).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "Play" })[0]);
+    await waitFor(() => expect(callsOf("play")).toStrictEqual([["play", { appid: "108600", workshopId: "3487726294", workshopPath: ROOT }]]));
+  });
+
+  it("offline before the first install explains the connection problem", async () => {
+    mockPack({ update: { ...offlineUpdate, installedRelease: null } });
+    render(<App />);
+    expect(await screen.findByText("Couldn't reach the update server. Check your connection, then click Refresh.")).toBeInTheDocument();
+    expect(screen.queryByText(/you can still play/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Download size/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["channelOlder: true", { channelRelease: "r41", installedRelease: "r42", upToDate: false, offline: false, downloadBytes: 0, channelOlder: true }],
+    ["upToDate with channelOlder: false", { ...upToDate, channelOlder: false }],
+  ] as const)("treats %s as ready: Play, no Update", async (_label, update) => {
+    mockPack({ state: installedState, update });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Update" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Refresh" })).not.toBeInTheDocument();
+  });
+
+  it("shows install folder, installed and available releases and runs Verify files with exact IPC", async () => {
+    const verify = deferred<unknown>();
+    mockPack({ state: installedState, update: behind, overrides: { verify_pack: () => verify.promise } });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    await screen.findByRole("heading", { name: "Modpack" });
+    expect(screen.getByText("Installed release").nextSibling).toHaveTextContent("r42");
+    expect(screen.getByText("Available release").nextSibling).toHaveTextContent("r43");
+    expect(screen.getByRole("textbox", { name: "Install Folder" })).toHaveValue(ROOT);
+    fireEvent.click(screen.getByRole("button", { name: "Verify files" }));
+    expectBusyLocked(screen.getByRole("button", { name: "Verifying…" }));
+    for (const name of ["Delete Data", "Delete Everything", "Refresh"]) expect(screen.getByRole("button", { name })).toBeDisabled();
+    expect(callsOf("verify_pack")).toStrictEqual([["verify_pack"]]);
+    await act(async () => verify.resolve({ release: "r42", downloadedBytes: 1_200_000, files: 1 }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Verify files" })).toBeEnabled());
+    expect(logText()).toContain("Verified release r42: 1.2 MB downloaded, 1 files written.");
+  });
+
+  it("disables Verify files and maintenance before an install folder exists", async () => {
+    mockPack();
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    await screen.findByRole("heading", { name: "Settings & Console" });
+    for (const name of ["Verify files", "Delete Data", "Delete Everything", "Apply Optimization", "Open Install Folder", "Open Data Folder"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    expect(screen.getByText("Not installed")).toBeInTheDocument();
+  });
+
+  it("a failed Verify alerts exactly once inside Settings while it is open", async () => {
+    mockPack({ state: installedState, update: upToDate, overrides: { verify_pack: () => Promise.reject(new Error("disk full")) } });
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Verify files" }));
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(1));
+    expect(within(screen.getByRole("complementary")).getByRole("alert")).toHaveTextContent("Verify files failed: disk full");
+  });
+
+  it("re-checks after a natively refused Play so the main button offers Update", async () => {
+    let published = upToDate as Record<string, unknown>;
+    mockPack({
+      state: installedState,
+      update: upToDate,
+      overrides: {
+        check_pack_update: () => Promise.resolve(published),
+        play: () => { published = behind; return Promise.reject("A modpack update is available (r42 installed, r43 published). Update before playing."); },
+      },
+    });
+    render(<App />);
+    await clickPlay();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Play error: A modpack update is available");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+
+  it("a failed update check alerts once but leaves Play to the native gate", async () => {
+    mockPack({ state: installedState, overrides: { check_pack_update: () => Promise.reject("channel signature is invalid") } });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("alert")).toHaveTextContent("Update check failed: channel signature is invalid");
+  });
+
+  it("an unreadable install state disables the main button and offers Refresh", async () => {
+    let broken = true;
+    mockPack({ state: installedState, update: upToDate, overrides: { get_install_state: () => broken ? Promise.reject("installed.json is corrupt") : Promise.resolve(installedState) } });
+    render(<App />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not read the modpack install: installed.json is corrupt");
+    expect(screen.getByText("The launcher could not read the modpack install. Click Refresh to try again.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Install" })).toBeDisabled();
+    broken = false;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+  });
+
+  it("keeps one progress listener under StrictMode and removes it on unmount", async () => {
+    const active = new Map<string, Set<unknown>>();
+    listenMock.mockImplementation((event: string, handler: (event: EventPayload) => void) => {
+      const handlers = active.get(event) ?? new Set();
+      handlers.add(handler);
+      active.set(event, handlers);
+      return Promise.resolve(() => { handlers.delete(handler); });
+    });
+    mockPack({ state: installedState, update: upToDate });
+    const { unmount } = render(<StrictMode><App /></StrictMode>);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expect(active.get("pack-sync-progress")?.size).toBe(1));
+    unmount();
+    await waitFor(() => expect(active.get("pack-sync-progress")?.size).toBe(0));
+  });
+
+  it("logs a failed progress registration without blocking Play", async () => {
+    listenMock.mockImplementation((event: string, handler: (event: EventPayload) => void) => {
+      if (event === "pack-sync-progress") return Promise.reject(new Error("bridge down"));
+      listeners[event] = handler;
+      return Promise.resolve(() => { delete listeners[event]; });
+    });
+    mockPack({ state: installedState, update: upToDate });
+    render(<App />);
+    await openSettings();
+    expect(logText()).toContain("Progress updates are unavailable: bridge down");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
