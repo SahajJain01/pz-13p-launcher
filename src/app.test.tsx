@@ -147,6 +147,10 @@ describe("App", () => {
     });
     render(<App />);
     expect(await screen.findByText(/Mod not found/i)).toBeInTheDocument();
+    // "not_found" is also the initial status, so the message alone does not prove detection
+    // finished. Wait until the initial auto_detect releases the operation lock before clicking.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Download" }));
     expect(screen.getByRole("button", { name: "Download" })).toHaveAttribute("aria-busy", "true");
     expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
