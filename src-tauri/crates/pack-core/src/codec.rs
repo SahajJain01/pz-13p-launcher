@@ -12,7 +12,7 @@ use crate::hash::{require_sha256_hex, sha256_hex, verify_bytes, Sha256Stream};
 use crate::limits::{
     MAX_MANIFEST_JSON_BYTES, PACK_TARGET_BYTES, RAW_THRESHOLD_PERCENT, ZSTD_LEVEL,
 };
-use crate::model::{BlobRef, Codec, Manifest};
+use crate::model::{BlobRef, Codec, Manifest, ValidatedManifest, EMPTY_SHA256};
 use crate::plan::FetchRange;
 
 fn codec_error(error: impl std::fmt::Display) -> PackError {
@@ -73,6 +73,17 @@ pub struct PlacedBlob {
     pub blob: BlobRef,
 }
 
+impl PlacedBlob {
+    /// Placement of empty content: no pack bytes, [`BlobRef::empty`].
+    pub fn empty() -> Self {
+        Self {
+            sha256: EMPTY_SHA256.to_owned(),
+            size: 0,
+            blob: BlobRef::empty(),
+        }
+    }
+}
+
 struct PendingBlob {
     sha256: String,
     size: u64,
@@ -87,6 +98,10 @@ struct PendingBlob {
 /// and a pack is sealed as soon as it reaches the target. A single blob larger than the target
 /// gets a pack of its own. The writer does not deduplicate; callers skip hashes they already
 /// have.
+///
+/// Empty content (`size == 0`) is never stored: appending it is a no-op that seals nothing
+/// and is not listed in any [`SealedPack::blobs`]. Size-0 files use [`BlobRef::empty`] (see
+/// [`PlacedBlob::empty`]), so a pack never holds only empty blobs and no 0-byte pack exists.
 pub struct PackWriter {
     target: u64,
     current: Vec<u8>,
@@ -118,9 +133,13 @@ impl PackWriter {
         Ok(self.append_encoded(EncodedBlob::encode(raw)?))
     }
 
-    /// Appends an already-encoded blob; returns any packs sealed by this call.
+    /// Appends an already-encoded blob; returns any packs sealed by this call. Empty content
+    /// (`size == 0`) is skipped; see the type docs.
     pub fn append_encoded(&mut self, blob: EncodedBlob) -> Vec<SealedPack> {
         let mut sealed = Vec::new();
+        if blob.size == 0 {
+            return sealed;
+        }
         let length = blob.data.len() as u64;
         if !self.pending.is_empty() && self.current.len() as u64 + length > self.target {
             sealed.extend(self.seal());
@@ -298,7 +317,7 @@ pub fn encode_manifest(manifest: &Manifest) -> PackResult<(Vec<u8>, String)> {
 
 /// Verifies the `.json.zst` bytes against the channel's `manifest_sha256` before touching
 /// them, decompresses within [`MAX_MANIFEST_JSON_BYTES`], parses and fully validates.
-pub fn decode_manifest(bytes: &[u8], expected_sha256: &str) -> PackResult<Manifest> {
+pub fn decode_manifest(bytes: &[u8], expected_sha256: &str) -> PackResult<ValidatedManifest> {
     let actual = sha256_hex(bytes);
     if actual != expected_sha256 {
         return Err(PackError::HashMismatch {
@@ -313,8 +332,7 @@ pub fn decode_manifest(bytes: &[u8], expected_sha256: &str) -> PackResult<Manife
         other => other,
     })?;
     let manifest: Manifest = serde_json::from_slice(&json)?;
-    manifest.validate()?;
-    Ok(manifest)
+    ValidatedManifest::new(manifest)
 }
 
 /// Copies `reader` to `writer` while hashing; returns `(size, sha256)`. Convenience for
@@ -409,8 +427,10 @@ mod tests {
             );
         }
         let placed: Vec<&PlacedBlob> = packs.iter().flat_map(|pack| &pack.blobs).collect();
-        assert_eq!(placed.len(), contents.len());
-        for (content, placed) in contents.iter().zip(placed) {
+        // The empty content is not stored in any pack.
+        let stored: Vec<&Vec<u8>> = contents.iter().filter(|c| !c.is_empty()).collect();
+        assert_eq!(placed.len(), stored.len());
+        for (content, placed) in stored.into_iter().zip(placed) {
             let pack = packs
                 .iter()
                 .find(|pack| pack.id == placed.blob.pack)
@@ -423,6 +443,33 @@ mod tests {
         // The 2000-byte random blob is alone in its own pack.
         let big = packs.iter().find(|pack| pack.bytes.len() == 2000).unwrap();
         assert_eq!(big.blobs.len(), 1);
+    }
+
+    #[test]
+    fn empty_blobs_are_never_stored_in_packs() {
+        let mut writer = PackWriter::with_target_size(1000);
+        for _ in 0..3 {
+            assert!(writer.append(b"").unwrap().is_empty());
+        }
+        assert_eq!(writer.pending_bytes(), 0);
+        assert!(
+            writer.finish().is_none(),
+            "a pack of only empty blobs was sealed"
+        );
+
+        // Empty content between real blobs leaves no trace in the pack.
+        let mut writer = PackWriter::new();
+        writer.append(b"one").unwrap();
+        writer.append(b"").unwrap();
+        writer.append(b"two").unwrap();
+        let pack = writer.finish().unwrap();
+        assert_eq!(pack.bytes, b"onetwo");
+        assert_eq!(pack.blobs.len(), 2);
+        assert!(pack.blobs.iter().all(|placed| placed.size > 0));
+
+        let empty = PlacedBlob::empty();
+        assert_eq!(empty.sha256, sha256_hex(b""));
+        assert_eq!(empty.blob, BlobRef::empty());
     }
 
     #[test]
@@ -548,7 +595,7 @@ mod tests {
         let manifest = manifest_for(&pack, &["a", "b/c"]);
         let (bytes, sha) = encode_manifest(&manifest).unwrap();
         assert_eq!(sha, sha256_hex(&bytes));
-        assert_eq!(decode_manifest(&bytes, &sha).unwrap(), manifest);
+        assert_eq!(decode_manifest(&bytes, &sha).unwrap().manifest(), &manifest);
 
         assert!(matches!(
             decode_manifest(&bytes, &sha256_hex(b"other")),

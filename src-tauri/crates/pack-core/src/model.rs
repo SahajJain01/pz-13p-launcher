@@ -39,10 +39,34 @@ pub struct BlobRef {
     pub codec: Codec,
 }
 
+/// SHA-256 of empty content.
+pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 impl BlobRef {
     /// Exclusive end offset inside the pack (saturating; validation rejects overflow).
     pub fn end(&self) -> u64 {
         self.offset.saturating_add(self.length)
+    }
+
+    /// The one blob reference every size-0 file must carry:
+    /// `{ "pack": EMPTY_SHA256, "offset": 0, "length": 0, "codec": "raw" }`.
+    ///
+    /// Empty content needs no pack bytes, so it is never stored in a pack, never listed in
+    /// `packs`, and never fetched: the launcher creates the empty file locally. `pack` is the
+    /// SHA-256 of empty content (which is also the id an empty pack would have), so the JSON
+    /// shape stays the same as for every other blob.
+    pub fn empty() -> Self {
+        Self {
+            pack: EMPTY_SHA256.to_owned(),
+            offset: 0,
+            length: 0,
+            codec: Codec::Raw,
+        }
+    }
+
+    /// True for [`BlobRef::empty`].
+    pub fn is_empty_blob(&self) -> bool {
+        *self == Self::empty()
     }
 }
 
@@ -163,6 +187,9 @@ impl Manifest {
         let mut packs = BTreeMap::new();
         for pack in &self.packs {
             require_sha256_hex(&pack.id, "pack id")?;
+            if pack.size == 0 {
+                return Err(PackError::Invalid(format!("empty pack {}", pack.id)));
+            }
             if packs.insert(pack.id.as_str(), pack.size).is_some() {
                 return Err(PackError::Invalid(format!("duplicate pack {}", pack.id)));
             }
@@ -179,6 +206,17 @@ impl Manifest {
                     PackError::Limit(format!("total size exceeds {MAX_TOTAL_BYTES} bytes"))
                 })?;
             let blob = &file.blob;
+            // Empty files: exactly the canonical empty blob, and nothing else uses length 0.
+            if file.size == 0 || blob.length == 0 {
+                if file.size != 0 || file.sha256 != EMPTY_SHA256 || !blob.is_empty_blob() {
+                    return Err(PackError::Invalid(format!(
+                        "{} empty content must use the canonical empty blob",
+                        file.path
+                    )));
+                }
+                continue_with_hash(&mut by_hash, file)?;
+                continue;
+            }
             let Some(pack_size) = packs.get(blob.pack.as_str()) else {
                 return Err(PackError::Invalid(format!(
                     "{} references unknown pack {}",
@@ -198,19 +236,7 @@ impl Manifest {
                     file.path
                 )));
             }
-            // Blobs are content-addressed: one hash, one blob, one size.
-            match by_hash.get(file.sha256.as_str()) {
-                Some((existing, size)) if *existing != blob || *size != file.size => {
-                    return Err(PackError::Invalid(format!(
-                        "hash {} maps to more than one blob or size",
-                        file.sha256
-                    )));
-                }
-                Some(_) => {}
-                None => {
-                    by_hash.insert(&file.sha256, (blob, file.size));
-                }
-            }
+            continue_with_hash(&mut by_hash, file)?;
         }
         check_path_set(self.files.iter().map(|file| file.path.as_str()))?;
         Ok(())
@@ -219,6 +245,76 @@ impl Manifest {
     /// Sum of all file sizes.
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|file| file.size).sum()
+    }
+}
+
+/// Blobs are content-addressed: one hash maps to one blob and one size.
+fn continue_with_hash<'m>(
+    by_hash: &mut BTreeMap<&'m str, (&'m BlobRef, u64)>,
+    file: &'m FileEntry,
+) -> PackResult<()> {
+    match by_hash.get(file.sha256.as_str()) {
+        Some((existing, size)) if **existing != file.blob || *size != file.size => {
+            Err(PackError::Invalid(format!(
+                "hash {} maps to more than one blob or size",
+                file.sha256
+            )))
+        }
+        Some(_) => Ok(()),
+        None => {
+            by_hash.insert(&file.sha256, (&file.blob, file.size));
+            Ok(())
+        }
+    }
+}
+
+/// A [`Manifest`] that has passed [`Manifest::validate`].
+///
+/// The field is private, so the only ways to obtain one are [`ValidatedManifest::new`] /
+/// `TryFrom<Manifest>` (for a locally stored manifest such as the installed one) and
+/// [`decode_manifest`](crate::codec::decode_manifest) (for a fetched one). [`plan`](crate::plan)
+/// only accepts this type, so an unvalidated manifest can never drive writes or deletes.
+/// It derefs to [`Manifest`] for reading and serializes transparently; it deliberately does not
+/// implement `Deserialize` (parse a `Manifest`, then validate it).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ValidatedManifest(Manifest);
+
+impl ValidatedManifest {
+    /// Validates `manifest` and wraps it.
+    pub fn new(manifest: Manifest) -> PackResult<Self> {
+        manifest.validate()?;
+        Ok(Self(manifest))
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> Manifest {
+        self.0
+    }
+}
+
+impl TryFrom<Manifest> for ValidatedManifest {
+    type Error = PackError;
+
+    fn try_from(manifest: Manifest) -> PackResult<Self> {
+        Self::new(manifest)
+    }
+}
+
+impl std::ops::Deref for ValidatedManifest {
+    type Target = Manifest;
+
+    fn deref(&self) -> &Manifest {
+        &self.0
+    }
+}
+
+impl AsRef<Manifest> for ValidatedManifest {
+    fn as_ref(&self) -> &Manifest {
+        &self.0
     }
 }
 
@@ -348,6 +444,76 @@ pub(crate) mod tests {
         copy.path = "mods/13thPandemic/b.txt".to_owned();
         ok.files.push(copy);
         ok.validate().unwrap();
+    }
+
+    fn empty_entry(path: &str) -> FileEntry {
+        entry(path, b"", Mode::Managed, BlobRef::empty())
+    }
+
+    #[test]
+    fn empty_files_use_the_canonical_empty_blob() {
+        assert_eq!(EMPTY_SHA256, sha256_hex(b""));
+        let mut ok = manifest();
+        ok.files.push(empty_entry("e1"));
+        ok.files.push(empty_entry("Zomboid/e2"));
+        ok.validate().unwrap();
+        let json = serde_json::to_value(&ok.files[2]).unwrap();
+        assert_eq!(
+            json["blob"],
+            serde_json::json!({"pack": EMPTY_SHA256, "offset": 0, "length": 0, "codec": "raw"})
+        );
+
+        // A manifest of only empty files needs no packs at all.
+        let only_empty = Manifest {
+            format: 1,
+            release: "r1".to_owned(),
+            files: vec![empty_entry("a"), empty_entry("b")],
+            packs: Vec::new(),
+        };
+        only_empty.validate().unwrap();
+
+        // Every other spelling of an empty blob is refused.
+        for change in [
+            (|f: &mut FileEntry| f.blob = raw_blob(1, 0, 0)) as fn(&mut FileEntry),
+            |f| f.blob.offset = 3,
+            |f| f.blob.codec = Codec::Zstd,
+            |f| f.sha256 = pack_id(1),
+            |f| f.blob.length = 1,
+        ] {
+            let mut bad = manifest();
+            let mut file = empty_entry("e");
+            change(&mut file);
+            bad.files.push(file);
+            assert!(bad.validate().is_err(), "{:?}", bad.files[2]);
+        }
+        // Non-empty content cannot use a zero-length blob, raw or zstd.
+        rejects(|m| m.files[0].blob = BlobRef::empty());
+        rejects(|m| {
+            m.files[0].blob.length = 0;
+            m.files[0].blob.codec = Codec::Zstd;
+        });
+        // A zero-size pack is never valid.
+        rejects(|m| {
+            m.packs.push(PackRef {
+                id: pack_id(2),
+                size: 0,
+            })
+        });
+    }
+
+    #[test]
+    fn validated_manifest_is_only_built_through_validation() {
+        let validated = ValidatedManifest::new(manifest()).unwrap();
+        assert_eq!(validated.release, "2026-11-10.1");
+        assert_eq!(
+            serde_json::to_value(&validated).unwrap(),
+            serde_json::to_value(manifest()).unwrap()
+        );
+        assert_eq!(validated.clone().into_inner(), manifest());
+        let mut evil = manifest();
+        evil.files[0].path = "mods/13thPandemic/Launcher/optimizations.json".to_owned();
+        assert!(ValidatedManifest::new(evil.clone()).is_err());
+        assert!(ValidatedManifest::try_from(evil).is_err());
     }
 
     #[test]

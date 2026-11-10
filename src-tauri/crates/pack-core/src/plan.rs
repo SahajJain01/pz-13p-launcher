@@ -13,11 +13,17 @@
 //! - Files never listed in either manifest are not considered at all.
 //! - Needed blobs (deduplicated by content hash) are grouped by pack, sorted by offset, and
 //!   merged into one range when the gap to the previous blob is at most 1 MiB.
+//! - Size-0 files are never fetched (they use [`BlobRef::empty`], which lies in no pack): their
+//!   paths are listed in [`SyncPlan::empty_files`] and the caller creates them locally. Every
+//!   path in `writes`/`seeds` appears in exactly one of `fetch[*].blobs[*].paths` or
+//!   `empty_files`.
+//! - Both manifests must be [`ValidatedManifest`]s, so no unvalidated (for example tampered
+//!   local) manifest can steer writes or deletes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::limits::RANGE_MERGE_GAP_BYTES;
-use crate::model::{BlobRef, FileEntry, Manifest, Mode};
+use crate::model::{BlobRef, FileEntry, Mode, ValidatedManifest};
 use crate::path::fold_case;
 
 /// What the caller found on disk for one path.
@@ -52,18 +58,22 @@ pub struct FetchRange {
 }
 
 impl FetchRange {
-    /// Bytes to download (`end - start`).
+    /// Bytes to download (`end - start`; 0 for a malformed range with `end < start`).
     pub fn len(&self) -> u64 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.end == self.start
+        self.end <= self.start
     }
 
-    /// HTTP `Range` header value for this range.
-    pub fn http_range(&self) -> String {
-        format!("bytes={}-{}", self.start, self.end.saturating_sub(1))
+    /// HTTP `Range` header value (`bytes=start-(end-1)`), or `None` for an empty range, which
+    /// has no valid `Range` form. [`plan`] never produces empty ranges.
+    pub fn http_range(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(format!("bytes={}-{}", self.start, self.end - 1))
     }
 }
 
@@ -78,6 +88,9 @@ pub struct SyncPlan {
     pub seeds: Vec<FileEntry>,
     /// Paths from the old manifest to delete, by path.
     pub deletes: Vec<String>,
+    /// Size-0 paths from `writes` and `seeds`, sorted: create them empty locally; they are in
+    /// no fetch range.
+    pub empty_files: Vec<String>,
     /// Paths in the new manifest that need nothing.
     pub unchanged: usize,
 }
@@ -110,8 +123,31 @@ fn matches(local: Option<&LocalFile>, size: u64, sha256: &str) -> bool {
     local.is_some_and(|local| local.size == size && local.sha256 == sha256)
 }
 
-/// Builds the plan. Pure: no I/O. Manifests must already have passed `Manifest::validate`.
-pub fn plan(local: &LocalState, old: Option<&Manifest>, new: &Manifest) -> SyncPlan {
+/// Builds the plan. Pure: no I/O. Both manifests are [`ValidatedManifest`]s, so their paths,
+/// blob references and empty-file encoding are known to be valid.
+///
+/// Validated manifests (from `decode_manifest` or `ValidatedManifest::new`) are accepted:
+///
+/// ```
+/// use pack_core::{plan, LocalState, ValidatedManifest};
+/// fn sync(local: &LocalState, installed: &ValidatedManifest, new: &ValidatedManifest) {
+///     let _ = plan(local, Some(installed), new);
+/// }
+/// ```
+///
+/// An unvalidated [`Manifest`](crate::Manifest) is rejected at compile time:
+///
+/// ```compile_fail
+/// use pack_core::{plan, LocalState, Manifest};
+/// fn sync(local: &LocalState, installed: &Manifest, new: &Manifest) {
+///     let _ = plan(local, Some(installed), new);
+/// }
+/// ```
+pub fn plan(
+    local: &LocalState,
+    old: Option<&ValidatedManifest>,
+    new: &ValidatedManifest,
+) -> SyncPlan {
     let mut result = SyncPlan::default();
     for file in &new.files {
         let on_disk = local.get(&file.path);
@@ -144,7 +180,14 @@ pub fn plan(local: &LocalState, old: Option<&Manifest>, new: &Manifest) -> SyncP
         result.deletes.dedup();
     }
 
-    result.fetch = merge_ranges(result.writes.iter().chain(&result.seeds));
+    let (empty, fetched): (Vec<&FileEntry>, Vec<&FileEntry>) = result
+        .writes
+        .iter()
+        .chain(&result.seeds)
+        .partition(|file| file.size == 0);
+    result.empty_files = empty.into_iter().map(|file| file.path.clone()).collect();
+    result.empty_files.sort();
+    result.fetch = merge_ranges(fetched.into_iter());
     result
 }
 
@@ -152,6 +195,10 @@ fn merge_ranges<'a>(files: impl Iterator<Item = &'a FileEntry>) -> Vec<FetchRang
     // Deduplicate by content hash: one download serves every path with that content.
     let mut by_hash: BTreeMap<&str, BlobFetch> = BTreeMap::new();
     for file in files {
+        // Defensive: validation guarantees size 0 <=> the empty blob; never fetch 0 bytes.
+        if file.size == 0 || file.blob.length == 0 {
+            continue;
+        }
         by_hash
             .entry(&file.sha256)
             .or_insert_with(|| BlobFetch {
@@ -205,7 +252,7 @@ mod tests {
     use super::*;
     use crate::codec::{PackReader, PackWriter};
     use crate::hash::sha256_hex;
-    use crate::model::{Codec, PackRef};
+    use crate::model::{Codec, Manifest, PackRef};
 
     const MIB: u64 = 1024 * 1024;
 
@@ -228,9 +275,9 @@ mod tests {
         }
     }
 
-    fn manifest(release: &str, files: Vec<FileEntry>) -> Manifest {
+    fn manifest(release: &str, files: Vec<FileEntry>) -> ValidatedManifest {
         let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
-        for file in &files {
+        for file in files.iter().filter(|file| file.size > 0) {
             let size = sizes.entry(file.blob.pack.clone()).or_default();
             *size = (*size).max(file.blob.end());
         }
@@ -243,8 +290,7 @@ mod tests {
                 .map(|(id, size)| PackRef { id, size })
                 .collect(),
         };
-        manifest.validate().unwrap();
-        manifest
+        ValidatedManifest::new(manifest).unwrap()
     }
 
     fn local(entries: &[(&str, &str)]) -> LocalState {
@@ -293,7 +339,7 @@ mod tests {
         assert_eq!((plan.fetch[0].start, plan.fetch[0].end), (0, 6));
         assert_eq!(plan.download_bytes(), 6);
         assert_eq!(plan.write_bytes(), 6);
-        assert_eq!(plan.fetch[0].http_range(), "bytes=0-5");
+        assert_eq!(plan.fetch[0].http_range().as_deref(), Some("bytes=0-5"));
     }
 
     #[test]
@@ -501,6 +547,145 @@ mod tests {
         assert!(plan.deletes.is_empty());
     }
 
+    fn empty(path: &str, mode: Mode) -> FileEntry {
+        FileEntry {
+            path: format!("mods/13thPandemic/{path}"),
+            size: 0,
+            sha256: sha256_hex(b""),
+            mode,
+            blob: BlobRef::empty(),
+        }
+    }
+
+    /// Every write/seed path is covered by exactly one fetch blob or by `empty_files`.
+    fn assert_coverage(plan: &SyncPlan) {
+        let mut covered: Vec<&str> = plan
+            .fetch
+            .iter()
+            .flat_map(|range| &range.blobs)
+            .flat_map(|blob| &blob.paths)
+            .chain(&plan.empty_files)
+            .map(String::as_str)
+            .collect();
+        covered.sort_unstable();
+        let mut wanted: Vec<&str> = plan
+            .writes
+            .iter()
+            .chain(&plan.seeds)
+            .map(|file| file.path.as_str())
+            .collect();
+        wanted.sort_unstable();
+        assert_eq!(covered, wanted);
+        for range in &plan.fetch {
+            assert!(!range.is_empty());
+            assert!(range.http_range().is_some());
+            assert!(range.blobs.iter().all(|blob| blob.size > 0));
+        }
+    }
+
+    #[test]
+    fn empty_file_at_offset_zero_is_not_fetched() {
+        // The empty file sorts first and the only other blob starts at offset 0.
+        let new = manifest(
+            "r1",
+            vec![
+                empty("a-empty", Mode::Managed),
+                file("b", "bbb", Mode::Managed, 1, 0),
+            ],
+        );
+        let plan = plan(&local(&[("b", "bbb")]), None, &new);
+        assert!(plan.fetch.is_empty());
+        assert_eq!(short(&plan.empty_files), ["a-empty"]);
+        assert_eq!(paths(&plan.writes), ["a-empty"]);
+        assert_eq!(plan.download_bytes(), 0);
+        assert!(!plan.is_noop());
+        assert_coverage(&plan);
+    }
+
+    #[test]
+    fn empty_file_after_other_blobs_is_not_fetched() {
+        let new = manifest(
+            "r1",
+            vec![
+                file("a", "aaa", Mode::Managed, 1, 0),
+                file("b", "bbbb", Mode::Managed, 1, 3),
+                empty("c-empty", Mode::Managed),
+                empty("Zomboid/seed-empty", Mode::Seed),
+            ],
+        );
+        // Only the empty files are missing: nothing to download.
+        let state = local(&[("a", "aaa"), ("b", "bbbb")]);
+        let only_empty = plan(&state, None, &new);
+        assert!(only_empty.fetch.is_empty());
+        assert_eq!(
+            short(&only_empty.empty_files),
+            ["Zomboid/seed-empty", "c-empty"]
+        );
+        assert_eq!(paths(&only_empty.seeds), ["Zomboid/seed-empty"]);
+        assert_coverage(&only_empty);
+
+        // Fresh install: one range for the real blobs, empty files outside it.
+        let fresh = plan(&LocalState::new(), None, &new);
+        assert_eq!(fresh.fetch.len(), 1);
+        assert_eq!((fresh.fetch[0].start, fresh.fetch[0].end), (0, 7));
+        assert_eq!(fresh.empty_files.len(), 2);
+        assert_coverage(&fresh);
+
+        // An existing empty file is up to date; a non-empty local file at that path is
+        // rewritten (managed) or kept (seed).
+        let mut state = local(&[("a", "aaa"), ("b", "bbbb"), ("c-empty", "")]);
+        state.extend(local(&[("Zomboid/seed-empty", "player")]));
+        assert!(plan(&state, Some(&new), &new).is_noop());
+        let state = local(&[("a", "aaa"), ("b", "bbbb"), ("c-empty", "junk")]);
+        let repair = plan(&state, None, &new);
+        assert_eq!(
+            short(&repair.empty_files),
+            ["Zomboid/seed-empty", "c-empty"]
+        );
+        assert!(repair.fetch.is_empty());
+    }
+
+    #[test]
+    fn manifest_of_only_empty_files_needs_no_packs_or_fetches() {
+        let new = manifest(
+            "r1",
+            vec![empty("x", Mode::Managed), empty("y/z", Mode::Seed)],
+        );
+        assert!(new.packs.is_empty());
+        let plan = plan(&LocalState::new(), None, &new);
+        assert!(plan.fetch.is_empty());
+        assert_eq!(short(&plan.empty_files), ["x", "y/z"]);
+        assert_eq!(plan.write_bytes(), 0);
+        assert_coverage(&plan);
+        // Deleting an unmodified empty managed file works like any other.
+        let next = manifest("r2", vec![empty("y/z", Mode::Seed)]);
+        let state = local(&[("x", ""), ("y/z", "")]);
+        assert_eq!(
+            short(&super::plan(&state, Some(&new), &next).deletes),
+            ["x"]
+        );
+    }
+
+    #[test]
+    fn fetch_range_len_and_http_range_refuse_malformed_ranges() {
+        let mut range = FetchRange {
+            pack: pack(1),
+            start: 23,
+            end: 23,
+            blobs: Vec::new(),
+        };
+        assert_eq!(range.len(), 0);
+        assert!(range.is_empty());
+        assert_eq!(range.http_range(), None);
+        range.end = 10;
+        assert_eq!(range.len(), 0);
+        assert!(range.is_empty());
+        assert_eq!(range.http_range(), None);
+        range.start = 0;
+        range.end = 1;
+        assert_eq!(range.http_range().as_deref(), Some("bytes=0-0"));
+    }
+
     #[test]
     fn plan_ranges_feed_pack_reader_end_to_end() {
         let contents: Vec<Vec<u8>> = (0..5u8)
@@ -527,7 +712,7 @@ mod tests {
                 blob: placed.blob.clone(),
             })
             .collect();
-        let new = Manifest {
+        let new = ValidatedManifest::new(Manifest {
             format: 1,
             release: "r1".to_owned(),
             files,
@@ -535,8 +720,8 @@ mod tests {
                 id: sealed.id.clone(),
                 size: sealed.bytes.len() as u64,
             }],
-        };
-        new.validate().unwrap();
+        })
+        .unwrap();
         // f0 and f3 already present.
         let mut state = LocalState::new();
         for n in [0, 3] {

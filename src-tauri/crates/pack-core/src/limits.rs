@@ -14,6 +14,9 @@ pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const MAX_CHANNEL_JSON_BYTES: u64 = 64 * 1024;
 /// Maximum length of one manifest path, in bytes.
 pub const MAX_PATH_BYTES: usize = 1024;
+/// Maximum length of one path component, in bytes (paths are ASCII, so this is the NTFS limit
+/// of 255 UTF-16 units).
+pub const MAX_COMPONENT_BYTES: usize = 255;
 /// Maximum length of a release id, in bytes.
 pub const MAX_RELEASE_ID_BYTES: usize = 128;
 /// Target pack size: the pack writer seals a pack once it reaches this size.

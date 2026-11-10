@@ -1,8 +1,11 @@
-# Workspace root (v0.5.0): the launcher package lives here; shared crates live under
-# `crates/`. One Cargo.lock and one target directory (src-tauri/target) for all members.
-# The publisher crate (`crates/pz13p-publish`) joins the members list when it is added.
+# Workspace root for the self-hosted pack work: the launcher package lives here; shared crates
+# live under `crates/`. One Cargo.lock and one target directory (src-tauri/target) for all
+# members. `default-members` lists every member so the plain `cargo test/clippy --manifest-path
+# src-tauri/Cargo.toml` gates also run pack-core. The publisher crate (`crates/pz13p-publish`)
+# joins both lists when it is added.
 [workspace]
 members = [".", "crates/pack-core"]
+default-members = [".", "crates/pack-core"]
 resolver = "2"
 
 [package]

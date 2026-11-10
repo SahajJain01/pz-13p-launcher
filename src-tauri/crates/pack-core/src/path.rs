@@ -7,11 +7,22 @@
 //! trailing dots or spaces, `:` (alternate data streams), other characters Windows forbids, or
 //! control characters. Paths across a manifest must not collide case-insensitively, and no path
 //! may be a directory prefix of another.
+//!
+//! Further hardening:
+//! - Only printable ASCII (`0x20..=0x7E`) is allowed. This keeps case folding exact (NTFS
+//!   upper-cases with its own table, so non-ASCII letters such as `ſ`/`s` can collide there
+//!   while differing under Unicode lowercase) and rules out invisible or space-like characters
+//!   (zero-width space, NBSP). The real pack has no non-ASCII names.
+//! - A component containing `~` followed by an ASCII digit (`LAUNCH~1`) is rejected: on volumes
+//!   with 8.3 short names enabled such a name can alias another directory (for example the
+//!   launcher state directory) and bypass the prefix and collision checks. A leading `~`
+//!   followed by a letter (`~BlanketObjects_Init.lua`, present in the real pack) stays valid.
+//! - Each component is at most [`MAX_COMPONENT_BYTES`] bytes (the NTFS name limit).
 
 use std::collections::BTreeMap;
 
 use crate::error::{PackError, PackResult};
-use crate::limits::MAX_PATH_BYTES;
+use crate::limits::{MAX_COMPONENT_BYTES, MAX_PATH_BYTES};
 
 /// Every manifest path starts with this exact (case-sensitive) prefix.
 pub const PACK_PREFIX: &str = "mods/13thPandemic/";
@@ -70,19 +81,43 @@ fn validate_component(path: &str, component: &str) -> PackResult<()> {
     if component.ends_with('.') || component.ends_with(' ') {
         return Err(invalid(path, "component ends with a dot or space"));
     }
+    if component.len() > MAX_COMPONENT_BYTES {
+        return Err(invalid(path, "component longer than 255 bytes"));
+    }
     if component.contains(':') {
         return Err(invalid(path, "contains ':'"));
     }
+    if !component.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(invalid(
+            path,
+            "contains a character outside printable ASCII",
+        ));
+    }
     if component
         .chars()
-        .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
     {
         return Err(invalid(path, "contains a character Windows forbids"));
+    }
+    if is_short_name_alias(component) {
+        return Err(invalid(
+            path,
+            "looks like an NTFS 8.3 short name (`~` then a digit)",
+        ));
     }
     if is_reserved_name(component) {
         return Err(invalid(path, "Windows reserved device name"));
     }
     Ok(())
+}
+
+/// True when `component` contains `~` immediately followed by an ASCII digit, the shape of an
+/// NTFS 8.3 short name (`LAUNCH~1`, `PROGRA~2.TXT`).
+pub fn is_short_name_alias(component: &str) -> bool {
+    component
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
 /// True for Windows reserved device names (`CON`, `NUL`, `COM1`, `LPT¹`, `CONIN$`, ...), case
@@ -164,7 +199,61 @@ mod tests {
         ok("mods/13thPandemic/Zomboid/console.txt");
         ok("mods/13thPandemic/Zomboid/COM10.txt");
         ok("mods/13thPandemic/Zomboid/connect.txt");
-        ok("mods/13thPandemic/Zomboid/naïve.txt");
+        ok("mods/13thPandemic/Zomboid/a~b/c~.txt");
+        ok("mods/13thPandemic/Zomboid/Lua/~BlanketObjects_Init.lua");
+        ok("mods/13thPandemic/Zomboid/~x1.lua");
+        ok("mods/13thPandemic/Zomboid/!#$%&'()+,;=@[]^_`{}~-.txt");
+        ok(&format!(
+            "mods/13thPandemic/{}",
+            "a".repeat(MAX_COMPONENT_BYTES)
+        ));
+    }
+
+    #[test]
+    fn rejects_8_3_short_name_aliases() {
+        for path in [
+            "mods/13thPandemic/LAUNCH~1/optimizations.json",
+            "mods/13thPandemic/launch~1",
+            "mods/13thPandemic/ZOMBOI~2/options.ini",
+            "mods/13thPandemic/Zomboid/PROGRA~1.TXT",
+            "mods/13thPandemic/Zomboid/~1",
+            "mods/13thPandemic/Zomboid/a~9b",
+        ] {
+            bad(path);
+        }
+        assert!(is_short_name_alias("LAUNCH~1"));
+        assert!(!is_short_name_alias("~BlanketObjects_Init.lua"));
+        assert!(!is_short_name_alias("a~"));
+    }
+
+    #[test]
+    fn rejects_non_printable_ascii() {
+        for path in [
+            "mods/13thPandemic/Zomboid/naïve.txt",
+            "mods/13thPandemic/Launcher\u{200b}/optimizations.json",
+            "mods/13thPandemic/Launcher\u{200b}",
+            "mods/13thPandemic/a\u{a0}",
+            "mods/13thPandemic/a\u{a0}b",
+            "mods/13thPandemic/CON\u{2002}.txt",
+            "mods/13thPandemic/\u{17f}.txt",
+            "mods/13thPandemic/a\u{7f}b",
+            "mods/13thPandemic/a\tb",
+            "mods/13thPandemic/Ä",
+        ] {
+            bad(path);
+        }
+    }
+
+    #[test]
+    fn rejects_overlong_components() {
+        bad(&format!(
+            "mods/13thPandemic/{}",
+            "a".repeat(MAX_COMPONENT_BYTES + 1)
+        ));
+        bad(&format!(
+            "mods/13thPandemic/{}/x",
+            "b".repeat(MAX_COMPONENT_BYTES + 1)
+        ));
     }
 
     #[test]
@@ -239,8 +328,6 @@ mod tests {
             "com9.log",
             "LPT1",
             "lpt0",
-            "COM¹",
-            "LPT³.x",
             "CONIN$",
             "conout$",
             "NUL .txt",
@@ -252,6 +339,10 @@ mod tests {
         assert!(!is_reserved_name("CONSOLE"));
         assert!(!is_reserved_name("COM"));
         assert!(!is_reserved_name("LPT10"));
+        // Superscript digits are reserved too; the ASCII rule rejects them first.
+        assert!(is_reserved_name("COM¹"));
+        assert!(is_reserved_name("LPT³.x"));
+        bad("mods/13thPandemic/COM¹");
     }
 
     #[test]
@@ -262,10 +353,6 @@ mod tests {
         ])
         .unwrap_err();
         assert!(matches!(error, PackError::PathCollision { .. }));
-        assert!(matches!(
-            check_path_set(["mods/13thPandemic/Ä", "mods/13thPandemic/ä"]),
-            Err(PackError::PathCollision { .. })
-        ));
         check_path_set(["mods/13thPandemic/a", "mods/13thPandemic/b"]).unwrap();
     }
 
