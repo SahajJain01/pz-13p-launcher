@@ -17,6 +17,14 @@ if not exist "%~dp0pz13p-publish.exe" (
   exit /b 1
 )
 "%~dp0pz13p-publish.exe" publish --config "%~dp0publish.toml"
+if errorlevel 2 (
+  echo.
+  echo THE NEW RELEASE IS LIVE, but the publisher could not finish its bookkeeping.
+  echo Players already get the new release. Read the error above, then double-click publish.bat again to tidy up.
+  echo.
+  pause
+  exit /b 2
+)
 if errorlevel 1 (
   echo.
   echo PUBLISH FAILED. Players still get the previous release; nothing they download changed.
