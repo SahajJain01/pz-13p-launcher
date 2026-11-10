@@ -25,6 +25,9 @@ mod sync;
 mod configuration_tests;
 #[cfg(test)]
 mod safety_tests;
+// Also compiled into build.rs (`#[path]`), which enforces it at build time.
+#[cfg(test)]
+mod updater_config;
 
 use cleanup::CleanupResult;
 use discovery::DetectResp;
@@ -411,9 +414,30 @@ async fn import_workshop(app_handle: tauri::AppHandle) -> CommandResult<ImportRe
     .await
 }
 
+/// Called by the frontend immediately before the launcher self-update's `install()` (which
+/// exits the process): refuses (`E_BUSY` / `E_GAME_RUNNING`) while a pack operation, a
+/// maintenance command or a Play session holds native state. See
+/// [`install::prepare_self_update`].
+#[tauri::command]
+async fn prepare_self_update(app_handle: tauri::AppHandle) -> CommandResult<()> {
+    native_task(move || {
+        Ok(install::prepare_self_update(
+            install::slot(),
+            &config_dir(&app_handle)?,
+            roots::detected_workshop().as_deref(),
+        )?)
+    })
+    .await
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // Launcher self-update: the frontend checks, downloads and installs through the JS
+        // API (`updater:default`) and relaunches with `process:allow-restart`. Endpoint and
+        // public key come from tauri.conf.json (checked against distribution.json by build.rs).
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             auto_detect,
             open_workshop,
@@ -433,7 +457,8 @@ fn main() {
             sync_pack,
             verify_pack,
             cancel_sync,
-            import_workshop
+            import_workshop,
+            prepare_self_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri app");

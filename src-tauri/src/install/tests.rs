@@ -1824,3 +1824,56 @@ fn real_data_import_then_sync() {
         started.elapsed().as_secs_f64()
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Launcher self-update probe (Task 6 review I-1)
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn prepare_self_update_allows_an_unconfigured_launcher() {
+    let env = Env::new();
+    super::prepare_self_update(&env.slot, &env.config, None).unwrap();
+    // A configured root that is missing on disk has nothing to lock and is not created.
+    let missing = env.path("roots/missing");
+    env.choose(&missing).unwrap();
+    fs::remove_dir_all(&missing).unwrap();
+    super::prepare_self_update(&env.slot, &env.config, None).unwrap();
+    assert!(!missing.exists());
+}
+
+#[test]
+fn prepare_self_update_refuses_while_native_state_is_held() {
+    let env = Env::new();
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    super::prepare_self_update(&env.slot, &env.config, None).unwrap();
+
+    // The install root's maintenance lock (a sync, verify, import or Play session lease).
+    let held = crate::lock::acquire_maintenance_lock(&install).unwrap();
+    let message = refused_ipc(super::prepare_self_update(&env.slot, &env.config, None));
+    assert!(message.starts_with("[E_BUSY] "), "{message}");
+    drop(held);
+
+    // The detected Workshop copy's lock (Apply or import hold it first).
+    let workshop = Workshop::new(&env);
+    let held = crate::lock::acquire_maintenance_lock(&workshop.root).unwrap();
+    let message = refused_ipc(super::prepare_self_update(
+        &env.slot,
+        &env.config,
+        Some(&workshop.root),
+    ));
+    assert!(message.starts_with("[E_BUSY] "), "{message}");
+    drop(held);
+    super::prepare_self_update(&env.slot, &env.config, Some(&workshop.root)).unwrap();
+
+    // A pack operation running in this launcher (before it reaches the lock).
+    let busy = env.slot.begin().unwrap();
+    let message = refused_ipc(super::prepare_self_update(&env.slot, &env.config, None));
+    assert!(message.starts_with("[E_BUSY] "), "{message}");
+    drop(busy);
+
+    // The probe released everything: the slot and both locks are free again.
+    assert!(!env.slot.is_running());
+    drop(crate::lock::acquire_maintenance_lock(&install).unwrap());
+    drop(crate::lock::acquire_maintenance_lock(&workshop.root).unwrap());
+}

@@ -2,8 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import { ActionButton } from "./components/ActionButton";
 import { FirstRunPanel } from "./components/FirstRunPanel";
+import { LauncherUpdateBanner, type LauncherUpdatePhase } from "./components/LauncherUpdateBanner";
 import { SettingsIcon } from "./components/SettingsIcon";
 import {
   SettingsPanel,
@@ -122,6 +125,24 @@ const SETTINGS_PANEL_ID = "settings-panel";
 const DATA_SUFFIX = "\\mods\\13thPandemic\\Zomboid";
 const ARCHIVE_SUFFIX = "\\mods\\13thPandemic\\Launcher.xml";
 
+// Launcher self-update (spec "Self-update"): checked once at startup, before the pack checks.
+// The check is bounded (the plugin's own timeout plus a launcher-side guard) and every failure
+// is a log line only: it never blocks the pack checks, sync or Play.
+const LAUNCHER_CHECK_TIMEOUT_MS = 10_000;
+const LAUNCHER_CHECK_TIMED_OUT = Symbol("launcher update check timed out");
+const LAUNCHER_UPDATE_BLOCKED_SESSION = "Close Project Zomboid first: the launcher restarts to update.";
+const LAUNCHER_UPDATE_BLOCKED_PACK = "Available when the modpack operation finishes.";
+
+/**
+ * The log line for a failed launcher update check. Classified without matching the plugin's
+ * error text: our own timeout, the browser's offline flag, or anything else.
+ */
+function launcherCheckFailureLog(error: unknown): string {
+  if (error === LAUNCHER_CHECK_TIMED_OUT) return "Launcher update check timed out; skipped.";
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return "Launcher update check skipped: offline.";
+  return "Launcher update check failed (skipped): " + errorMessage(error);
+}
+
 // Launcher-owned wording for a cancelled pack task (the outcome is decided by E_CANCELLED only).
 const PACK_CANCELLED_LOGS: Record<PackOperation, string> = {
   install: "Install cancelled. Files downloaded so far are kept and reused by the next Install.",
@@ -212,6 +233,9 @@ function App() {
   const [operation, setOperation] = useState<NativeOperation>(null);
   const [optimizationStatus, setOptimizationStatus] = useState<OptimizationStatus | null>(null);
   const [optimizationError, setOptimizationError] = useState<string | null>(null);
+  // A launcher update found at startup and not dismissed with Later.
+  const [launcherUpdate, setLauncherUpdate] = useState<Update | null>(null);
+  const [launcherUpdatePhase, setLauncherUpdatePhase] = useState<LauncherUpdatePhase>({ kind: "available" });
   const operationInFlight = useRef<NativeOperation>(null);
   const cancelRequested = useRef(false);
   // Progress events are applied only while a pack task's command runs; the throttle's trailing
@@ -341,7 +365,50 @@ function App() {
     }
   }, [beginOperation, endOperation, reload]);
 
-  useEffect(() => { void runRefresh(); }, [runRefresh]);
+  // Startup: the launcher update check first (spec), then the pack checks. Both run under the
+  // "refresh" operation so nothing else starts meanwhile; the check never throws.
+  const checkLauncherUpdate = useCallback(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const pending = check({ timeout: LAUNCHER_CHECK_TIMEOUT_MS });
+    try {
+      const found = await Promise.race([
+        pending,
+        new Promise<never>((_, reject) => { timer = setTimeout(() => { timedOut = true; reject(LAUNCHER_CHECK_TIMED_OUT); }, LAUNCHER_CHECK_TIMEOUT_MS); }),
+      ]);
+      if (found) {
+        addLog("Launcher update " + found.version + " is available (this is " + found.currentVersion + ").");
+        setLauncherUpdatePhase({ kind: "available" });
+        setLauncherUpdate(found);
+      } else {
+        addLog("The launcher is up to date.");
+      }
+    } catch (error) {
+      addLog(launcherCheckFailureLog(error));
+      // A check that answers after the guard gave up still holds a native resource.
+      if (timedOut) void pending.then(late => late?.close()).catch(() => undefined);
+    } finally {
+      clearTimeout(timer);
+    }
+  }, [addLog]);
+
+  // One launcher check per page load by construction (review M-8), even if a dependency of
+  // this effect ever changes identity; the pack checks still follow every run.
+  const launcherCheckStarted = useRef(false);
+  useEffect(() => {
+    void (async () => {
+      if (!beginOperation("refresh")) return;
+      try {
+        if (!launcherCheckStarted.current) {
+          launcherCheckStarted.current = true;
+          await checkLauncherUpdate();
+        }
+        await reload();
+      } finally {
+        endOperation();
+      }
+    })();
+  }, [beginOperation, checkLauncherUpdate, endOperation, reload]);
 
   useEffect(() => {
     let disposed = false;
@@ -579,6 +646,55 @@ function App() {
     if (restored && thenImport) await handleImport();
   };
 
+  // Download, ask the native side (prepare_self_update), install (on Windows the installer
+  // replaces and relaunches the launcher), then relaunch. Refused while a pack operation or a
+  // game session is active; while it runs it
+  // holds the operation lock, so no pack operation or Play can start.
+  const handleLauncherUpdate = async () => {
+    const update = launcherUpdate;
+    if (!update) return;
+    if (sessionActive) { reportError("Launcher update refused: " + LAUNCHER_UPDATE_BLOCKED_SESSION); return; }
+    if (!beginOperation("launcherUpdate")) { reportError("Launcher update refused: wait for the current operation to finish."); return; }
+    let downloaded = 0;
+    let total: number | null = null;
+    setLauncherUpdatePhase({ kind: "downloading", downloadedBytes: 0, totalBytes: null });
+    addLog("Downloading launcher update " + update.version + "…");
+    try {
+      await update.download(event => {
+        if (event.event === "Started") total = event.data.contentLength ?? null;
+        else if (event.event === "Progress") downloaded += event.data.chunkLength;
+        setLauncherUpdatePhase({ kind: "downloading", downloadedBytes: downloaded, totalBytes: total });
+      });
+      // install() exits the process at once. The checks above are this page's view only (a
+      // webview reload loses it), so the native side re-checks its own state right before:
+      // a pack operation, maintenance command or Play session refuses (review I-1).
+      try {
+        await invoke("prepare_self_update");
+      } catch (error) {
+        reportError("Launcher update refused: " + parseNativeError(error).message);
+        setLauncherUpdatePhase({ kind: "available" });
+        return;
+      }
+      setLauncherUpdatePhase({ kind: "installing" });
+      addLog("Installing launcher update " + update.version + ". The launcher restarts when it finishes.");
+      await update.install();
+      await relaunch();
+    } catch (error) {
+      reportError("Launcher update failed: " + errorMessage(error) + " The current launcher keeps working; try again later.");
+      setLauncherUpdatePhase({ kind: "available" });
+    } finally {
+      endOperation();
+    }
+  };
+
+  const handleLauncherUpdateLater = () => {
+    const update = launcherUpdate;
+    if (!update || operationInFlight.current === "launcherUpdate") return;
+    setLauncherUpdate(null);
+    addLog("Launcher update " + update.version + " postponed until the next start.");
+    void update.close().catch(() => undefined);
+  };
+
   const handlePlay = async () => {
     if (status !== "ready" || !installRoot || !launcherSettings || sessionTracking !== "ready" || !beginOperation("play")) return;
     setStatus("playing");
@@ -701,6 +817,13 @@ function App() {
         {/* At <=1200px the main panel is hidden while Settings is open, so Settings renders
             the alert instead: exactly one alert at a time. */}
         {lastError && !showSettings ? <p className="main-alert" role="alert">{lastError}</p> : null}
+        {launcherUpdate ? (
+          <LauncherUpdateBanner version={launcherUpdate.version} phase={launcherUpdatePhase}
+            blockedReason={sessionActive ? LAUNCHER_UPDATE_BLOCKED_SESSION : isPackOperation(operation) || status === "updating" ? LAUNCHER_UPDATE_BLOCKED_PACK : null}
+            busy={operation !== null}
+            onUpdate={() => { void handleLauncherUpdate(); }}
+            onLater={handleLauncherUpdateLater} />
+        ) : null}
         {/* Waiting has no operation in flight and may last indefinitely, so the button is
             natively disabled rather than announced busy forever (FF-5). */}
         {/* Busy for every operation the main panel starts, so the button stays focusable and

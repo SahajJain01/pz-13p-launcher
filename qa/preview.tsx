@@ -14,7 +14,10 @@
 //   ?state=repair            Delete Data/Everything removed modpack files: Repair (verify_pack)
 //   ?state=ready             installed and up to date
 //   &missing                 no RAM presets in Launcher.xml
-//   &fail=<command>          that command rejects (e.g. fail=sync_pack, fail=check_pack_update)
+//   &fail=<command>          that command rejects (e.g. fail=sync_pack, fail=check_pack_update,
+//                            fail=plugin:updater|check, fail=plugin:updater|install)
+//   &launcher-update         a launcher update 0.5.0 is published (banner; Update now simulates
+//                            the download and install, then reloads the page as the relaunch)
 // Errors are rejected as native does: raw strings `[E_CODE] message` (src/native-errors.ts).
 import React from "react";
 import { createRoot } from "react-dom/client";
@@ -45,6 +48,7 @@ let inProgress = state === "interrupted";
 let cancelled = false;
 const legacy = params.has("legacy") || state === "legacy-applied" || state === "apply-refused" ? LEGACY : null;
 const available = params.has("missing") ? [] : [8, 12, 16, 20, 24, 28, 32, 36, 40];
+const launcherUpdate = params.has("launcher-update");
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const installState = () => ({ installRoot, defaultInstallRoot: DEFAULT_ROOT, installedRelease: installed, inProgress, legacyWorkshopPath: legacy });
 const progress = (phase: string, doneBytes: number, totalBytes: number, doneFiles: number, totalFiles: number) =>
@@ -116,6 +120,23 @@ mockIPC(async (command, args) => {
     // Native marks the install needsRepair after a successful delete.
     case "delete_everything": applied = false; if (installed) needsRepair = true; return { removed: 4 };
     case "play": throw new Error("QA fixture: game launch disabled");
+    // tauri-plugin-updater / tauri-plugin-process (the JS API invokes these).
+    case "plugin:updater|check":
+      return launcherUpdate ? { rid: 1, currentVersion: "0.4.2", version: "0.5.0", rawJson: {} } : null;
+    case "plugin:updater|download": {
+      const channel = (args as { onEvent: { onmessage: (event: unknown) => void } }).onEvent;
+      const total = 9_800_000;
+      channel.onmessage({ event: "Started", data: { contentLength: total } });
+      for (let step = 0; step < 10; step += 1) {
+        await sleep(250);
+        channel.onmessage({ event: "Progress", data: { chunkLength: total / 10 } });
+      }
+      channel.onmessage({ event: "Finished" });
+      return 2;
+    }
+    case "prepare_self_update": return undefined;
+    case "plugin:updater|install": await sleep(1200); return undefined;
+    case "plugin:process|restart": location.reload(); return undefined;
     default: return undefined;
   }
 }, { shouldMockEvents: true });

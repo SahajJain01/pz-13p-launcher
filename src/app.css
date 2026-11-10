@@ -217,6 +217,50 @@ summary:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+.launcher-update {
+  display: grid;
+  width: 100%;
+  justify-items: center;
+  gap: var(--space-4);
+  margin-bottom: var(--space-6);
+  padding: var(--space-6);
+  border: var(--border-thin) solid var(--color-accent-translucent);
+  border-radius: var(--radius-section);
+  background: var(--color-surface-raised);
+}
+
+.launcher-update__text,
+.launcher-update__hint {
+  margin: var(--space-0);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-body);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.launcher-update__text {
+  color: var(--color-text);
+  font-weight: var(--weight-label);
+}
+
+.launcher-update__hint {
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.launcher-update__bar {
+  width: 100%;
+  height: var(--space-5);
+  accent-color: var(--color-accent);
+}
+
+.launcher-update__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-4);
+}
+
 .first-run {
   display: grid;
   width: 100%;

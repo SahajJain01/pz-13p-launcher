@@ -14,6 +14,7 @@ pub(crate) mod root;
 mod tests;
 
 use std::{
+    fs,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -310,6 +311,61 @@ pub(crate) fn run_import(
         )),
         other => other,
     }
+}
+
+/// `prepare_self_update` (Task 6 review I-1): the native refusal the frontend asks for
+/// immediately before the launcher self-update's `install()`, which exits the process at
+/// once. The UI's own guard is lost on a webview reload, so this re-checks the native state:
+///
+/// - a pack operation running in this launcher (the [`OperationSlot`]): `E_BUSY`;
+/// - the maintenance locks, in the usual order (detected Steam Workshop copy, then the
+///   configured install root): held by a sync, verify, import, Apply, maintenance command or
+///   a Play session lease (in this or another launcher) gives `E_BUSY`; acquiring either
+///   refuses with `E_GAME_RUNNING` while Project Zomboid runs;
+/// - with no lock to take (no configured root on disk, no usable Workshop copy), Project
+///   Zomboid running still refuses with `E_GAME_RUNNING`.
+///
+/// Everything is released before returning, so the probe never blocks the install itself.
+/// A missing install root is not created (only an existing one gets its lock file, as with
+/// any other command). A Workshop copy behind a link is skipped: Apply and import refuse it,
+/// so no launcher operation can hold its lock.
+pub(crate) fn prepare_self_update(
+    slot: &OperationSlot,
+    config: &Path,
+    workshop: Option<&Path>,
+) -> BackendResult<()> {
+    let _guard = slot.begin()?;
+    let configured = settings::install_root(config)?;
+    let install_root = configured
+        .as_deref()
+        .filter(|root| fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()))
+        .map(canonical_directory)
+        .transpose()?;
+    let workshop = match workshop {
+        Some(workshop)
+            if fs::symlink_metadata(workshop).is_ok()
+                && walk_reparse_chain(workshop, reject_reparse).is_ok() =>
+        {
+            let workshop = canonical_directory(workshop)?;
+            let same_as_root = install_root.as_ref().is_some_and(|root| {
+                identities_match(&workshop.to_string_lossy(), &root.to_string_lossy())
+            });
+            (!same_as_root).then_some(workshop)
+        }
+        _ => None,
+    };
+    let workshop_lock = workshop
+        .as_deref()
+        .map(MaintenanceLock::acquire)
+        .transpose()?;
+    let install_lock = install_root
+        .as_deref()
+        .map(MaintenanceLock::acquire)
+        .transpose()?;
+    if workshop_lock.is_none() && install_lock.is_none() {
+        crate::lock::ensure_project_zomboid_not_running()?;
+    }
+    Ok(())
 }
 
 /// Review N-2: the Steam Workshop copy is reached through a symbolic link or junction (a

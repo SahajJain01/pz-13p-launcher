@@ -1,26 +1,37 @@
+// The updater/distribution consistency rules, shared with the unit tests in the crate.
+#[path = "src/updater_config.rs"]
+mod updater_config;
+
 fn main() {
-    warn_on_plain_http_release();
+    check_updater_config();
     tauri_build::build()
 }
 
-/// A release binary refuses a plain `http://` pack base URL at runtime (`distribution.rs`);
-/// flag it at build time too, so a staging `distribution.json` is noticed before shipping.
-fn warn_on_plain_http_release() {
+/// `plugins.updater.endpoints` in tauri.conf.json must be exactly
+/// `<distribution.json base_url>/launcher/latest.json`, and https (plain http only to a
+/// loopback host in a debug build). A failure stops the build:
+/// - a mismatched host would update the launcher from somewhere other than the pack;
+/// - in a release build the updater plugin refuses a non-https endpoint when it parses its
+///   configuration, so the launcher would not start, and a release launcher also refuses a
+///   plain-http pack base URL (`distribution.rs`).
+///
+/// Staging builds against the local loopback server are debug builds
+/// (`bun run tauri build --debug`); release builds need production https values.
+fn check_updater_config() {
     println!("cargo:rerun-if-changed=distribution.json");
-    if std::env::var("PROFILE").as_deref() != Ok("release") {
-        return;
-    }
-    let Ok(text) = std::fs::read_to_string("distribution.json") else {
-        return;
+    println!("cargo:rerun-if-changed=tauri.conf.json");
+    println!("cargo:rerun-if-changed=src/updater_config.rs");
+    // The plugin refuses non-https endpoints under `not(debug_assertions)`, so key on the
+    // same condition (not the profile name: a custom profile may turn assertions off).
+    let debug_build = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
+    let read = |path: &str| {
+        std::fs::read_to_string(path).unwrap_or_else(|error| panic!("cannot read {path}: {error}"))
     };
-    let plain_http = text
-        .split("\"base_url\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').nth(1))
-        .is_some_and(|url| url.to_ascii_lowercase().starts_with("http://"));
-    if plain_http {
-        println!(
-            "cargo:warning=distribution.json base_url uses plain http://; this release build will refuse to sync until it is https://"
-        );
+    if let Err(error) = updater_config::check(
+        &read("tauri.conf.json"),
+        &read("distribution.json"),
+        debug_build,
+    ) {
+        panic!("updater configuration: {error}");
     }
 }

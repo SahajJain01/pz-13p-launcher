@@ -65,7 +65,8 @@ enum Command {
     },
     /// Publish a launcher installer (Tauri NSIS *-setup.exe + .sig) for self-update.
     Launcher {
-        /// Folder with the *-setup.exe and its .sig (target/release/bundle/nsis).
+        /// Folder with the *-setup.exe and its .sig (target/release/bundle/nsis, or
+        /// target/debug/bundle/nsis for a `tauri build --debug` staging build).
         #[arg(long)]
         bundle: PathBuf,
         #[arg(long)]
