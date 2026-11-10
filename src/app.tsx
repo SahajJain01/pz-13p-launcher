@@ -11,41 +11,69 @@ import {
 } from "./components/SettingsPanel";
 import "./app.css";
 
-type Status = "not_found" | "ready" | "playing";
+// "waiting": native emitted pz-session-ended {found:false} but keeps the session lease
+// (a late game start stays protected), so nothing may run until the real found:true end.
+type Status = "not_found" | "ready" | "playing" | "waiting";
 type DetectionResult = { readonly steam_root: string; readonly workshop_path: string };
+// Mirrors native `ApplyResult`: `already`/`applied` are always serialized; the counts are
+// omitted (`skip_serializing_if`) when there are none to report.
 type ApplyResult = {
-  readonly already?: boolean;
+  readonly already: boolean;
+  readonly applied: boolean;
   readonly copied?: number;
   readonly replaced?: number;
   readonly source: string;
   readonly dest: string;
 };
 type DeleteResult = { readonly removed: number };
+type SessionEndedPayload = { readonly cachedir?: string; readonly found?: boolean };
+type MessageKey = Status | "settings_unavailable" | "session_tracking_unavailable";
 
-const USER_MESSAGES: Record<Status, string> = {
+const USER_MESSAGES: Record<MessageKey, string> = {
   not_found: "Mod not found. Click Download to open the Steam Workshop page and subscribe. Once the mod finishes downloading in Steam, click Refresh.",
   ready: "Ready to play! Click Play to start Project Zomboid with the modpack and join the server.",
   playing: "Game is running. Please wait until the session ends.",
+  waiting: "Project Zomboid was not detected yet. If it is still starting (for example, a Steam update), keep waiting: the launcher unlocks when the game exits. If the game will not start, fully exit Steam, then close and reopen the launcher to clear this.",
+  settings_unavailable: "Launcher settings could not be loaded. Open Settings and Refresh.",
+  session_tracking_unavailable: "Session tracking is unavailable, so Play is disabled. Close and reopen the launcher.",
 };
 const MAIN_LABELS: Record<Status, string> = {
   not_found: "Download",
   ready: "Play",
   playing: "Playing...",
+  waiting: "Waiting for game...",
 };
 const APPID = "108600";
 const WORKSHOP_ID = "3487726294";
 const SETTINGS_PANEL_ID = "settings-panel";
+// Display-only copies of the native pack layout (`PackRoot`); `open_path` canonicalizes.
+const DATA_SUFFIX = "\\mods\\13thPandemic\\Zomboid";
+const ARCHIVE_SUFFIX = "\\mods\\13thPandemic\\Launcher.xml";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+function packPath(workshopPath: string, suffix: string): string {
+  return workshopPath ? workshopPath.replace(/[\\/]+$/, "") + suffix : "";
+}
+
+function messageKey(status: Status, launcherSettings: LauncherSettings | null, sessionTracking: SessionTracking): MessageKey {
+  if (status !== "ready") return status;
+  if (sessionTracking === "failed") return "session_tracking_unavailable";
+  return launcherSettings ? "ready" : "settings_unavailable";
+}
+
+type SessionTracking = "pending" | "ready" | "failed";
 
 function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [workshopPath, setWorkshopPath] = useState("");
   const [dataPath, setDataPath] = useState("");
   const [gamePath, setGamePath] = useState("");
-  const [log, setLog] = useState("");
+  const [log, setLog] = useState<readonly string[]>([]);
+  const [lastError, setLastError] = useState<string | null>(null);
+  const [sessionTracking, setSessionTracking] = useState<SessionTracking>("pending");
   const [status, setStatus] = useState<Status>("not_found");
   const [operation, setOperation] = useState<NativeOperation>(null);
   const [optimizationStatus, setOptimizationStatus] = useState<OptimizationStatus | null>(null);
@@ -59,13 +87,18 @@ function App() {
     if (operationInFlight.current !== null) return false;
     operationInFlight.current = next;
     setOperation(next);
+    setLastError(null);
     return true;
   }, []);
   const endOperation = useCallback(() => { operationInFlight.current = null; setOperation(null); }, []);
 
   const addLog = useCallback((entry: string) => {
-    setLog(previous => previous + "[" + new Date().toLocaleTimeString() + "] " + entry + "\n");
+    setLog(previous => [...previous, "[" + new Date().toLocaleTimeString() + "] " + entry]);
   }, []);
+  const reportError = useCallback((entry: string) => {
+    addLog(entry);
+    setLastError(entry);
+  }, [addLog]);
 
   const refreshOptimizationStatus = useCallback(async (path: string) => {
     try {
@@ -90,9 +123,7 @@ function App() {
     setSaveOutcome("idle");
     try {
       const result = await invoke<DetectionResult>("auto_detect", { workshopId: WORKSHOP_ID });
-      const nextDataPath = result.workshop_path
-        ? result.workshop_path + "\\mods\\13thPandemic\\Zomboid"
-        : "";
+      const nextDataPath = packPath(result.workshop_path, DATA_SUFFIX);
       setWorkshopPath(result.workshop_path);
       setDataPath(nextDataPath);
       setStatus(result.workshop_path ? "ready" : "not_found");
@@ -108,11 +139,11 @@ function App() {
       if (result.workshop_path) await refreshOptimizationStatus(result.workshop_path);
       else { setOptimizationStatus(null); setOptimizationError(null); setLauncherSettings(null); }
     } catch (error) {
-      addLog("Auto-detect error: " + errorMessage(error));
+      reportError("Auto-detect error: " + errorMessage(error));
     } finally {
       endOperation();
     }
-  }, [addLog, refreshOptimizationStatus, beginOperation, endOperation]);
+  }, [addLog, reportError, refreshOptimizationStatus, beginOperation, endOperation]);
 
   useEffect(() => { void runAutoDetect(); }, [runAutoDetect]);
 
@@ -128,23 +159,32 @@ function App() {
       else unlistenFns.push(unlisten);
     });
     const attach = async () => {
+      // `Promise.resolve().then` turns a synchronous throw from `listen` into a rejection.
       const launchedRegistration = register(Promise.resolve().then(() => listen<{ cachedir?: string }>("pz-session-launched", event => {
         addLog("Game launch initiated (cachedir: " + (event.payload?.cachedir ?? "(unknown)") + ")");
       })));
-      const endedRegistration = register(Promise.resolve().then(() => listen<{ cachedir?: string; found?: boolean }>("pz-session-ended", event => {
+      const endedRegistration = register(Promise.resolve().then(() => listen<SessionEndedPayload>("pz-session-ended", event => {
         const info = event.payload?.cachedir ?? "(unknown)";
-        addLog(event.payload?.found === false
-          ? "Game session ended (process not detected). Cachedir: " + info
-          : "Game session ended. Cachedir: " + info);
-        setStatus(previous => previous === "playing" ? "ready" : previous);
+        if (event.payload?.found === false) {
+          // Native keeps the session lease after this fallback (FE-1/NS-3): wait for the
+          // real found:true end instead of claiming "Ready".
+          addLog("Game session ended (process not detected). Cachedir: " + info);
+          setStatus(previous => previous === "playing" ? "waiting" : previous);
+        } else {
+          addLog("Game session ended. Cachedir: " + info);
+          setStatus(previous => previous === "playing" || previous === "waiting" ? "ready" : previous);
+        }
         if (operationInFlight.current === "play") endOperation();
       })));
       try {
         await Promise.all([launchedRegistration, endedRegistration]);
+        if (!disposed) setSessionTracking("ready");
       } catch (error) {
         registrationFailed = true;
         cleanup();
-        addLog("Failed to bind session listeners: " + errorMessage(error));
+        if (disposed) return;
+        setSessionTracking("failed");
+        reportError("Failed to bind session listeners: " + errorMessage(error) + ". Session tracking is unavailable; restart the launcher.");
         setStatus(previous => previous === "playing" ? "ready" : previous);
         if (operationInFlight.current === "play") endOperation();
       }
@@ -154,43 +194,46 @@ function App() {
       disposed = true;
       cleanup();
     };
-  }, [addLog, endOperation]);
+  }, [addLog, endOperation, reportError]);
 
   const handleMainButton = async () => {
     if (status === "not_found") {
-      if (!beginOperation("refresh")) return;
+      if (!beginOperation("openWorkshop")) return;
       try {
         await invoke("open_workshop", { workshopId: WORKSHOP_ID });
         addLog("Opened Workshop page in Steam. Subscribe to the mod, then click Refresh after download completes.");
       } catch (error) {
-        addLog("Failed to open Workshop: " + errorMessage(error));
+        reportError("Failed to open Workshop: " + errorMessage(error));
       } finally {
         endOperation();
       }
       return;
     }
-    if (status !== "ready" || !launcherSettings || !beginOperation("play")) return;
+    if (status !== "ready" || !launcherSettings || sessionTracking !== "ready" || !beginOperation("play")) return;
     setStatus("playing");
     try {
       addLog("Launching with cachedir: " + (dataPath || "(auto)"));
       await invoke("play", { appid: APPID, workshopId: WORKSHOP_ID, workshopPath });
-      addLog("Launch command sent. Waiting for Project Zomboid to exit...");
+      // pz-session-ended travels on its own channel and may beat this reply (FE-13).
+      if (operationInFlight.current === "play") addLog("Launch command sent. Waiting for Project Zomboid to exit...");
     } catch (error) {
-      addLog("Play error: " + errorMessage(error));
+      reportError("Play error: " + errorMessage(error));
       setStatus("ready");
       endOperation();
     }
   };
 
+  const sessionActive = status === "playing" || status === "waiting";
+
   const handleApply = async () => {
-    if (status === "playing" || !launcherSettings?.allocationGb || !beginOperation("apply")) return;
+    if (sessionActive || !launcherSettings?.allocationGb || !beginOperation("apply")) return;
     try {
       const result = await invoke<ApplyResult>("apply_optimizations", { workshopPath });
       if (result.already) addLog("Optimization already applied; no files changed.");
       else addLog("Optimization applied. Copied " + (result.copied ?? 0) + ", replaced " + (result.replaced ?? 0) + ".");
       await refreshOptimizationStatus(workshopPath);
     } catch (error) {
-      addLog("Apply Optimization failed: " + errorMessage(error));
+      reportError("Apply Optimization failed: " + errorMessage(error));
       await refreshOptimizationStatus(workshopPath);
     } finally {
       endOperation();
@@ -199,7 +242,7 @@ function App() {
 
   const handleDelete = async (kind: "data" | "everything") => {
     const label = kind === "data" ? "Delete Data" : "Delete Everything";
-    if (status === "playing" || !beginOperation(kind === "data" ? "deleteData" : "deleteEverything")) return;
+    if (sessionActive || !beginOperation(kind === "data" ? "deleteData" : "deleteEverything")) return;
     try {
       const command = kind === "data" ? "delete_data" : "delete_everything";
       const result = await invoke<DeleteResult>(command, { workshopPath });
@@ -208,16 +251,20 @@ function App() {
         : label + " completed. Removed " + result.removed + " items.");
       await refreshOptimizationStatus(workshopPath);
     } catch (error) {
-      addLog(label + " failed: " + errorMessage(error));
+      reportError(label + " failed: " + errorMessage(error));
+      // A failure may follow partial mutation (FE-6); cancellation mutates nothing, so the
+      // refresh is harmless there. Still inside the operation lock.
+      await refreshOptimizationStatus(workshopPath);
     } finally {
       endOperation();
     }
   };
 
   const handleSettingsChange = async (next: LauncherSettings) => {
-    if (status === "playing" || !beginOperation("saveSettings")) return;
+    if (sessionActive || !beginOperation("saveSettings")) return;
     try {
-      const saved = await invoke<LauncherSettings>("set_launcher_settings", { workshopPath, ...next });
+      // Explicit fields only: never forward extra keys from a native-sourced object (FE-9).
+      const saved = await invoke<LauncherSettings>("set_launcher_settings", { workshopPath, useAgent: next.useAgent, allocationGb: next.allocationGb });
       setLauncherSettings(saved);
       setSaveOutcome("saved");
       addLog("Launcher settings saved.");
@@ -228,13 +275,18 @@ function App() {
     } finally { endOperation(); }
   };
 
-  const disabled = operation !== null || status === "playing" || (status === "ready" && !launcherSettings);
+  const playUnavailable = status === "ready" && (!launcherSettings || sessionTracking !== "ready");
+  const disabled = operation !== null || sessionActive || playUnavailable;
+  const closeSettings = () => { setShowSettings(false); settingsToggleRef.current?.focus(); };
   return (
     <main className={"app-container" + (showSettings ? " app-container--settings-open" : "")}>
       <section className="main-panel" aria-labelledby="launcher-title">
         <h1 className="title" id="launcher-title">PZ 13th Pandemic</h1>
-        <p className="message">{USER_MESSAGES[status]}</p>
-        <ActionButton variant="primary" size="main" busy={operation === "play" || operation === "refresh"} disabled={disabled} onClick={handleMainButton}>
+        <p className="message" aria-live="polite">{USER_MESSAGES[messageKey(status, launcherSettings, sessionTracking)]}</p>
+        {lastError ? <p className="main-alert" role="alert">{lastError}</p> : null}
+        <ActionButton variant="primary" size="main"
+          busy={operation === "play" || operation === "refresh" || operation === "openWorkshop" || status === "waiting"}
+          disabled={disabled} onClick={handleMainButton}>
           {MAIN_LABELS[status]}
         </ActionButton>
         {status === "not_found" ? (
@@ -242,16 +294,30 @@ function App() {
         ) : null}
       </section>
 
+      <div className="settings-toggle-wrapper">
+        <button ref={settingsToggleRef}
+          type="button"
+          onClick={() => setShowSettings(value => !value)}
+          className={"settings-toggle" + (showSettings ? " active" : "")}
+          title={showSettings ? "Hide Settings & Console" : "Show Settings & Console"}
+          aria-label={showSettings ? "Hide Settings & Console" : "Show Settings & Console"}
+          aria-expanded={showSettings}
+          aria-controls={showSettings ? SETTINGS_PANEL_ID : undefined}
+        >
+          <SettingsIcon aria-hidden="true" />
+        </button>
+      </div>
+
       {showSettings ? (
         <div id={SETTINGS_PANEL_ID} className="settings-panel-region">
           <SettingsPanel
-            archivePath={workshopPath ? workshopPath + "\\mods\\13thPandemic\\Launcher.xml" : ""}
+            archivePath={packPath(workshopPath, ARCHIVE_SUFFIX)}
             optimizationError={optimizationError}
             dataPath={dataPath}
             gamePath={gamePath}
             log={log}
             onApply={handleApply}
-            onClose={() => { setShowSettings(false); settingsToggleRef.current?.focus(); }}
+            onClose={closeSettings}
             onDeleteData={() => { void handleDelete("data"); }}
             onDeleteEverything={() => { void handleDelete("everything"); }}
             onOpenPath={path => { if (path) void invoke("open_path", { path }).catch(error => addLog("Open folder failed: " + errorMessage(error))); }}
@@ -261,26 +327,11 @@ function App() {
             saveOutcome={saveOutcome}
             onSettingsChange={next => { void handleSettingsChange(next); }}
             onRefresh={() => { void runAutoDetect(); }}
-            isPlaying={status === "playing"}
+            isPlaying={sessionActive}
             workshopDetected={workshopPath.length > 0}
           />
         </div>
       ) : null}
-
-      <div className="settings-toggle-wrapper">
-        <button ref={settingsToggleRef}
-          type="button"
-          onClick={() => setShowSettings(value => !value)}
-          className={"settings-toggle" + (showSettings ? " active" : "")}
-          title={showSettings ? "Hide Settings & Console" : "Show Settings & Console"}
-          aria-label={showSettings ? "Hide Settings & Console" : "Show Settings & Console"}
-          aria-pressed={showSettings}
-          aria-expanded={showSettings}
-          aria-controls={SETTINGS_PANEL_ID}
-        >
-          <SettingsIcon aria-hidden="true" />
-        </button>
-      </div>
     </main>
   );
 }

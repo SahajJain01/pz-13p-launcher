@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import App from "./app";
@@ -48,6 +49,18 @@ describe("App", () => {
         default: return Promise.resolve(undefined);
       }
     });
+  }
+
+  // Busy buttons stay natively enabled so keyboard focus survives (FE-5); they are
+  // announced unavailable through aria-disabled and ignore clicks.
+  function expectBusyLocked(button: HTMLElement): void {
+    expect(button).toHaveAttribute("aria-busy", "true");
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toBeEnabled();
+  }
+
+  function logText(): string {
+    return screen.getByRole("log").textContent ?? "";
   }
 
   async function openSettings(): Promise<void> {
@@ -249,8 +262,7 @@ describe("App", () => {
     expect(await screen.findByText(/Mod not found/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     const refresh = await screen.findByRole("button", { name: "Refresh" });
-    expect(refresh).toHaveAttribute("aria-busy", "true");
-    expect(refresh).toBeDisabled();
+    expectBusyLocked(refresh);
     finishRefresh?.({ steam_root: "", workshop_path: "" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
   });
@@ -269,8 +281,7 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     const playing = await screen.findByRole("button", { name: "Playing..." });
-    expect(playing).toHaveAttribute("aria-busy", "true");
-    expect(playing).toBeDisabled();
+    expectBusyLocked(playing);
     rejectPlay?.(new Error("launch failed"));
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
   });
@@ -324,8 +335,9 @@ describe("App", () => {
       return Promise.resolve(undefined);
     });
     render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: "Play" }));
-    expect(await screen.findByRole("button", { name: "Playing..." })).toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expectBusyLocked(await screen.findByRole("button", { name: "Playing..." }));
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
     await screen.findByRole("heading", { name: "Settings & Console" });
 
@@ -358,7 +370,7 @@ describe("App", () => {
           dataPath="C:\\Data"
           gamePath="C:\\ProjectZomboid"
           isPlaying
-          log=""
+          log={[]}
           onApply={() => {}}
           onClose={() => {}}
           onDeleteData={() => {}}
@@ -427,13 +439,15 @@ describe("App", () => {
     mockReadyDetection();
     render(<App />);
     const toggle = await screen.findByTitle("Show Settings & Console");
-    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    // FE-8: a disclosure uses aria-expanded only, and never points aria-controls at a
+    // panel that is not rendered.
+    expect(toggle).not.toHaveAttribute("aria-pressed");
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle).toHaveAttribute("aria-controls", "settings-panel");
+    expect(toggle).not.toHaveAttribute("aria-controls");
     fireEvent.click(toggle);
 
     const panel = await screen.findByRole("complementary");
-    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(toggle).not.toHaveAttribute("aria-pressed");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(toggle).toHaveAttribute("aria-controls", "settings-panel");
     expect(document.getElementById("settings-panel")).toContainElement(panel);
@@ -466,7 +480,6 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeEnabled();
     expect(screen.getByText("Primitive showcase")).toBeInTheDocument();
-    console.info("MANUAL_QA visible=[Data Folder,Game Folder,Optimization,Apply Optimization,Cleaning,Delete Data,Delete Everything] absent=[Restore Original Files,Steam Root,Workshop Parent]");
   });
 
   it("showcases primary main and accessible busy action states in development", async () => {
@@ -478,8 +491,7 @@ describe("App", () => {
     const busy = screen.getByRole("button", { name: "Busy…" });
     expect(primary).toHaveClass("action-button--primary", "action-button--main");
     expect(busy).toHaveClass("action-button--busy");
-    expect(busy).toHaveAttribute("aria-busy", "true");
-    expect(busy).toBeDisabled();
+    expectBusyLocked(busy);
   });
 
   it("contains synchronous throws and rejected promises from dev-tool adapters", async () => {
@@ -531,7 +543,6 @@ describe("App", () => {
     expect(screen.getByText("Destination changed · 3 files")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "Restore Original Files" })).not.toBeInTheDocument();
-    console.info("MANUAL_QA destination_changed=Destination changed · 3 files apply=enabled restore=automatic-with-delete-everything");
   });
 
   it("applies optimization with exact IPC and refreshes status after success", async () => {
@@ -552,7 +563,6 @@ describe("App", () => {
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("apply_optimizations", { workshopPath: detectedPaths.workshop_path }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path }));
     expect(await screen.findByText(/Copied 3, replaced 2/i)).toBeInTheDocument();
-    console.info("MANUAL_QA ipc=apply_optimizations payload={workshopPath:C:\\Steam\\workshop\\3487726294} refresh=get_optimization_status");
   });
 
   it.each([
@@ -577,7 +587,6 @@ describe("App", () => {
         ? `${label} completed. Removed ${result.removed} items. Optimization-owned Game files were restored automatically.`
         : `${label} completed. Removed ${result.removed} items.`,
     ));
-    console.info(`MANUAL_QA native_confirm=confirm ipc=${command} payload={workshopPath:C:\\Steam\\workshop\\3487726294}`);
   });
 
   it("surfaces native destructive cancellation without optimistic success", async () => {
@@ -594,7 +603,7 @@ describe("App", () => {
     invokeMock.mockClear();
 
     fireEvent.click(screen.getByRole("button", { name: "Delete Data" }));
-    expect(await screen.findByText(/Delete Data failed: Operation cancelled; no files were changed/i)).toBeInTheDocument();
+    await waitFor(() => expect(logText()).toMatch(/Delete Data failed: Operation cancelled; no files were changed/i));
     expect(invokeMock).toHaveBeenCalledWith("delete_data", { workshopPath: detectedPaths.workshop_path });
     expect(screen.queryByText(/Delete Data completed/i)).not.toBeInTheDocument();
   });
@@ -626,14 +635,11 @@ describe("App", () => {
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("delete_data", { workshopPath: detectedPaths.workshop_path }));
     expect(invokeMock).not.toHaveBeenCalledWith("delete_everything", expect.anything());
     expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Deleting Data…" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Deleting Data…" })).toHaveAttribute("aria-busy", "true");
+    expectBusyLocked(screen.getByRole("button", { name: "Deleting Data…" }));
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
-    console.info("MANUAL_QA native_confirmation_pending disabled=[Play,Deleting Data…,Delete Everything] mutation_count=1");
     resolveDelete?.({ removed: 1 });
     await waitFor(() => expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled());
     expect(invokeMock).not.toHaveBeenCalledWith("delete_everything", expect.anything());
-    console.info("MANUAL_QA native_confirmation_guard=one_mutation delete_data payload={workshopPath:C:\\Steam\\workshop\\3487726294}");
   });
 
   it("locks all native actions while an operation is active", async () => {
@@ -650,11 +656,10 @@ describe("App", () => {
     render(<App />);
     await openSettings();
     fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
-    expect(await screen.findByRole("button", { name: "Applying…" })).toBeDisabled();
+    expectBusyLocked(await screen.findByRole("button", { name: "Applying…" }));
     expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Delete Data" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
-    console.info("MANUAL_QA disabled=[Play,Applying…,Delete Data,Delete Everything]");
     finishApply?.({ copied: 1, replaced: 0, source: "source", dest: "dest" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
   });
@@ -680,7 +685,255 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
     await openSettings();
     fireEvent.click(screen.getByRole("button", { name: "Delete Data" }));
-    expect(await screen.findByText(/Delete Data failed: locked file/i)).toBeInTheDocument();
+    await waitFor(() => expect(logText()).toMatch(/Delete Data failed: locked file/i));
     expect(screen.queryByText(/Removed \d+ items/i)).not.toBeInTheDocument();
+  });
+
+  function mockWith(overrides: Record<string, (payload: unknown) => unknown>): void {
+    mockReadyDetection();
+    const ready = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, payload: unknown) => command in overrides
+      ? overrides[command](payload)
+      : ready(command, payload));
+  }
+
+  async function clickPlay(): Promise<void> {
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("play", {
+      appid: "108600", workshopId: "3487726294", workshopPath: detectedPaths.workshop_path,
+    }));
+  }
+
+  it("FE-1: keeps a distinct waiting state after the found:false fallback until the real session end", async () => {
+    mockWith({ play: () => Promise.resolve(undefined) });
+    render(<App />);
+    await clickPlay();
+    act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: false } }));
+
+    const waiting = await screen.findByRole("button", { name: "Waiting for game..." });
+    expectBusyLocked(waiting);
+    expect(screen.queryByText(/Ready to play!/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Project Zomboid was not detected yet/)).toHaveTextContent("close and reopen the launcher to clear this");
+    invokeMock.mockClear();
+    fireEvent.click(waiting);
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    await screen.findByRole("heading", { name: "Settings & Console" });
+    for (const name of ["Apply Optimization", "Delete Data", "Delete Everything", "Refresh", "Open Data Folder"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    expect(screen.getByLabelText("Enable zbNative agent")).toBeDisabled();
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    // A late-started game exits: native emits the real found:true end.
+    act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Delete Everything" })).toBeEnabled();
+    expect(logText()).toContain("Game session ended. Cachedir: data");
+  });
+
+  it("FE-2: shows a rejected Play in the main panel with Settings closed and clears it on the next operation", async () => {
+    let fail = true;
+    mockWith({ play: () => fail ? Promise.reject(new Error("Delete Everything was interrupted")) : Promise.resolve(undefined) });
+    render(<App />);
+    await clickPlay();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Play error: Delete Everything was interrupted");
+    expect(screen.queryByRole("heading", { name: "Settings & Console" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
+
+  it("NS-1: surfaces the fail-closed ownership error with its recovery steps in the main panel", async () => {
+    const ns1 = "Invalid optimization manifest: pending manifest ownership sidecar is missing; optimization backups were kept for manual recovery in C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid. To recover: in Steam, open Project Zomboid > Properties > Installed Files > Verify integrity of game files; after it finishes, delete C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\optimizations.pending.json and the folder C:\\Steam\\workshop\\3487726294\\mods\\13thPandemic\\Launcher\\backup\\ProjectZomboid, then click Refresh.";
+    mockWith({ play: () => Promise.reject(ns1) });
+    render(<App />);
+    await clickPlay();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Play error: " + ns1);
+  });
+
+  it.each([
+    ["Apply Optimization", "apply_optimizations", "Apply Optimization failed: archive locked"],
+    ["Delete Data", "delete_data", "Delete Data failed: archive locked"],
+  ] as const)("FE-2: alerts when %s fails", async (label, command, message) => {
+    mockWith({ [command]: () => Promise.reject(new Error("archive locked")) });
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(invokeMock).toHaveBeenCalledWith(command, { workshopPath: detectedPaths.workshop_path });
+  });
+
+  it("FE-2/FE-7: alerts on a failed Download and marks only the main button busy while Steam opens", async () => {
+    let rejectOpen: ((reason: unknown) => void) | undefined;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "auto_detect") return Promise.resolve({ steam_root: "", workshop_path: "" });
+      if (command === "open_workshop") return new Promise((_resolve, reject) => { rejectOpen = reject; });
+      return Promise.resolve("");
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
+    expectBusyLocked(screen.getByRole("button", { name: "Download" }));
+    const refresh = screen.getByRole("button", { name: "Refresh" });
+    expect(refresh).toBeDisabled();
+    expect(refresh).toHaveAttribute("aria-busy", "false");
+    await act(async () => rejectOpen?.(new Error("steam.exe missing")));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Failed to open Workshop: steam.exe missing");
+    expect(invokeMock).toHaveBeenCalledWith("open_workshop", { workshopId: "3487726294" });
+  });
+
+  it("FE-3: disables Play and explains when a session listener cannot be bound", async () => {
+    listenMock.mockImplementation((event: string, handler: (event: EventPayload) => void) => {
+      if (event === "pz-session-ended") return Promise.reject(new Error("event bridge down"));
+      listeners[event] = handler;
+      return Promise.resolve(() => { delete listeners[event]; });
+    });
+    mockReadyDetection();
+    render(<App />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Failed to bind session listeners: event bridge down");
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path }));
+    expect(await screen.findByText(/Session tracking is unavailable, so Play is disabled/)).toBeInTheDocument();
+    const play = screen.getByRole("button", { name: "Play" });
+    expect(play).toBeDisabled();
+    fireEvent.click(play);
+    expect(invokeMock).not.toHaveBeenCalledWith("play", expect.anything());
+    expect(listeners["pz-session-launched"]).toBeUndefined();
+  });
+
+  it("FE-4: renders the console as one node per entry and keeps earlier nodes on append", async () => {
+    mockReadyDetection();
+    render(<App />);
+    await openSettings();
+    const log = screen.getByRole("log");
+    expect(log).not.toHaveAttribute("aria-live");
+    const before = log.children.length;
+    expect(before).toBeGreaterThan(0);
+    const first = log.children[0];
+    invokeMock.mockImplementation((command: string) => command === "open_path" ? Promise.reject(new Error("denied")) : Promise.resolve(undefined));
+    fireEvent.click(screen.getByRole("button", { name: "Open Game Folder" }));
+    await waitFor(() => expect(log.children).toHaveLength(before + 1));
+    expect(log.children[0]).toBe(first);
+    expect(log.children[before]).toHaveTextContent("Open folder failed: denied");
+  });
+
+  it("FE-5: explains unavailable settings in a live main message", async () => {
+    mockWith({ get_launcher_settings: () => Promise.reject(new Error("preferences corrupt")) });
+    render(<App />);
+    const message = await screen.findByText("Launcher settings could not be loaded. Open Settings and Refresh.");
+    expect(message).toHaveAttribute("aria-live", "polite");
+    expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
+  });
+
+  it("FE-5: keeps keyboard focus on the pressed Play button while it is busy", async () => {
+    mockWith({ play: () => new Promise(() => undefined) });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    const play = screen.getByRole("button", { name: "Play" });
+    play.focus();
+    fireEvent.click(play);
+    const playing = await screen.findByRole("button", { name: "Playing..." });
+    expect(playing).toBe(play);
+    expect(document.activeElement).toBe(play);
+    expect(play).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(play);
+    expect(invokeMock.mock.calls.filter(([command]) => command === "play")).toHaveLength(1);
+  });
+
+  it("FE-6: refreshes optimization status after a failed Delete Everything", async () => {
+    let state = "applied";
+    mockWith({
+      get_optimization_status: () => Promise.resolve({ ...optimizationStatus, state, files: state === "applied" ? 7 : 0 }),
+      delete_everything: () => { state = "not_applied"; return Promise.reject(new Error("restore failed after Data was cleared")); },
+    });
+    render(<App />);
+    await openSettings();
+    expect(screen.getByText("Applied · 7 files")).toBeInTheDocument();
+    invokeMock.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Delete Everything" }));
+    await waitFor(() => expect(screen.getByText("Not applied · 0 files")).toBeInTheDocument());
+    expect(invokeMock).toHaveBeenCalledWith("delete_everything", { workshopPath: detectedPaths.workshop_path });
+    expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path });
+    expect(screen.getByRole("alert")).toHaveTextContent("Delete Everything failed: restore failed after Data was cleared");
+  });
+
+  it("FE-8: closes Settings on Escape and returns focus to the toggle", async () => {
+    mockReadyDetection();
+    render(<App />);
+    await openSettings();
+    fireEvent.keyDown(screen.getByRole("button", { name: "Close Settings" }), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("complementary")).not.toBeInTheDocument());
+    expect(screen.getByTitle("Show Settings & Console")).toHaveFocus();
+  });
+
+  it("FE-9: sends only the settings fields, never extra keys from the native object", async () => {
+    mockWith({
+      get_launcher_settings: () => Promise.resolve({ useAgent: false, allocationGb: 8, workshopPath: "C:\\Elsewhere", extra: 1 }),
+      set_launcher_settings: payload => Promise.resolve(payload),
+    });
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", expect.anything()));
+    const sent = invokeMock.mock.calls.find(([command]) => command === "set_launcher_settings")?.[1];
+    expect(sent).toStrictEqual({ workshopPath: detectedPaths.workshop_path, useAgent: true, allocationGb: 8 });
+  });
+
+  it("FE-10: shows an unknown native optimization state instead of undefined", async () => {
+    mockWith({ get_optimization_status: () => Promise.resolve({ ...optimizationStatus, state: "weird", files: 0 }) });
+    render(<App />);
+    await openSettings();
+    expect(screen.getByText("Unknown state · 0 files")).toBeInTheDocument();
+  });
+
+  it("FE-11: joins display paths with a single separator when the Workshop path ends in one", async () => {
+    mockWith({ auto_detect: () => Promise.resolve({ ...detectedPaths, workshop_path: detectedPaths.workshop_path + "\\" }) });
+    render(<App />);
+    await openSettings();
+    expect(screen.getByRole("textbox", { name: "Data Folder" })).toHaveValue(detectedPaths.workshop_path + "\\mods\\13thPandemic\\Zomboid");
+    expect(screen.getByText(detectedPaths.workshop_path + "\\mods\\13thPandemic\\Launcher.xml")).toBeInTheDocument();
+  });
+
+  it("FE-12: runs auto-detect once under StrictMode and leaves no listeners after unmount", async () => {
+    const active = new Map<string, Set<unknown>>();
+    listenMock.mockImplementation((event: string, handler: (event: EventPayload) => void) => {
+      const handlers = active.get(event) ?? new Set();
+      handlers.add(handler);
+      active.set(event, handlers);
+      return Promise.resolve(() => { handlers.delete(handler); });
+    });
+    mockReadyDetection();
+    const { unmount } = render(<StrictMode><App /></StrictMode>);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(invokeMock.mock.calls.filter(([command]) => command === "auto_detect")).toHaveLength(1);
+    expect(listenMock.mock.calls.filter(([event]) => event === "pz-session-launched")).toHaveLength(2);
+    expect(listenMock.mock.calls.filter(([event]) => event === "pz-session-ended")).toHaveLength(2);
+    expect(active.get("pz-session-ended")?.size).toBe(1);
+    unmount();
+    await waitFor(() => expect([...active.values()].every(handlers => handlers.size === 0)).toBe(true));
+  });
+
+  it("FE-12: installs each dev-tool adapter once across StrictMode replays and remounts", () => {
+    const install = vi.fn();
+    const adapters = [{ name: "react-grab", install }] as const;
+    const first = render(<StrictMode><DevelopmentTools adapters={adapters} /></StrictMode>);
+    first.unmount();
+    render(<StrictMode><DevelopmentTools adapters={adapters} /></StrictMode>);
+    expect(install).toHaveBeenCalledTimes(1);
+  });
+
+  it("FE-13: does not log the waiting line when the session ends before the play reply", async () => {
+    let resolvePlay: (() => void) | undefined;
+    mockWith({ play: () => new Promise<void>(resolve => { resolvePlay = resolve; }) });
+    render(<App />);
+    await clickPlay();
+    act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
+    await act(async () => resolvePlay?.());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    await screen.findByRole("heading", { name: "Settings & Console" });
+    expect(logText()).toContain("Game session ended. Cachedir: data");
+    expect(logText()).not.toContain("Waiting for Project Zomboid to exit");
   });
 });

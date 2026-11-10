@@ -3,8 +3,8 @@ use std::{fs, path::Path};
 use tempfile::TempDir;
 
 use crate::launch::{
-    build_launch_args, ProcessIdentity, SessionLease, SessionLeaseUpdate, SessionObservation,
-    SessionTracker,
+    build_launch_args, run_session_watch, ProcessIdentity, SessionEvent, SessionLease,
+    SessionLeaseUpdate, SessionObservation, SessionTracker, SessionWatchEnv,
 };
 use crate::roots::{trusted_open_path_from_roots, validate_workshop_id, validate_workshop_path};
 
@@ -149,6 +149,95 @@ fn timeout_and_late_process_keep_maintenance_locked_until_observed_exit() {
     assert_eq!(session.update(&[], true), SessionLeaseUpdate::Ended);
     drop(session);
     assert!(crate::lock::acquire_maintenance_lock(&workshop).is_ok());
+}
+
+/// Scripted watcher environment: each poll pops the next process snapshot; the startup
+/// window times out after `timeout_after` polls. Records events and whether the
+/// maintenance lock was still held at each emit.
+struct ScriptedWatch {
+    workshop: std::path::PathBuf,
+    snapshots: std::collections::VecDeque<Vec<ProcessIdentity>>,
+    polls: usize,
+    timeout_after: usize,
+    events: Vec<(SessionEvent, bool)>,
+}
+
+impl SessionWatchEnv for ScriptedWatch {
+    fn processes(&mut self) -> Vec<ProcessIdentity> {
+        self.polls += 1;
+        self.snapshots
+            .pop_front()
+            .expect("script must end the session before running out of snapshots")
+    }
+
+    fn startup_timed_out(&mut self) -> bool {
+        self.polls > self.timeout_after
+    }
+
+    fn sleep(&mut self, _duration: std::time::Duration) {}
+
+    fn emit(&mut self, event: SessionEvent) {
+        let lock_held = crate::lock::acquire_maintenance_lock(&self.workshop).is_err();
+        self.events.push((event, lock_held));
+    }
+}
+
+fn scripted_watch(
+    snapshots: Vec<Vec<ProcessIdentity>>,
+    timeout_after: usize,
+) -> (TempDir, ScriptedWatch) {
+    let temp = TempDir::new().expect("temporary fixture should be created");
+    let workshop = temp.path().join("workshop");
+    fs::create_dir_all(&workshop).expect("workshop fixture should be created");
+    (
+        temp,
+        ScriptedWatch {
+            workshop,
+            snapshots: snapshots.into(),
+            polls: 0,
+            timeout_after,
+            events: Vec::new(),
+        },
+    )
+}
+
+// FE-1/NS-3: a game that starts only after the found:false fallback must still produce the
+// real found:true end, with the lease held through the wait and released before that emit.
+#[test]
+fn late_started_game_emits_real_session_end_after_fallback() {
+    // Given: two empty polls (the second times out), then the game runs for two polls.
+    let late = ProcessIdentity::new(42, 200);
+    let (_temp, mut env) = scripted_watch(vec![vec![], vec![], vec![late], vec![late], vec![]], 1);
+    let maintenance = crate::lock::acquire_maintenance_lock(&env.workshop)
+        .expect("session should acquire the maintenance lease");
+
+    // When
+    run_session_watch(SessionLease::new(maintenance, []), &mut env);
+
+    // Then
+    assert_eq!(
+        env.events,
+        [
+            (SessionEvent::NotFoundFallback, true),
+            (SessionEvent::Ended, false)
+        ]
+    );
+    assert!(crate::lock::acquire_maintenance_lock(&env.workshop).is_ok());
+}
+
+#[test]
+fn normal_session_emits_one_end_after_releasing_the_lease() {
+    // Given: the game appears on the first poll and exits on the third.
+    let game = ProcessIdentity::new(7, 100);
+    let (_temp, mut env) = scripted_watch(vec![vec![game], vec![game], vec![]], usize::MAX);
+    let maintenance = crate::lock::acquire_maintenance_lock(&env.workshop)
+        .expect("session should acquire the maintenance lease");
+
+    // When
+    run_session_watch(SessionLease::new(maintenance, []), &mut env);
+
+    // Then
+    assert_eq!(env.events, [(SessionEvent::Ended, false)]);
 }
 
 #[test]

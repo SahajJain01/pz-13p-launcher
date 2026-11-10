@@ -259,11 +259,23 @@ pub(super) fn repair_publication(pack: &PackRoot) -> BackendResult<()> {
 fn discard_unowned_pending_state(pack: &PackRoot) -> BackendResult<()> {
     if backups_present(pack)? {
         return Err(BackendError::InvalidManifest(
-            "pending manifest ownership sidecar is missing; optimization backups were kept for manual recovery"
-                .to_owned(),
+            unowned_pending_recovery_message(pack),
         ));
     }
     remove_pending_state(pack)
+}
+
+/// The fail-closed NS-1 error blocks Status, Apply, Play and both Delete commands, so it must
+/// name the kept backups and a concrete way out. Steam's file verification restores the
+/// vanilla Game files; only then are the unverifiable Launcher state files safe to remove.
+fn unowned_pending_recovery_message(pack: &PackRoot) -> String {
+    format!(
+        "pending manifest ownership sidecar is missing; optimization backups were kept for manual recovery in {backups}. \
+         To recover: in Steam, open Project Zomboid > Properties > Installed Files > Verify integrity of game files; \
+         after it finishes, delete {pending} and the folder {backups}, then click Refresh.",
+        backups = pack.backup_root().display(),
+        pending = pending_path(pack).display(),
+    )
 }
 
 fn backups_present(pack: &PackRoot) -> BackendResult<bool> {

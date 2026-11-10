@@ -33,7 +33,7 @@ Windows-focused Tauri 2 desktop launcher for the Project Zomboid “13th Pandemi
 
 | Task | Location | Notes |
 | --- | --- | --- |
-| Change UI states or controls | `src/app.tsx` | Single stateful `App`; status is `not_found`, `ready`, or `playing`. |
+| Change UI states or controls | `src/app.tsx` | Single stateful `App`; status is `not_found`, `ready`, `playing`, or `waiting` (after the `found: false` fallback, until the real `found: true` end). Presentational components live in `src/components/`. |
 | Change frontend/native IPC | `src/app.tsx`, `src-tauri/src/main.rs`, native modules | Keep command names, payload fields, and event names synchronized. |
 | Detect Steam/Workshop or PZ | `src-tauri/src/main.rs` | Registry lookup, Steam library parsing, and exact Workshop layouts live here. |
 | Change launch behavior | `src-tauri/src/launch.rs`, `src-tauri/src/main.rs` | `play` starts Steam/PZ with the release-specific argument sequence and emits session lifecycle events. |

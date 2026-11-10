@@ -5,6 +5,7 @@ import { SettingsSection } from "./SettingsSection";
 
 export type NativeOperation =
   | "refresh"
+  | "openWorkshop"
   | "play"
   | "apply"
   | "deleteData"
@@ -26,7 +27,7 @@ type SettingsPanelProps = {
   readonly optimizationError: string | null;
   readonly dataPath: string;
   readonly gamePath: string;
-  readonly log: string;
+  readonly log: readonly string[];
   readonly onApply: () => void;
   readonly onClose: () => void;
   readonly onDeleteData: () => void;
@@ -50,7 +51,9 @@ function optimizationSummary(status: OptimizationStatus | null): string {
     source_changed: "Source changed",
     destination_changed: "Destination changed",
   };
-  return labels[status.state] + " · " + status.files + " files";
+  // `invoke<T>` is an unchecked cast; an unknown native state must not render "undefined".
+  const label: string | undefined = labels[status.state];
+  return (label ?? "Unknown state") + " · " + status.files + " files";
 }
 
 export function SettingsPanel(props: SettingsPanelProps) {
@@ -59,7 +62,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const allocations = props.optimizationStatus?.available_allocations ?? [];
 
   return (
-    <aside className="settings-panel" aria-labelledby="settings-title">
+    <aside className="settings-panel" aria-labelledby="settings-title"
+      onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); props.onClose(); } }}>
       <header className="settings-panel__header">
         <div>
           <p className="settings-panel__eyebrow">Launcher maintenance</p>
@@ -125,7 +129,11 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
       <section className="console" aria-labelledby="console-title">
         <h3 id="console-title">Console</h3>
-        <pre className="console__log" role="log" aria-live="polite">{props.log}</pre>
+        {/* One node per entry: appends add nodes instead of replacing one growing text node,
+            so screen readers announce only the new line (role="log" is polite by default). */}
+        <div className="console__log" role="log">
+          {props.log.map((entry, index) => <div key={index}>{entry}</div>)}
+        </div>
       </section>
 
       {import.meta.env.DEV ? <DevelopmentTools /> : null}

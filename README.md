@@ -148,8 +148,11 @@ Game, Workshop, or Data root.
 
 If Project Zomboid has not appeared after two minutes, the launcher emits the
 existing `pz-session-ended` payload with `found: false`, but keeps the maintenance
-lease while it continues watching for a delayed start. A late process is tracked
-through exit before maintenance becomes available. If Steam genuinely failed to
+lease while it continues watching for a delayed start. The launcher shows a distinct
+"Waiting for game..." state (not "Ready") and keeps Play and maintenance disabled.
+A late process is tracked through exit; native then releases the lease and emits
+the normal `pz-session-ended` payload with `found: true`, which returns the UI to
+Ready. If Steam genuinely failed to
 launch the game, fully exit Steam and the launcher, then reopen the launcher; with
 Steam stopped, the old launch request cannot start concurrently with maintenance.
 

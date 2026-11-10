@@ -1,6 +1,6 @@
 //! The only place that decides which roots an IPC call may touch (AR-3, SEAM-2).
 //!
-//! Every command and `play` resolve the supplied `workshopPath` through [`trusted_workshop`],
+//! Every command and `play` resolve the supplied `workshopPath` through [`trusted_pack_root`],
 //! and discover the Game root through [`game_root`] / [`discovered_game_root`]. Today the
 //! trust anchor is the detected Steam Workshop item; the self-hosted pack swaps it for the
 //! configured install root here without touching the callers.

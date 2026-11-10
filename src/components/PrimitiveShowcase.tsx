@@ -56,7 +56,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// Adapters install once per page: the Settings panel remounts this component on every open,
+// and StrictMode replays effects (FE-12). Keyed by adapter object, so the cached optional
+// adapters and any explicit prop are each installed at most once.
+const installedAdapters = new WeakSet<ReactDevToolsAdapter>();
+
 function installAdapter(adapter: ReactDevToolsAdapter): void {
+  if (installedAdapters.has(adapter)) return;
+  installedAdapters.add(adapter);
   try {
     void Promise.resolve(adapter.install()).catch(error => {
       console.debug("Optional React dev tool adapter failed: " + adapter.name + " (" + errorMessage(error) + ")");

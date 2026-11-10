@@ -19,7 +19,16 @@ const GAME_ROOT_MISSING: &str = "Could not locate ProjectZomboid install directo
 /// Proof that the user approved a destructive action in the native dialog (AR-4).
 ///
 /// Only [`confirm`] can mint one outside tests, and every destructive entry point requires
-/// it, so a wrapper that forgets to await the dialog no longer compiles.
+/// it, so a wrapper that forgets to await the dialog no longer compiles. The gated entry
+/// points are the three `*_at_path` commands and [`delete_data_resolving_game_root`].
+///
+/// Deliberately ungated: the lower-level primitives they compose. Those either need a
+/// [`MaintenanceLock`] that only these entry points (and `play`'s session preparation, which
+/// only performs the automatic pending-Apply rollback) acquire for IPC callers —
+/// `delete_everything_locked_with_hook`, `optimization::recover_pending_at_root_locked`,
+/// `optimization::prepare_restore_at_root_locked` / `execute_restore_plan_locked` — or take an
+/// already-resolved Data root and are only reachable through them — `cleanup::clear_data_root`.
+/// The `#[cfg(test)]` `*_at_root(s)` helpers bypass the dialog on temporary fixtures only.
 pub(crate) struct Confirmed(());
 
 impl Confirmed {
@@ -68,11 +77,11 @@ pub(crate) fn restore_optimizations_at_path(
 }
 
 pub(crate) fn delete_data_at_path(
-    _confirmed: &Confirmed,
+    confirmed: &Confirmed,
     workshop_path: &str,
 ) -> Result<CleanupResult, String> {
     let pack = roots::trusted_pack_root(workshop_path)?;
-    delete_data_resolving_game_root(pack.root(), roots::game_root)
+    delete_data_resolving_game_root(confirmed, pack.root(), roots::game_root)
         .map_err(|error| error.to_string())
 }
 
@@ -86,12 +95,16 @@ pub(crate) fn delete_data_at_roots(
     workshop: &Path,
     game_root: Option<&Path>,
 ) -> BackendResult<CleanupResult> {
-    delete_data_resolving_game_root(workshop, || game_root.map(Path::to_path_buf))
+    delete_data_resolving_game_root(&Confirmed::for_test(), workshop, || {
+        game_root.map(Path::to_path_buf)
+    })
 }
 
 /// Delete Data needs the Game root only to recover a pending optimization transaction, so
 /// it is discovered lazily and a missing PZ install does not block clearing Data (NS-4).
+/// It mutates Data, so it requires the same [`Confirmed`] proof as the commands.
 pub(crate) fn delete_data_resolving_game_root(
+    _confirmed: &Confirmed,
     workshop: &Path,
     resolve_game_root: impl FnOnce() -> Option<PathBuf>,
 ) -> BackendResult<CleanupResult> {

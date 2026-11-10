@@ -565,6 +565,45 @@ fn pending_manifest_without_owner_keeps_backups_and_fails_closed() {
     assert!(launcher.join("optimizations.pending.json").exists());
 }
 
+// NS-1 follow-up: the fail-closed error blocks every maintenance path, so it must name the
+// kept backup directory, the pending manifest, and a concrete next step.
+#[test]
+fn pending_manifest_without_owner_error_names_backups_and_next_step() {
+    // Given
+    let (_temp, workshop, game) = applied_fixture();
+    let launcher = launcher_root(&workshop);
+    convert_committed_to_pending(&workshop);
+    fs::remove_file(launcher.join("optimizations.owner")).expect("owner sidecar should be removed");
+    let pack = crate::paths::PackRoot::from_workshop(&workshop);
+
+    // When
+    let message = optimization_status_at_root(&workshop, &game)
+        .map(|_| ())
+        .expect_err("status must fail closed")
+        .to_string();
+
+    // Then
+    assert!(
+        message.contains(&pack.backup_root().display().to_string()),
+        "{message}"
+    );
+    assert!(
+        message.contains(
+            &pack
+                .launcher_root()
+                .join("optimizations.pending.json")
+                .display()
+                .to_string()
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("Verify integrity of game files"),
+        "{message}"
+    );
+    assert!(message.contains("then click Refresh"), "{message}");
+}
+
 // NS-9: status-driven recovery is idempotent; the second call performs no mutation.
 #[test]
 fn status_recovery_is_idempotent() {
@@ -601,10 +640,14 @@ fn delete_data_resolves_game_root_only_for_pending_recovery() {
     let resolved = std::cell::Cell::new(false);
 
     // When
-    let result = crate::maintenance::delete_data_resolving_game_root(&workshop, || {
-        resolved.set(true);
-        None
-    });
+    let result = crate::maintenance::delete_data_resolving_game_root(
+        &crate::maintenance::Confirmed::for_test(),
+        &workshop,
+        || {
+            resolved.set(true);
+            None
+        },
+    );
 
     // Then
     assert_eq!(result.expect("delete data should succeed").removed, 1);
@@ -624,10 +667,14 @@ fn delete_data_resolves_game_root_when_pending_recovery_is_required() {
     let resolved = std::cell::Cell::new(false);
 
     // When
-    let result = crate::maintenance::delete_data_resolving_game_root(&workshop, || {
-        resolved.set(true);
-        Some(game.clone())
-    });
+    let result = crate::maintenance::delete_data_resolving_game_root(
+        &crate::maintenance::Confirmed::for_test(),
+        &workshop,
+        || {
+            resolved.set(true);
+            Some(game.clone())
+        },
+    );
 
     // Then
     assert!(result.is_ok());
@@ -649,7 +696,11 @@ fn delete_data_without_game_root_refuses_pending_recovery() {
     );
 
     // When
-    let result = crate::maintenance::delete_data_resolving_game_root(&workshop, || None);
+    let result = crate::maintenance::delete_data_resolving_game_root(
+        &crate::maintenance::Confirmed::for_test(),
+        &workshop,
+        || None,
+    );
 
     // Then
     assert!(matches!(

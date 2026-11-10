@@ -81,10 +81,6 @@ impl SessionLease {
     ) -> SessionLeaseUpdate {
         self.tracker.update(current, startup_timed_out)
     }
-
-    fn fallback_emitted(&self) -> bool {
-        self.tracker.fallback_emitted()
-    }
 }
 
 impl SessionTracker {
@@ -130,10 +126,6 @@ impl SessionTracker {
             }
             SessionObservation::Waiting => SessionLeaseUpdate::Waiting,
         }
-    }
-
-    fn fallback_emitted(&self) -> bool {
-        self.fallback_emitted
     }
 }
 
@@ -208,7 +200,11 @@ pub(crate) fn play(
     if appid != discovery::APPID {
         return Err(format!("Unsupported Steam app id: {appid}"));
     }
-    roots::trusted_workshop_id(workshop_id).map_err(|error| error.to_string())?;
+    // Validation only: the id selects nothing here, because the trusted pack root below is
+    // the detected item for the one supported Workshop id (and `steam::launch` passes
+    // `appid`, not the Workshop id). Rejecting any other id keeps the IPC payload honest.
+    let _validated_supported_workshop_id: discovery::WorkshopId<'_> =
+        roots::trusted_workshop_id(workshop_id).map_err(|error| error.to_string())?;
     let pack = roots::trusted_pack_root(workshop_path)?;
     let session = prepare_session(
         &pack,
@@ -245,6 +241,92 @@ fn pz_process_identities(system: &System) -> Vec<ProcessIdentity> {
         .collect()
 }
 
+/// What the session watcher reports to the UI. Both map onto the existing
+/// `pz-session-ended {found, cachedir}` payload; no event or field is renamed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionEvent {
+    /// No new PZ process within [`SESSION_STARTUP_TIMEOUT`]: `found: false`. The lease is
+    /// intentionally kept (NS-3/FE-1 ruling) so a late start stays protected; the UI shows a
+    /// waiting state instead of "Ready".
+    NotFoundFallback,
+    /// The tracked PZ process exited: `found: true`. Also emitted when the process started
+    /// only after the fallback, so the UI leaves its waiting state (FE-1).
+    Ended,
+}
+
+/// Clock/process/event seams for [`run_session_watch`], so the watcher loop is testable
+/// without sysinfo, real time, or a Tauri runtime.
+pub(crate) trait SessionWatchEnv {
+    fn processes(&mut self) -> Vec<ProcessIdentity>;
+    fn startup_timed_out(&mut self) -> bool;
+    fn sleep(&mut self, duration: Duration);
+    fn emit(&mut self, event: SessionEvent);
+}
+
+/// Watches one session until its PZ process exits, then drops the lease *before* emitting
+/// [`SessionEvent::Ended`], so maintenance is available when the UI unlocks. If no process
+/// ever appears, this loops forever holding the lease, by design (released on app exit).
+pub(crate) fn run_session_watch(mut session: SessionLease, env: &mut impl SessionWatchEnv) {
+    loop {
+        let current = env.processes();
+        let timed_out = env.startup_timed_out();
+        match session.update(&current, timed_out) {
+            SessionLeaseUpdate::Active => break,
+            SessionLeaseUpdate::EmitNotFoundFallback => {
+                env.emit(SessionEvent::NotFoundFallback);
+                env.sleep(STARTUP_POLL_INTERVAL);
+            }
+            SessionLeaseUpdate::Waiting => env.sleep(STARTUP_POLL_INTERVAL),
+            // Unreachable before a process was seen; treat it as the end regardless.
+            SessionLeaseUpdate::Ended => {
+                drop(session);
+                env.emit(SessionEvent::Ended);
+                return;
+            }
+        }
+    }
+    loop {
+        env.sleep(ACTIVE_POLL_INTERVAL);
+        let current = env.processes();
+        if session.update(&current, true) == SessionLeaseUpdate::Ended {
+            break;
+        }
+    }
+    drop(session);
+    env.emit(SessionEvent::Ended);
+}
+
+struct LiveSessionWatch {
+    app_handle: tauri::AppHandle,
+    cachedir: String,
+    system: System,
+    startup_deadline: Instant,
+}
+
+impl SessionWatchEnv for LiveSessionWatch {
+    fn processes(&mut self) -> Vec<ProcessIdentity> {
+        // Refreshed before every read; nothing else is needed (NS-13).
+        self.system.refresh_processes();
+        pz_process_identities(&self.system)
+    }
+
+    fn startup_timed_out(&mut self) -> bool {
+        Instant::now() >= self.startup_deadline
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
+
+    fn emit(&mut self, event: SessionEvent) {
+        let found = event == SessionEvent::Ended;
+        let _ = self.app_handle.emit(
+            "pz-session-ended",
+            serde_json::json!({ "found": found, "cachedir": self.cachedir.clone() }),
+        );
+    }
+}
+
 fn watch_session_end(
     app_handle: tauri::AppHandle,
     cachedir: String,
@@ -252,48 +334,13 @@ fn watch_session_end(
     maintenance: MaintenanceLock,
 ) {
     thread::spawn(move || {
-        // The loop refreshes processes before every read; nothing else is needed (NS-13).
-        let mut watcher = System::new();
-        let mut session = SessionLease::new(maintenance, baseline);
-        let startup_deadline = Instant::now() + SESSION_STARTUP_TIMEOUT;
-        let mut found = false;
-        loop {
-            watcher.refresh_processes();
-            match session.update(
-                &pz_process_identities(&watcher),
-                Instant::now() >= startup_deadline,
-            ) {
-                SessionLeaseUpdate::Active => {
-                    found = true;
-                    break;
-                }
-                SessionLeaseUpdate::EmitNotFoundFallback => {
-                    let _ = app_handle.emit(
-                        "pz-session-ended",
-                        serde_json::json!({ "found": false, "cachedir": cachedir.clone() }),
-                    );
-                    thread::sleep(STARTUP_POLL_INTERVAL);
-                }
-                SessionLeaseUpdate::Waiting => thread::sleep(STARTUP_POLL_INTERVAL),
-                SessionLeaseUpdate::Ended => break,
-            }
-        }
-        if found {
-            loop {
-                thread::sleep(ACTIVE_POLL_INTERVAL);
-                watcher.refresh_processes();
-                if session.update(&pz_process_identities(&watcher), true)
-                    == SessionLeaseUpdate::Ended
-                {
-                    break;
-                }
-            }
-        }
-        if found && !session.fallback_emitted() {
-            let _ = app_handle.emit(
-                "pz-session-ended",
-                serde_json::json!({ "found": true, "cachedir": cachedir }),
-            );
-        }
+        let session = SessionLease::new(maintenance, baseline);
+        let mut env = LiveSessionWatch {
+            app_handle,
+            cachedir,
+            system: System::new(),
+            startup_deadline: Instant::now() + SESSION_STARTUP_TIMEOUT,
+        };
+        run_session_watch(session, &mut env);
     });
 }
