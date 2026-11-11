@@ -57,7 +57,7 @@ zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate
 pack-core = { path = "crates/pack-core" }
 # Pack sync HTTP client: blocking, rustls only. No `gzip` feature, so no Accept-Encoding is
 # sent and range bodies arrive byte-exact (the sync engine also rejects any Content-Encoding).
-ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier", "win-system-proxy"] }
 zstd = { version = "0.13", default-features = false }
 # Only to recognise rustls handshake/certificate errors (not retried); the same version ureq
 # already pulls in. `std` is declared explicitly: the `downcast_ref::<rustls::Error>` on an
@@ -67,6 +67,11 @@ rustls = { version = "0.23", default-features = false, features = ["std"] }
 [dev-dependencies]
 # Range-serving HTTP server for the sync engine tests.
 tiny_http = "0.12"
+# Throwaway CA and server certificates for the TLS verifier tests (test-only, generated at
+# run time; no key material is committed).
+rcgen = "0.14"
+# The TLS test server uses rustls with the ring provider (the same provider ureq uses).
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

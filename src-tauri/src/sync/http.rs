@@ -262,9 +262,26 @@ fn classify_call_error(url: &str, error: ureq::Error) -> FetchError {
     }
 }
 
+/// Server certificates are checked by the operating system's verifier
+/// (`rustls-platform-verifier`: the Windows certificate store and CryptoAPI chain building on
+/// Windows), not by a bundled Mozilla root list. Antivirus HTTPS scanning and corporate TLS
+/// inspection install their own root into the Windows store; with bundled roots every pack
+/// request would fail while the launcher updater (which also uses the platform verifier)
+/// works. Certificate failures stay fatal (see [`classify_call_error`]).
+pub(super) fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build()
+}
+
 impl HttpClient {
     pub(super) fn new(base: BaseUrl, timeouts: HttpTimeouts) -> Self {
+        // Proxy: ureq's default reads HTTPS_PROXY/ALL_PROXY/NO_PROXY and, with the
+        // `win-system-proxy` feature, the Windows (WinINet) system proxy
+        // (`ProxyEnable`/`ProxyServer`/`ProxyOverride`). PAC/WPAD scripts and per-scheme
+        // `http=…;https=…` lists are not supported.
         let config = Agent::config_builder()
+            .tls_config(tls_config())
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(timeouts.connect))
@@ -480,6 +497,167 @@ mod tests {
                 FetchError::Transient(_)
             ));
         }
+    }
+
+    /// A throwaway CA (never written anywhere except a test temp file) and a server
+    /// certificate for `127.0.0.1` signed by it.
+    struct TestPki {
+        ca_pem: String,
+        server_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        server_key: rustls::pki_types::PrivateKeyDer<'static>,
+    }
+
+    fn test_pki() -> TestPki {
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose,
+        };
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "pz13p test CA");
+        let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+        let server_key = KeyPair::generate().unwrap();
+        let server = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .signed_by(&server_key, &ca)
+            .unwrap();
+        TestPki {
+            ca_pem: ca.pem(),
+            server_chain: vec![server.der().clone(), ca.der().clone()],
+            server_key: rustls::pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der())
+                .into(),
+        }
+    }
+
+    /// A one-thread HTTPS server on 127.0.0.1 that answers every request with `200 ok`.
+    fn tls_server(pki: &TestPki) -> u16 {
+        use std::{io::Write, net::TcpListener, sync::Arc};
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(pki.server_chain.clone(), pki.server_key.clone_key())
+        .unwrap();
+        let config = Arc::new(config);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { continue };
+                let Ok(mut connection) = rustls::ServerConnection::new(config.clone()) else {
+                    continue;
+                };
+                let mut tls = rustls::Stream::new(&mut connection, &mut socket);
+                // Read the request head (a refused handshake ends here with an error).
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match std::io::Read::read(&mut tls, &mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                if head.ends_with(b"\r\n\r\n") {
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                }
+            }
+        });
+        port
+    }
+
+    fn fast_timeouts() -> super::HttpTimeouts {
+        let second = std::time::Duration::from_secs(5);
+        super::HttpTimeouts {
+            connect: second,
+            response: second,
+            read: second,
+            ..super::HttpTimeouts::default()
+        }
+    }
+
+    #[test]
+    fn the_agent_verifies_certificates_with_the_platform_verifier() {
+        assert!(matches!(
+            super::tls_config().root_certs(),
+            ureq::tls::RootCerts::PlatformVerifier
+        ));
+    }
+
+    #[test]
+    fn a_server_certificate_from_an_untrusted_ca_is_refused_and_not_retried() {
+        let pki = test_pki();
+        let port = tls_server(&pki);
+        let client = super::HttpClient::new(
+            BaseUrl::parse(&format!("https://127.0.0.1:{port}")).unwrap(),
+            fast_timeouts(),
+        );
+        match client.get_small("channel/stable.json", 1024) {
+            Err(FetchError::Fatal(error)) => {
+                let text = error.to_string().to_ascii_lowercase();
+                assert!(
+                    text.contains("certificate") || text.contains("issuer"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected a fatal certificate error, got {other:?}"),
+        }
+    }
+
+    /// Positive path: the same server is accepted once its CA is in the operating system's
+    /// trust store. On Linux the platform verifier reads that store through
+    /// `rustls-native-certs`, which honours `SSL_CERT_FILE`, so the probe runs in a child
+    /// test process with `SSL_CERT_FILE` pointing at the test CA (the bundled Mozilla roots
+    /// would ignore it). Windows/macOS stores cannot be changed from a unit test: covered by
+    /// the Windows smoke checklist (AV HTTPS scanning root installed).
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[test]
+    fn a_server_certificate_from_a_ca_in_the_os_trust_store_is_accepted() {
+        let pki = test_pki();
+        let port = tls_server(&pki);
+        let dir = tempfile::tempdir().unwrap();
+        let ca_file = dir.path().join("ca.pem");
+        std::fs::write(&ca_file, &pki.ca_pem).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sync::http::tests::os_trust_store_probe",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("SSL_CERT_FILE", &ca_file)
+            .env_remove("SSL_CERT_DIR")
+            .env("PZ13P_TLS_PROBE_URL", format!("https://127.0.0.1:{port}"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "probe failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Run only by the test above, in a child process with `SSL_CERT_FILE` set.
+    #[test]
+    #[ignore = "child process of a_server_certificate_from_a_ca_in_the_os_trust_store_is_accepted"]
+    fn os_trust_store_probe() {
+        let url = std::env::var("PZ13P_TLS_PROBE_URL").expect("PZ13P_TLS_PROBE_URL");
+        let client = super::HttpClient::new(BaseUrl::parse(&url).unwrap(), fast_timeouts());
+        let body = client
+            .get_small("channel/stable.json", 1024)
+            .map_err(FetchError::into_inner)
+            .unwrap();
+        assert_eq!(body, b"ok");
     }
 
     #[test]
