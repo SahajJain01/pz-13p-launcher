@@ -14,8 +14,8 @@ Zomboid install folder for every step that mutates files. Use a staging site and
 for sync and self-update tests unless a step says "production".
 
 Staging builds: the committed `distribution.json` / updater endpoint point at
-`http://127.0.0.1:8787`, which a release build refuses, so staging installers are built with
-`bun run tauri build --debug`. Every `tauri build` needs `TAURI_SIGNING_PRIVATE_KEY` (and
+`http://127.0.0.1:8787` and carry the staging pack and updater public keys, all of which a
+release build refuses, so staging installers are built with `bun run tauri build --debug`. Every `tauri build` needs `TAURI_SIGNING_PRIVATE_KEY` (and
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) set.
 
 ## 1. Native tests on Windows
@@ -52,7 +52,9 @@ Staging builds: the committed `distribution.json` / updater endpoint point at
 
 - [ ] `bun run tauri build` (with the signing key in the environment) produces only the NSIS
       `*-setup.exe` and its `.sig`. Without `TAURI_SIGNING_PRIVATE_KEY` the build fails at
-      the signing step. A release build with the staging `http://` values fails in `build.rs`.
+      the signing step. A release build with the staging `http://` values fails in `build.rs`;
+      so does one with an `https://` URL but the committed staging pack key or staging
+      updater pubkey (message names the staging key).
 - [ ] Fresh install starts, and the app title and icon are correct. Settings > Apps shows
       publisher `administrator` (Tauri's default, kept so the MSI migration below works).
 - [ ] Upgrade over a v0.4.2 `setup.exe` install: install v0.4.2, save a preference, run the
@@ -79,6 +81,9 @@ Staging builds: the committed `distribution.json` / updater endpoint point at
       Expect "Launcher update refused: ..." (`E_BUSY` or `E_GAME_RUNNING`), no installer run,
       and the game session unaffected. Repeat while an Update or Verify files runs in another
       launcher process.
+- [ ] Update now with a corrupt `%APPDATA%\com.administrator.tauri-app\launcher-settings.json`
+      (replace its content with `{`): the native probe still runs (it checks the default
+      install folder), Update now installs, and the corrupt file is unchanged.
 - [ ] Production TLS for the updater: a release build pointed at the production
       `https://` host checks for updates through the Windows certificate store (Caddy's
       Let's Encrypt certificate) and honours the Windows **system proxy** (set one in
@@ -124,12 +129,25 @@ Staging builds: the committed `distribution.json` / updater endpoint point at
       only then Play) works. Kill the launcher during a Delete Data on a large Data folder: the
       install still shows Repair on the next start.
 - [ ] Pack sync TLS against production: Install from the production `https://` host
-      (Let's Encrypt certificate via Caddy) works. Note the result behind an antivirus with
-      HTTPS scanning, if available (expected to fail with a certificate error: sync trusts the
-      built-in public roots only).
-- [ ] Pack sync and the **system proxy**: with only a Windows system proxy configured (no
-      `HTTPS_PROXY` variable), record whether Install works on a network that requires it
-      (expected: it does not; sync uses the proxy environment variables only).
+      (Let's Encrypt certificate via Caddy) works. Then with an antivirus HTTPS scanner (Avast,
+      AVG, Kaspersky, ESET or Bitdefender web shield) or Fiddler with its root installed into
+      the Windows certificate store: Install/Update/Verify still work (pack sync uses the
+      Windows certificate store through the platform verifier, like the updater). With an
+      untrusted certificate (for example Fiddler **without** its root installed) the sync fails
+      at once with a certificate error and is not retried.
+- [ ] Pack sync and the **system proxy**: with only a Windows system proxy configured
+      (Settings > Network > Proxy > manual proxy, no `HTTPS_PROXY` variable) on a network that
+      requires it, Install works and the proxy sees the requests. A PAC script ("Use setup
+      script") or a per-scheme `http=...;https=...` list is not supported (expected: offline).
+- [ ] Verify files while the channel is rolled back: publish r2, install it, re-point the
+      staging channel at the older r1 (`channelOlder`). Play stays allowed, Update is not
+      offered, and Settings > **Verify files** is enabled and repairs a deleted modpack file
+      without changing the installed release (still r2).
+- [ ] Corrupt install state: replace `<install folder>\.pack\installed.json` with `{`. Refresh:
+      the main button says **Install** (no crash, no "could not read" alert); Play
+      is refused with `E_STATE_CORRUPT` text naming the file and Verify files. Delete Data and
+      Delete Everything still work. Verify files (or Install) rebuilds the state
+      (`installed.json.corrupt` kept beside it) and Play works again.
 
 ## 4. Import from a real Workshop copy
 
@@ -143,6 +161,11 @@ Staging builds: the committed `distribution.json` / updater endpoint point at
 - [ ] skippedLinks UI: put a junction inside the Workshop copy's `mods\13thPandemic` (scratch
       copy). The import skips it, the launcher shows the skipped count before the "you can
       unsubscribe" text, and nothing is copied through the junction.
+- [ ] After a successful import, the main panel shows the notice that unsubscribing deletes the
+      Workshop copy, including its saves (copied) and anything played there afterwards.
+- [ ] Power-loss durability of the import (optional, VM only): hard-reset the VM during an
+      import, then import again; every copied file matches the source (imports flush copies
+      before renaming them into place).
 - [ ] Workshop copy with optimizations applied (scratch Game copy): Import and Apply are refused
       with "still has optimizations applied"; **Restore original game files on the old Workshop
       copy** shows the native confirm dialog, restores, and the import runs again.
@@ -197,7 +220,13 @@ Staging builds: the committed `distribution.json` / updater endpoint point at
       Settings (WebView2 native select behaviour; jsdom cannot test this).
 - [ ] Tab order and visible focus through the main panel, the first-run panel, the progress
       panel (Cancel), the launcher update banner and Settings. Focus is not lost when a task
-      ends and its controls disappear.
+      ends and its controls disappear: after **Later** it is on the main button; after a
+      Settings restore of the old Workshop copy, or when a Verify started from Settings ends,
+      it is on Settings' Close button.
+- [ ] Verify files started from Settings in the 800 px window: the progress bar and Cancel
+      appear inside Settings (Modpack section) and Cancel works.
+- [ ] Startup with the update host black-holed (firewall rule dropping it): for up to 10 s the
+      main button says **Checking...**, never **Install**, for an installed player.
 - [ ] Only one `role="alert"` is visible in Settings at a time, and the two Refresh buttons
       (main panel and Settings) have distinct accessible names.
 - [ ] Browser preview via `bun run dev` and `http://localhost:1420/qa/preview.html` at
@@ -237,4 +266,16 @@ unclear.
 - [ ] Prune while a pack is being downloaded: expect `warning: could not delete ...`, a
       non-zero exit, and convergence on the next run.
 - [ ] Record the first full publish's time and peak memory (Task Manager) and `verify` time on
-      the server (Linux reference: 18 min, 1.79 GiB; verify 1 min 47 s, 826 MiB).
+      the server (Linux reference with v0.5.0: 19 min, 1.21 GiB; verify 1 min 47 s,
+      826 MiB).
+- [ ] Pack key rotation on the staging site: build a debug launcher with
+      `pack_public_keys: [old, new]`; it accepts releases signed by either. `publish` with the
+      new key is refused while the live channel is old-key signed, and succeeds with
+      `--previous-public-key <old .pub>` (prints the "signed by the previous pack key" note);
+      the launcher then updates normally. A launcher listing only the old key refuses the new
+      channel (`E_PACK_INTEGRITY`) until it updates itself.
+- [ ] `publish` refuses a `signing_key` inside the pack folder and a pack folder containing a
+      `*.key`/`*.pem`/`*.p12`/`*.pfx` file (lists them; nothing written).
+- [ ] Caddy with the example global block: `C:\pz13p\caddy\data` holds the certificate after
+      the first start (not the LocalSystem profile); after the optional `NT SERVICE\caddy`
+      hardening the service still starts and renews.

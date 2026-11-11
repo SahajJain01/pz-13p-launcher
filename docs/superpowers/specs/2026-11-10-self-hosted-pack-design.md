@@ -269,10 +269,43 @@ Each item was a reviewed ruling during the build; the user-facing docs are `READ
   builds). Release builds with the staging values fail on purpose; staging builds use
   `tauri build --debug`. The updater signature does not bind the version (tauri-cli 2.12
   limitation); downgrade protection is the plugin's "must be newer" rule.
-- **Transport.** Sync uses ureq with rustls and the built-in Mozilla roots (not the Windows
-  certificate store or system proxy); the updater uses the platform verifier and system proxy.
-  Trailing bytes after a range body are fatal (not retried); the zstd decoder caps the window at
-  2^25, so the publisher must never encode with a larger window.
+- **Transport.** Sync uses ureq with rustls and the operating system's certificate verifier
+  (`rustls-platform-verifier`: the Windows certificate store, so antivirus HTTPS scanning and
+  corporate inspection roots are trusted), like the updater. Certificate errors are fatal (not
+  retried). Proxy: `HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` and the Windows (WinINet) system proxy
+  (`ProxyEnable`/`ProxyServer`/`ProxyOverride`); PAC/WPAD and per-scheme proxy lists are not
+  supported. Trailing bytes after a range body are fatal (not retried).
+- **zstd window.** The publisher pins the encoder window to 2^23 (also for the streaming
+  encoder); the launcher's decoder caps the window at 2^25, so a frame from any other encoder
+  setting is refused rather than allocated.
+- **Publisher memory.** Files are compressed in parallel batches of at most 128 MiB raw, and
+  files of 32 MiB or more are compressed straight from disk in chunks (a large incompressible
+  file is read again and stored raw), so the raw pack is never held in memory. Full-pack peak
+  RSS: see `docs/qa/v0.5.0-e2e-evidence.md`.
+- **Pack key list and rotation.** `distribution.json` holds `pack_public_keys` (1 to 4 keys; the
+  legacy single `pack_public_key` is still read, not both); a channel signed by any listed key
+  is accepted. `publish --previous-public-key` (`previous_public_key` in `publish.toml`) lets a
+  publish replace a live channel that verifies only with that earlier key; otherwise such a
+  channel is refused as before. The rotation runbook is in `docs/publishing.md` §7a.
+- **Release builds refuse staging values.** `build.rs`/`updater_config::check` and
+  `distribution::parse` refuse, in builds without debug assertions, the committed staging pack
+  public key and staging updater public key (key id `982DF172212A042F`) in addition to any
+  plain-http/loopback URL.
+- **Corrupt install state.** An unreadable `.pack/installed.json` reads as "no known release,
+  needs repair" for status (`get_install_state`, `check_pack_update`), Play refuses with
+  `E_STATE_CORRUPT` (the message names the file and the recovery), Delete Data/Everything run
+  (`needsRepair` is recorded before Delete Everything's phase marker), and the next
+  `sync_pack`/`verify_pack` rebuilds it with a full re-hash and no deletes (the bad file is kept
+  as `installed.json.corrupt`).
+- **Verify during a rollback.** While the channel is older than the installed release,
+  `sync_pack` refuses (`E_DOWNGRADE`) but `verify_pack` on a complete install repairs against
+  the installed release's manifest (stored, or fetched again by its hash) without changing the
+  release, so Repair after Delete Data/Everything works during a rollback.
+- **Self-update probe fallback.** `prepare_self_update` probes the default install root when the
+  settings file is corrupt (`InvalidSettings`), and names this launcher's own Play session when
+  it holds the lock.
+- **Import durability.** Workshop import writes copies to temporaries, flushes each batch (256
+  files or 256 MiB, in parallel) and only then renames them into place.
 - **Empty folders** are not part of the manifest, so a fresh install does not recreate them;
   sync prunes only folders its own deletes left empty.
 - **Publisher.** Extra `verify` command; `publish.toml`; exit code 2 when the new release is live
