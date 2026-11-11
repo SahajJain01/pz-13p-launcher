@@ -3,7 +3,8 @@
 //! to the player. The UI matches only on the code and strips the prefix for display; the
 //! wording can change freely.
 //!
-//! The code list lives here only. `src-tauri/tests/fixtures/error-codes.json` lists the same
+//! The code list lives here only, in the single [`error_codes!`] invocation that generates
+//! the enum, its strings and `ErrorCode::ALL`. `src-tauri/tests/fixtures/error-codes.json` lists the same
 //! codes and is asserted both by `every_code_is_in_the_shared_fixture` below and by the
 //! frontend suite against `src/native-errors.ts`, so neither side can drift.
 use std::fmt;
@@ -12,135 +13,86 @@ use serde::{Serialize, Serializer};
 
 use crate::error::BackendError;
 
-/// Stable machine codes. Never rename a code; add a new one instead.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ErrorCode {
-    /// The player cancelled (native confirmation, or Cancel during sync/verify/import).
-    Cancelled,
-    /// Project Zomboid runs; maintenance refuses.
-    GameRunning,
-    /// Project Zomboid runs; Play refuses.
-    GameAlreadyRunning,
-    /// The maintenance lock is held, or another pack operation runs in this launcher.
-    Busy,
-    /// The Steam Workshop copy still owns applied optimizations (Apply or import refused).
-    WorkshopOptimized,
-    /// The Steam Workshop copy is reached through a symbolic link or junction, so its
-    /// optimization state cannot be checked (Apply or import refused).
-    WorkshopLinked,
-    /// The Steam Workshop copy holds an unfinished v0.4 Delete Everything marker (Apply or
-    /// import refused).
-    WorkshopDeleteInterrupted,
-    /// The modpack is not installed (Play).
-    NotInstalled,
-    /// The import target already holds an install.
-    AlreadyInstalled,
-    /// An update did not finish; the next sync finishes it.
-    UpdateInterrupted,
-    /// The install is behind the reachable channel (Play).
-    Behind,
-    /// Delete Data / Delete Everything removed modpack files; Verify files repairs them.
-    NeedsRepair,
-    /// The update server could not be reached.
-    Offline,
-    /// The published release is older than the installed one (sync refuses the downgrade).
-    Downgrade,
-    /// Signed release data or local pack state failed verification.
-    PackIntegrity,
-    /// Files on disk block the release layout.
-    PackConflict,
-    /// A supplied path or folder is not acceptable.
-    InvalidPath,
-    /// The install folder holds content and cannot be used or replaced.
-    RootNotEmpty,
-    /// No install folder has been chosen.
-    NoInstallRoot,
-    /// No Steam Workshop copy was found (import).
-    NoWorkshop,
-    InvalidManifest,
-    InvalidSettings,
-    InvalidArchive,
-    NotFound,
-    RootMismatch,
-    SourceChanged,
-    DestinationChanged,
-    Io,
-    /// Steam or the game could not be started.
-    LaunchFailed,
-    /// Anything without a more specific code (a panicked worker, dialog failure, ...).
-    Internal,
+/// Declares [`ErrorCode`], [`ErrorCode::as_str`] and [`ErrorCode::ALL`] from one list, so a
+/// code can never be missing from `ALL` or lack its string (Task 8 item 7). The order is the
+/// fixture order.
+macro_rules! error_codes {
+    ($($(#[$doc:meta])* $variant:ident => $code:literal,)+) => {
+        /// Stable machine codes. Never rename a code; add a new one instead.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(crate) enum ErrorCode {
+            $($(#[$doc])* $variant,)+
+        }
+
+        impl ErrorCode {
+            /// Every code, in fixture order.
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub(crate) const ALL: &'static [ErrorCode] = &[$(Self::$variant,)+];
+
+            pub(crate) const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+        }
+    };
 }
 
-impl ErrorCode {
-    /// Every code, in fixture order (the fixture test keeps it complete).
-    #[cfg(test)]
-    pub(crate) const ALL: [ErrorCode; 30] = [
-        Self::Cancelled,
-        Self::GameRunning,
-        Self::GameAlreadyRunning,
-        Self::Busy,
-        Self::WorkshopOptimized,
-        Self::WorkshopLinked,
-        Self::WorkshopDeleteInterrupted,
-        Self::NotInstalled,
-        Self::AlreadyInstalled,
-        Self::UpdateInterrupted,
-        Self::Behind,
-        Self::NeedsRepair,
-        Self::Offline,
-        Self::Downgrade,
-        Self::PackIntegrity,
-        Self::PackConflict,
-        Self::InvalidPath,
-        Self::RootNotEmpty,
-        Self::NoInstallRoot,
-        Self::NoWorkshop,
-        Self::InvalidManifest,
-        Self::InvalidSettings,
-        Self::InvalidArchive,
-        Self::NotFound,
-        Self::RootMismatch,
-        Self::SourceChanged,
-        Self::DestinationChanged,
-        Self::Io,
-        Self::LaunchFailed,
-        Self::Internal,
-    ];
-
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cancelled => "E_CANCELLED",
-            Self::GameRunning => "E_GAME_RUNNING",
-            Self::GameAlreadyRunning => "E_GAME_ALREADY_RUNNING",
-            Self::Busy => "E_BUSY",
-            Self::WorkshopOptimized => "E_WORKSHOP_OPTIMIZED",
-            Self::WorkshopLinked => "E_WORKSHOP_LINKED",
-            Self::WorkshopDeleteInterrupted => "E_WORKSHOP_DELETE_INTERRUPTED",
-            Self::NotInstalled => "E_NOT_INSTALLED",
-            Self::AlreadyInstalled => "E_ALREADY_INSTALLED",
-            Self::UpdateInterrupted => "E_UPDATE_INTERRUPTED",
-            Self::Behind => "E_BEHIND",
-            Self::NeedsRepair => "E_NEEDS_REPAIR",
-            Self::Offline => "E_OFFLINE",
-            Self::Downgrade => "E_DOWNGRADE",
-            Self::PackIntegrity => "E_PACK_INTEGRITY",
-            Self::PackConflict => "E_PACK_CONFLICT",
-            Self::InvalidPath => "E_INVALID_PATH",
-            Self::RootNotEmpty => "E_ROOT_NOT_EMPTY",
-            Self::NoInstallRoot => "E_NO_INSTALL_ROOT",
-            Self::NoWorkshop => "E_NO_WORKSHOP",
-            Self::InvalidManifest => "E_INVALID_MANIFEST",
-            Self::InvalidSettings => "E_INVALID_SETTINGS",
-            Self::InvalidArchive => "E_INVALID_ARCHIVE",
-            Self::NotFound => "E_NOT_FOUND",
-            Self::RootMismatch => "E_ROOT_MISMATCH",
-            Self::SourceChanged => "E_SOURCE_CHANGED",
-            Self::DestinationChanged => "E_DESTINATION_CHANGED",
-            Self::Io => "E_IO",
-            Self::LaunchFailed => "E_LAUNCH_FAILED",
-            Self::Internal => "E_INTERNAL",
-        }
-    }
+error_codes! {
+    /// The player cancelled (native confirmation, or Cancel during sync/verify/import).
+    Cancelled => "E_CANCELLED",
+    /// Project Zomboid runs; maintenance refuses.
+    GameRunning => "E_GAME_RUNNING",
+    /// Project Zomboid runs; Play refuses.
+    GameAlreadyRunning => "E_GAME_ALREADY_RUNNING",
+    /// The maintenance lock is held, or another pack operation runs in this launcher.
+    Busy => "E_BUSY",
+    /// The Steam Workshop copy still owns applied optimizations (Apply or import refused).
+    WorkshopOptimized => "E_WORKSHOP_OPTIMIZED",
+    /// The Steam Workshop copy is reached through a symbolic link or junction, so its
+    /// optimization state cannot be checked (Apply or import refused).
+    WorkshopLinked => "E_WORKSHOP_LINKED",
+    /// The Steam Workshop copy holds an unfinished v0.4 Delete Everything marker (Apply or
+    /// import refused).
+    WorkshopDeleteInterrupted => "E_WORKSHOP_DELETE_INTERRUPTED",
+    /// The modpack is not installed (Play).
+    NotInstalled => "E_NOT_INSTALLED",
+    /// The import target already holds an install.
+    AlreadyInstalled => "E_ALREADY_INSTALLED",
+    /// An update did not finish; the next sync finishes it.
+    UpdateInterrupted => "E_UPDATE_INTERRUPTED",
+    /// The install is behind the reachable channel (Play).
+    Behind => "E_BEHIND",
+    /// Delete Data / Delete Everything removed modpack files; Verify files repairs them.
+    NeedsRepair => "E_NEEDS_REPAIR",
+    /// The update server could not be reached.
+    Offline => "E_OFFLINE",
+    /// The published release is older than the installed one (sync refuses the downgrade).
+    Downgrade => "E_DOWNGRADE",
+    /// Signed release data or local pack state failed verification.
+    PackIntegrity => "E_PACK_INTEGRITY",
+    /// Files on disk block the release layout.
+    PackConflict => "E_PACK_CONFLICT",
+    /// A supplied path or folder is not acceptable.
+    InvalidPath => "E_INVALID_PATH",
+    /// The install folder holds content and cannot be used or replaced.
+    RootNotEmpty => "E_ROOT_NOT_EMPTY",
+    /// No install folder has been chosen.
+    NoInstallRoot => "E_NO_INSTALL_ROOT",
+    /// No Steam Workshop copy was found (import).
+    NoWorkshop => "E_NO_WORKSHOP",
+    InvalidManifest => "E_INVALID_MANIFEST",
+    InvalidSettings => "E_INVALID_SETTINGS",
+    InvalidArchive => "E_INVALID_ARCHIVE",
+    NotFound => "E_NOT_FOUND",
+    RootMismatch => "E_ROOT_MISMATCH",
+    SourceChanged => "E_SOURCE_CHANGED",
+    DestinationChanged => "E_DESTINATION_CHANGED",
+    Io => "E_IO",
+    /// Steam or the game could not be started.
+    LaunchFailed => "E_LAUNCH_FAILED",
+    /// Anything without a more specific code (a panicked worker, dialog failure, ...).
+    Internal => "E_INTERNAL",
 }
 
 impl BackendError {
@@ -233,6 +185,24 @@ mod tests {
                     .all(|c| c.is_ascii_uppercase() || c == '_'),
                 "{code}"
             );
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_with_its_own_string() {
+        // `as_str` is an exhaustive match generated from the same list as `ALL`, so a variant
+        // missing from `ALL` cannot compile; this pins that each entry maps to a distinct code
+        // derived from its variant name.
+        for code in ErrorCode::ALL {
+            let name = format!("{code:?}");
+            let mut expected = String::from("E");
+            for c in name.chars() {
+                if c.is_ascii_uppercase() {
+                    expected.push('_');
+                }
+                expected.push(c.to_ascii_uppercase());
+            }
+            assert_eq!(code.as_str(), expected, "{name}");
         }
     }
 
