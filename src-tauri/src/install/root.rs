@@ -589,7 +589,7 @@ pub(crate) fn installed_summary(
     root: Option<&Path>,
 ) -> BackendResult<Option<sync::InstalledState>> {
     match root {
-        Some(root) => sync::installed_release(root),
+        Some(root) => sync::installed_release_for_status(root),
         None => Ok(None),
     }
 }

@@ -57,7 +57,7 @@ use pack_core::{
 };
 
 pub(crate) use estimate::check_update;
-pub(crate) use fetch::RetrySettings;
+pub(crate) use fetch::{flush_files, RetrySettings};
 pub(crate) use http::HttpTimeouts;
 // `NoProgress` and `SyncProgressReport` are for callers (tests now, Tauri commands in Task 4).
 #[cfg_attr(not(test), allow(unused_imports))]
@@ -181,23 +181,44 @@ pub(crate) struct SyncOutcome {
     pub(crate) unchanged_files: u64,
 }
 
-/// Reads the installed release without taking the lock or changing anything (status display;
-/// works while the game runs). `None` when the root or `installed.json` does not exist.
+/// Reads the installed release without taking the lock or changing anything (works while
+/// the game runs). `None` when the root or `installed.json` does not exist. A corrupt
+/// `installed.json` is `Refused(StateCorrupt)` (Play names the recovery).
 pub(crate) fn installed_release(root: &Path) -> BackendResult<Option<InstalledState>> {
+    match state_dir(root)? {
+        Some(state) => state.load_installed(),
+        None => Ok(None),
+    }
+}
+
+/// [`installed_release`] for the status display: a corrupt `installed.json` reads as an
+/// install with no known release that needs repair, so the UI offers Verify files/Install
+/// (which rebuild it) instead of failing.
+pub(crate) fn installed_release_for_status(root: &Path) -> BackendResult<Option<InstalledState>> {
+    match state_dir(root)? {
+        Some(state) => state.load_installed_lenient().map(|(state, _)| state),
+        None => Ok(None),
+    }
+}
+
+fn state_dir(root: &Path) -> BackendResult<Option<StateDir>> {
     if fs::symlink_metadata(root).is_err() {
         return Ok(None);
     }
     let root = canonical_directory(root)?;
-    let pack = PackRoot::from_workshop(&long_path(&root));
-    StateDir::new(&pack).load_installed()
+    Ok(Some(StateDir::new(&PackRoot::from_workshop(&long_path(
+        &root,
+    )))))
 }
 
 /// Records `needsRepair` in `installed.json` after Delete Data / Delete Everything removed
 /// files from the install. `pack` is the canonical root from the maintenance lock (held by
-/// the caller). No-op when nothing is installed.
+/// the caller). No-op when nothing is installed, and when `installed.json` is corrupt (it
+/// already reads as needing repair, and the next sync/verify rebuilds it), so a damaged
+/// state file never blocks the cleanup.
 pub(crate) fn mark_needs_repair_locked(pack: &PackRoot) -> BackendResult<()> {
     let state = StateDir::new(&PackRoot::from_workshop(&long_path(pack.root())));
-    match state.load_installed()? {
+    match state.load_installed_lenient()?.0 {
         Some(mut installed) if !installed.needs_repair => {
             installed.needs_repair = true;
             state.write_installed(&installed)
@@ -356,6 +377,8 @@ fn check_downgrade(
 
 struct Engine<'a> {
     config: &'a SyncConfig,
+    /// `config.mode`, raised to `Verify` when `installed.json` was corrupt.
+    mode: std::cell::Cell<SyncMode>,
     pack: PackRoot,
     state: StateDir,
     client: HttpClient,
@@ -384,6 +407,7 @@ pub(crate) fn sync(
     state.ensure_dirs()?;
     let engine = Engine {
         config,
+        mode: std::cell::Cell::new(config.mode),
         state,
         pack,
         client: HttpClient::new(base, config.timeouts),
@@ -447,7 +471,15 @@ impl Engine<'_> {
     fn run(&self) -> BackendResult<SyncOutcome> {
         self.tracker.start(SyncPhase::Checking, 0, 0);
         progress::check_cancel(self.cancel)?;
-        let installed = self.state.load_installed()?.unwrap_or_default();
+        let (installed, corrupt) = self.state.load_installed_lenient()?;
+        let installed = installed.unwrap_or_default();
+        if corrupt {
+            // Rebuild from the channel: no installed manifest is known (so nothing is
+            // deleted) and every file is re-hashed. The commit rewrites installed.json.
+            eprintln!("pack sync: installed.json is corrupt; rebuilding it with a full verify");
+            self.state.keep_corrupt_installed();
+            self.mode.set(SyncMode::Verify);
+        }
         let channel = fetch_channel_with(&self.client, self.config, self.cancel)?;
         let target = match check_downgrade(&installed, &channel, self.config.allow_downgrade) {
             Ok(()) => ReleaseRef {
@@ -497,7 +529,7 @@ impl Engine<'_> {
     /// or fetched again). Only for a complete install: interrupted targets keep the refusal.
     fn repair_target_while_rolled_back(&self, installed: &InstalledState) -> Option<ReleaseRef> {
         let complete = installed.in_progress.is_none() && installed.interrupted.is_empty();
-        match (&self.config.mode, &installed.release) {
+        match (&self.mode.get(), &installed.release) {
             (SyncMode::Verify, Some(release)) if complete => Some(release.clone()),
             _ => None,
         }
@@ -612,7 +644,7 @@ impl Engine<'_> {
             .map(|file| file.path.as_str())
             .collect();
         let index = self.state.load_index();
-        let use_index = self.config.mode == SyncMode::Normal;
+        let use_index = self.mode.get() == SyncMode::Normal;
         let mut local = scan(
             &self.pack,
             &paths,

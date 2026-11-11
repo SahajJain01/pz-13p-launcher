@@ -197,6 +197,11 @@ fn delete_everything_locked_with_hook(
         _ => None,
     };
     let destination_identity = game_root.as_deref().map(paths::root_identity).transpose()?;
+    // Recorded before anything is deleted (crash-safe); see `delete_data_resolving_game_root`.
+    // Also before the phase marker is written: a failure here (an unreadable install state
+    // reads as already needing repair, so only I/O errors remain) must not leave a marker
+    // that blocks every other command.
+    sync::mark_needs_repair_locked(maintenance.pack())?;
     let state = match existing_state {
         Some(state) if state.destination_root == destination_identity => state,
         Some(_) => {
@@ -214,8 +219,6 @@ fn delete_everything_locked_with_hook(
             state
         }
     };
-    // Recorded before anything is deleted (crash-safe); see `delete_data_resolving_game_root`.
-    sync::mark_needs_repair_locked(maintenance.pack())?;
     if matches!(state.phase, DeleteEverythingPhase::ClearingData) {
         cleanup::clear_data_root(&maintenance.pack().data_root(), CleanupMode::Everything)?;
         lock::write_delete_everything_state(maintenance.pack(), &state.cleared())?;

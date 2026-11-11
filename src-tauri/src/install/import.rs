@@ -21,6 +21,12 @@
 //! source (a save the player changed meanwhile is copied again). Staging temporaries live in
 //! `<root>/.pack/import/`, outside the pack tree; whatever an earlier import left there
 //! (files, folders, links) is removed first without following links.
+//!
+//! Durability: copies are written to temporaries in batches, each batch is flushed to disk
+//! (in parallel, `sync::flush_files`) and only then renamed into place. A rename can survive
+//! a power loss that the data does not; since a resumed import skips any destination whose
+//! size and modification time match, an unflushed copy could otherwise stay corrupt for good.
+//! A cancelled import still flushes and places the copies of its current batch.
 use std::{
     ffi::OsString,
     fs,
@@ -171,13 +177,74 @@ fn remove_scratch_entry(install: &Path, scratch: &Path, path: &Path) -> BackendR
     ensure_existing_components_safe(install, scratch)
 }
 
-/// Copies one file through a temporary in `<root>/.pack/import/`, then renames it into place.
+/// Copies are flushed and placed once a batch holds this many files or bytes.
+const PLACE_BATCH_FILES: usize = 256;
+const PLACE_BATCH_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: `copy <relative>`, `flush <count>` and `place <relative>` in order.
+    pub(crate) static IMPORT_OPS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn log_op(_op: impl FnOnce() -> String) {
+    #[cfg(test)]
+    IMPORT_OPS.with(|ops| {
+        if let Some(ops) = ops.borrow_mut().as_mut() {
+            ops.push(_op());
+        }
+    });
+}
+
+/// `a/b/c` for logs.
+fn relative_text(parts: &[OsString]) -> String {
+    parts
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Copied temporaries waiting for their flush and rename.
+#[derive(Default)]
+struct Batch {
+    entries: Vec<(PathBuf, PathBuf, String)>,
+    bytes: u64,
+}
+
+impl Batch {
+    fn is_full(&self) -> bool {
+        self.entries.len() >= PLACE_BATCH_FILES || self.bytes >= PLACE_BATCH_BYTES
+    }
+
+    /// Flushes every temporary to disk, then renames each into place.
+    fn place(&mut self, install_root: &Path, cancel: &AtomicBool) -> BackendResult<()> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        let temporaries: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .map(|(temporary, _, _)| temporary.clone())
+            .collect();
+        crate::sync::flush_files(install_root, &temporaries, cancel)?;
+        log_op(|| format!("flush {}", temporaries.len()));
+        for (temporary, destination, relative) in self.entries.drain(..) {
+            rename_file_no_reparse(install_root, &temporary, &destination)?;
+            log_op(|| format!("place {relative}"));
+        }
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+/// Copies one file into a temporary in `<root>/.pack/import/` (placed later by [`Batch`]).
 fn copy_file(
     workshop_root: &Path,
     source: &Path,
     install_root: &Path,
     temporary: &Path,
-    destination: &Path,
     cancel: &AtomicBool,
     mut copied: impl FnMut(u64),
 ) -> BackendResult<()> {
@@ -214,7 +281,7 @@ fn copy_file(
         .set_modified(modified)
         .map_err(|error| BackendError::io("set modification time", temporary, error))?;
     drop(output);
-    rename_file_no_reparse(install_root, temporary, destination)
+    Ok(())
 }
 
 /// Runs the import (see the module docs). `workshop` is the detected Workshop item and
@@ -305,11 +372,71 @@ pub(crate) fn import_workshop(
         let entry = entry.map_err(|error| BackendError::io("scan directory", &scratch, error))?;
         remove_scratch_entry(install, &scratch, &entry.path())?;
     }
-    let temporary = scratch.join(format!("{}.part", std::process::id()));
     let mut result = ImportResult {
         skipped_links: plan.skipped_links,
         ..ImportResult::default()
     };
+    let mut batch = Batch::default();
+    let copied = copy_files(
+        &plan,
+        &CopyContext {
+            workshop: &workshop,
+            source: &source,
+            target: &target,
+            install,
+            scratch: &scratch,
+            report,
+            cancel,
+        },
+        &mut event,
+        &mut result,
+        &mut batch,
+    )
+    .and_then(|()| batch.place(install, cancel));
+    if let Err(error) = copied {
+        // Keep the promise of the cancel message: copies finished so far are placed (flushed
+        // first). Best effort; the original error is what the player sees.
+        let _ = batch.place(install, &AtomicBool::new(false));
+        return Err(error);
+    }
+    remove_empty_dir_no_reparse(install, &scratch)?;
+
+    // Step 3: carry the Workshop item's preferences over to the install root's key.
+    settings::copy_preferences(config, &workshop, &install_root)?;
+    drop(install_lock);
+    drop(workshop_lock);
+    Ok(result)
+}
+
+struct CopyContext<'a> {
+    workshop: &'a Path,
+    source: &'a Path,
+    target: &'a Path,
+    install: &'a Path,
+    scratch: &'a Path,
+    report: &'a dyn Fn(ProgressEvent),
+    cancel: &'a AtomicBool,
+}
+
+/// Step 2's copy loop: skips current copies, copies the rest into batched temporaries and
+/// places each full batch.
+fn copy_files(
+    plan: &Plan,
+    context: &CopyContext<'_>,
+    event: &mut ProgressEvent,
+    result: &mut ImportResult,
+    batch: &mut Batch,
+) -> BackendResult<()> {
+    let CopyContext {
+        workshop,
+        source,
+        target,
+        install,
+        scratch,
+        report,
+        cancel,
+    } = *context;
+    let mut counter = 0_u64;
     for file in &plan.files {
         check_cancel(cancel)?;
         let from = join(&source, &file.relative);
@@ -330,35 +457,30 @@ pub(crate) fn import_workshop(
             reject_reparse(&to)?;
             event.done_bytes = event.done_bytes.saturating_add(file.size);
         } else {
-            let base = event;
+            let base = *event;
             let mut written = 0_u64;
-            copy_file(
-                &workshop,
-                &from,
-                install,
-                &temporary,
-                &to,
-                cancel,
-                |bytes| {
-                    written += bytes;
-                    report(ProgressEvent {
-                        done_bytes: base.done_bytes.saturating_add(written),
-                        ..base
-                    });
-                },
-            )?;
+            let temporary = scratch.join(format!("{}-{counter}.part", std::process::id()));
+            counter += 1;
+            copy_file(workshop, &from, install, &temporary, cancel, |bytes| {
+                written += bytes;
+                report(ProgressEvent {
+                    done_bytes: base.done_bytes.saturating_add(written),
+                    ..base
+                });
+            })?;
+            let relative = relative_text(&file.relative);
+            log_op(|| format!("copy {relative}"));
+            batch.entries.push((temporary, to, relative));
+            batch.bytes = batch.bytes.saturating_add(written);
             event.done_bytes = base.done_bytes.saturating_add(written);
             result.copied_files += 1;
             result.copied_bytes = result.copied_bytes.saturating_add(written);
+            if batch.is_full() {
+                batch.place(install, cancel)?;
+            }
         }
         event.done_files += 1;
-        report(event);
+        report(*event);
     }
-    remove_empty_dir_no_reparse(install, &scratch)?;
-
-    // Step 3: carry the Workshop item's preferences over to the install root's key.
-    settings::copy_preferences(config, &workshop, &install_root)?;
-    drop(install_lock);
-    drop(workshop_lock);
-    Ok(result)
+    Ok(())
 }

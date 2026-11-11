@@ -56,7 +56,7 @@ pub(crate) fn check_update(root: Option<&Path>, config: &SyncConfig) -> BackendR
         _ => None,
     };
     let installed = match &state {
-        Some(state) => state.load_installed()?,
+        Some(state) => state.load_installed_lenient()?.0,
         None => None,
     };
     let complete = installed.as_ref().and_then(|installed| {

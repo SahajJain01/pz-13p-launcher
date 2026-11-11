@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{BackendError, BackendResult},
+    ipc_error::ErrorCode,
     paths::{
         create_dir_all_no_reparse, ensure_existing_components_safe, open_read_no_reparse_for,
         open_write_no_reparse, reject_open_handle_reparse, remove_file_no_reparse,
@@ -99,6 +100,17 @@ pub(super) fn mtime_ns(metadata: &fs::Metadata) -> Option<u64> {
     u64::try_from(since.as_nanos()).ok()
 }
 
+/// The player-facing refusal for an unreadable `installed.json`.
+fn state_corrupt(path: &Path, detail: &str) -> BackendError {
+    BackendError::Refused(
+        ErrorCode::StateCorrupt,
+        format!(
+            "The modpack's install state file {} is damaged ({detail}). Run Verify files in Settings (or Install) to rebuild it: every file is checked against the published release and your own files are kept. If that does not work, rename or delete that file, then run Verify files.",
+            path.display()
+        ),
+    )
+}
+
 /// Paths and file I/O for `<root>/.pack/`. `pack` must be the canonical root from the
 /// maintenance lock for anything that writes.
 pub(super) struct StateDir {
@@ -129,23 +141,53 @@ impl StateDir {
             .join(format!("{sha256}.json.zst"))
     }
 
-    /// Reads `installed.json`; `None` when absent (never installed).
+    /// Reads `installed.json`; `None` when absent (never installed). A file that cannot be
+    /// parsed (or has another format) is `Refused(StateCorrupt)` naming the recovery.
     pub(super) fn load_installed(&self) -> BackendResult<Option<InstalledState>> {
         let path = self.dir.join(INSTALLED_FILE);
-        let Some(bytes) = self.read_optional(&path, MAX_INSTALLED_JSON_BYTES)? else {
-            return Ok(None);
+        let bytes = match self.read_optional(&path, MAX_INSTALLED_JSON_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
+            // Over the size limit: as damaged as unparsable.
+            Err(BackendError::PackIntegrity(detail)) => return Err(state_corrupt(&path, &detail)),
+            Err(error) => return Err(error),
         };
-        let state: InstalledState = serde_json::from_slice(&bytes).map_err(|error| {
-            BackendError::PackIntegrity(format!("{} is malformed: {error}", path.display()))
-        })?;
+        let state: InstalledState = serde_json::from_slice(&bytes)
+            .map_err(|error| state_corrupt(&path, &format!("malformed: {error}")))?;
         if state.format != STATE_FORMAT {
-            return Err(BackendError::PackIntegrity(format!(
-                "{} has unsupported format {}",
-                path.display(),
-                state.format
-            )));
+            return Err(state_corrupt(
+                &path,
+                &format!("unsupported format {}", state.format),
+            ));
         }
         Ok(Some(state))
+    }
+
+    /// [`load_installed`](Self::load_installed) for status and repair: a corrupt file reads
+    /// as an install with no known release that needs repair (`needsRepair`), so the UI
+    /// offers Verify files / Install, and a sync or verify rebuilds the state from the
+    /// channel (a full re-hash; no deletes, as no installed manifest is known). The second
+    /// value is true when the file was corrupt. Other errors (I/O) still fail.
+    pub(super) fn load_installed_lenient(&self) -> BackendResult<(Option<InstalledState>, bool)> {
+        match self.load_installed() {
+            Err(BackendError::Refused(ErrorCode::StateCorrupt, _)) => Ok((
+                Some(InstalledState {
+                    needs_repair: true,
+                    ..InstalledState::default()
+                }),
+                true,
+            )),
+            other => other.map(|state| (state, false)),
+        }
+    }
+
+    /// Keeps a copy of a corrupt `installed.json` as `installed.json.corrupt` (for
+    /// diagnosis) before a sync rebuilds it. Best effort.
+    pub(super) fn keep_corrupt_installed(&self) {
+        let path = self.dir.join(INSTALLED_FILE);
+        if let Ok(Some(bytes)) = self.read_optional(&path, MAX_INSTALLED_JSON_BYTES) {
+            let _ = self.write_atomic(&format!("{INSTALLED_FILE}.corrupt"), &bytes);
+        }
     }
 
     pub(super) fn write_installed(&self, state: &InstalledState) -> BackendResult<()> {

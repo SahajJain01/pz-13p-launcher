@@ -775,6 +775,41 @@ fn import_can_be_cancelled_and_resumed() {
     );
 }
 
+/// Fix wave FN-2: every imported copy is flushed to disk before it is renamed into place
+/// (a resumed import skips destinations by size and mtime, so an unflushed copy that
+/// survived a power loss as zeroes would never be repaired).
+#[test]
+fn imported_copies_are_flushed_before_they_are_renamed_into_place() {
+    use super::import::IMPORT_OPS;
+    let env = Env::new();
+    let workshop = Workshop::new(&env);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    IMPORT_OPS.with(|ops| *ops.borrow_mut() = Some(Vec::new()));
+    let result = import(&env, &workshop);
+    let ops = IMPORT_OPS.with(|ops| ops.borrow_mut().take()).unwrap();
+    let imported = result.unwrap();
+    let placed: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| op.strip_prefix("place "))
+        .collect();
+    assert_eq!(placed.len() as u64, imported.copied_files, "{ops:?}");
+    for relative in placed {
+        let copy = ops
+            .iter()
+            .position(|op| *op == format!("copy {relative}"))
+            .unwrap();
+        let place = ops
+            .iter()
+            .position(|op| *op == format!("place {relative}"))
+            .unwrap();
+        assert!(
+            ops[copy..place].iter().any(|op| op.starts_with("flush ")),
+            "{relative} renamed before a flush: {ops:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Progress throttling
 // ---------------------------------------------------------------------------------------
@@ -1466,6 +1501,83 @@ fn deletes_mark_the_install_for_repair_until_a_sync_or_verify_finishes() {
     let synced = env.sync(SyncMode::Normal).unwrap();
     assert_eq!(synced.files, 0);
     assert!(installed_json(&install).get("needsRepair").is_none());
+    prepare(&install, &online).unwrap();
+}
+
+/// Fix wave FN-3: a corrupt `.pack/installed.json` never wedges the install. Status reports
+/// it as needing repair, Play refuses with E_STATE_CORRUPT naming the recovery, both Deletes
+/// still run (Delete Everything leaves no marker behind), and Verify files rebuilds it.
+#[test]
+fn a_corrupt_installed_state_is_reported_and_rebuilt_by_verify() {
+    use crate::ipc_error::{CommandError, ErrorCode};
+
+    let mut env = Env::new();
+    let mut files = release_files();
+    files.push(managed("Zomboid/Server/servertest.ini", text("server", 4)));
+    env.site.publish("r1", "2026-11-10T10:00:00Z", &files);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    env.sync(SyncMode::Normal).unwrap();
+    let default_root = env.path("default");
+    let anchors = roots::Anchors {
+        config: &env.config,
+        default_root: &default_root,
+        workshop: None,
+    };
+    let path = install.to_string_lossy().into_owned();
+    let confirmed = crate::maintenance::Confirmed::for_test();
+    let state_file = install.join(".pack/installed.json");
+    let corrupt = |format: bool| {
+        if format {
+            fs::write(&state_file, br#"{"format":99}"#).unwrap();
+        } else {
+            fs::write(&state_file, b"{ not json").unwrap();
+        }
+    };
+
+    for format in [false, true] {
+        corrupt(format);
+        // Status: no release known, needs repair (the UI offers Verify files / Install).
+        let state = install_state(&env.config, &default_root, None).unwrap();
+        assert_eq!(state.installed_release, None);
+        assert!(state.needs_repair && !state.in_progress);
+        for config in [env.sync_config(), env.offline_config()] {
+            let check = check_pack_update(&env.config, &config).unwrap();
+            assert!(check.needs_repair && !check.up_to_date, "{check:?}");
+        }
+        // Play: a clear code and the recovery.
+        let online = launch::channel_check(&env.sync_config()).unwrap();
+        let error = prepare(&install, &online).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::StateCorrupt, "{error}");
+        let text = CommandError::from(error).to_string();
+        assert!(text.starts_with("[E_STATE_CORRUPT] "), "{text}");
+        assert!(text.contains("Verify files") && text.contains("installed.json"));
+    }
+
+    // Both Deletes run on a corrupt state; Delete Everything finishes and leaves no marker.
+    crate::maintenance::delete_data_at_path(&confirmed, &anchors, &path).unwrap();
+    crate::maintenance::delete_everything_at_path(&confirmed, &anchors, &path).unwrap();
+    let marker = PackRoot::from_workshop(&install)
+        .launcher_root()
+        .join(super::DELETE_EVERYTHING_MARKER);
+    assert!(!marker.exists());
+    let server = pack_file(&install, "Zomboid/Server/servertest.ini");
+    assert!(!server.exists());
+
+    // Verify files rebuilds the state (the damaged file is kept for diagnosis) and repairs.
+    env.sync(SyncMode::Verify).unwrap();
+    assert_eq!(fs::read(&server).unwrap(), text("server", 4));
+    let rebuilt = installed_json(&install);
+    assert_eq!(rebuilt["release"]["release"], "r1");
+    assert!(rebuilt.get("needsRepair").is_none());
+    assert!(install.join(".pack/installed.json.corrupt").exists());
+    let online = launch::channel_check(&env.sync_config()).unwrap();
+    prepare(&install, &online).unwrap();
+
+    // A normal sync (Install) rebuilds a corrupt state as well.
+    corrupt(false);
+    env.sync(SyncMode::Normal).unwrap();
+    assert_eq!(installed_json(&install)["release"]["release"], "r1");
     prepare(&install, &online).unwrap();
 }
 

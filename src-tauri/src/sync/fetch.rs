@@ -469,7 +469,7 @@ impl Fetcher<'_> {
 }
 
 /// Flushes the regular files `paths` (below `root`) to disk, [`FLUSH_THREADS`] at a time.
-pub(super) fn flush_files(
+pub(crate) fn flush_files(
     root: &Path,
     paths: &[PathBuf],
     cancel: &AtomicBool,

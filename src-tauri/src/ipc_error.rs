@@ -65,6 +65,9 @@ error_codes! {
     Behind => "E_BEHIND",
     /// Delete Data / Delete Everything removed modpack files; Verify files repairs them.
     NeedsRepair => "E_NEEDS_REPAIR",
+    /// `<root>/.pack/installed.json` is unreadable (disk damage or a manual edit). Verify
+    /// files (or Install) rebuilds it; Play refuses meanwhile.
+    StateCorrupt => "E_STATE_CORRUPT",
     /// The update server could not be reached.
     Offline => "E_OFFLINE",
     /// The published release is older than the installed one (sync refuses the downgrade).
