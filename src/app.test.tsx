@@ -82,12 +82,20 @@ describe("App", () => {
     expect(button).toBeEnabled();
   }
 
+  // A busy button is natively enabled (FE-5), so `toBeEnabled()` alone also matches the
+  // busy main button of the initial refresh, and a click on it is ignored. Waits for a
+  // control the user can actually use: enabled and not aria-disabled (busy).
+  function expectActionable(button: HTMLElement): void {
+    expect(button).toBeEnabled();
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+  }
+
   function logText(): string {
     return screen.getByRole("log").textContent ?? "";
   }
 
   async function openSettings(): Promise<void> {
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     fireEvent.click(await screen.findByTitle("Show Settings & Console"));
     await screen.findByRole("heading", { name: "Settings & Console" });
   }
@@ -121,7 +129,7 @@ describe("App", () => {
     broken = false;
     fireEvent.click(screen.getByRole("button", { name: SETTINGS_REFRESH }));
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Apply Optimization" })));
   });
 
   it("M-6: Settings shows exactly one role=alert when a launcher error and an optimization error coexist", async () => {
@@ -170,7 +178,7 @@ describe("App", () => {
     expect(screen.queryByRole("option", { name: "Automatic" })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("RAM allocation"), { target: { value: "12" } });
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: ROOT, useAgent: false, allocationGb: 12 }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Apply Optimization" })));
     fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: ROOT, useAgent: true, allocationGb: 12 }));
     await waitFor(() => expect(screen.getByLabelText("Enable zbNative agent")).toBeChecked());
@@ -237,12 +245,12 @@ describe("App", () => {
     expect(screen.getByLabelText("Enable zbNative agent")).toBeChecked();
     removed = false;
     fireEvent.click(screen.getByRole("button", { name: SETTINGS_REFRESH }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Apply Optimization" })));
     fireEvent.click(screen.getByRole("button", { name: "Delete Everything" }));
     await waitFor(() => expect(screen.getByText("Not applied · 0 files")).toBeInTheDocument());
     expect(screen.getByLabelText("RAM allocation")).toHaveValue("8");
     expect(screen.getByRole("option", { name: "12 GB" })).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Apply Optimization" })));
     fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
     await waitFor(() => expect(screen.getByText("Applied · 7 files")).toBeInTheDocument());
     expect(invokeMock).not.toHaveBeenCalledWith("restore_optimizations", expect.anything());
@@ -282,7 +290,7 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
     await act(async () => finishSave?.({ useAgent: true, allocationGb: 8 }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
   });
 
   it("marks Refresh busy while the install-state IPC is pending", async () => {
@@ -297,11 +305,11 @@ describe("App", () => {
     });
     render(<App />);
     const refresh = await screen.findByRole("button", { name: MAIN_REFRESH });
-    await waitFor(() => expect(refresh).toBeEnabled());
+    await waitFor(() => expectActionable(refresh));
     fireEvent.click(refresh);
     expectBusyLocked(screen.getByRole("button", { name: MAIN_REFRESH }));
     await act(async () => finishRefresh?.(installedState));
-    await waitFor(() => expect(screen.getByRole("button", { name: MAIN_REFRESH })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: MAIN_REFRESH })));
   });
 
   it("marks Play busy while launch IPC is pending", async () => {
@@ -315,12 +323,12 @@ describe("App", () => {
       return Promise.resolve(undefined);
     });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     const playing = await screen.findByRole("button", { name: "Playing..." });
     expectBusyLocked(playing);
     rejectPlay?.(new Error("launch failed"));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
   });
 
   it("starts both session listeners before either registration resolves and cleans up both", async () => {
@@ -374,7 +382,7 @@ describe("App", () => {
       return Promise.resolve(undefined);
     });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     expectBusyLocked(await screen.findByRole("button", { name: "Playing..." }));
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
@@ -398,7 +406,7 @@ describe("App", () => {
     act(() => {
       listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } });
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Apply Optimization" })));
   });
 
   it("keeps maintenance and path controls disabled when playing is the only lock", () => {
@@ -664,7 +672,7 @@ describe("App", () => {
     expect(invokeMock).toHaveBeenCalledWith("delete_data", { workshopPath: ROOT });
     // Status is still refreshed inside the lock after cancellation.
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: ROOT }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Delete Data" })));
     expect(screen.queryByText(/Delete Data completed/i)).not.toBeInTheDocument();
     expect(logText()).not.toMatch(/Delete Data failed/i);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -676,7 +684,7 @@ describe("App", () => {
     await openSettings();
     fireEvent.click(screen.getByRole("button", { name: "Delete Everything" }));
     await waitFor(() => expect(logText()).toContain("Delete Everything cancelled; no files were changed."));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Delete Everything" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Delete Everything" })));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
     await waitFor(() => expect(screen.queryByRole("complementary")).not.toBeInTheDocument());
@@ -729,7 +737,7 @@ describe("App", () => {
     expectBusyLocked(screen.getByRole("button", { name: "Deleting Data…" }));
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
     resolveDelete?.({ removed: 1 });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Delete Data" })));
     expect(invokeMock).not.toHaveBeenCalledWith("delete_everything", expect.anything());
   });
 
@@ -752,7 +760,7 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Delete Data" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
     finishApply?.({ copied: 1, replaced: 0, source: "source", dest: "dest" });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Apply Optimization" })));
   });
 
   it("logs failures without optimistic success and preserves session lifecycle", async () => {
@@ -773,7 +781,7 @@ describe("App", () => {
     act(() => {
       listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } });
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     await openSettings();
     fireEvent.click(screen.getByRole("button", { name: "Delete Data" }));
     await waitFor(() => expect(logText()).toMatch(/Delete Data failed: locked file/i));
@@ -789,7 +797,7 @@ describe("App", () => {
   }
 
   async function clickPlay(): Promise<void> {
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("play", {
       appid: "108600", workshopId: "3487726294", workshopPath: ROOT,
@@ -818,7 +826,7 @@ describe("App", () => {
 
     // A late-started game exits: native emits the real found:true end.
     act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeEnabled();
     expect(logText()).toContain("Game session ended. Cachedir: data");
   });
@@ -853,7 +861,7 @@ describe("App", () => {
     locked = false;
     act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
 
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(settingsCalls()).toBe(before + 1);
     expect(invokeMock).toHaveBeenLastCalledWith("get_optimization_status", { workshopPath: ROOT });
     expect(screen.getByText(/Ready to play!/)).toBeInTheDocument();
@@ -866,7 +874,7 @@ describe("App", () => {
     const settingsCalls = () => invokeMock.mock.calls.filter(([command]) => command === "get_launcher_settings").length;
     const before = settingsCalls();
     act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(settingsCalls()).toBe(before);
   });
 
@@ -875,7 +883,7 @@ describe("App", () => {
     mockWith({ check_pack_update: () => Promise.resolve(reachable ? upToDate : offlineUpdate) });
     render(<App />);
     const refresh = await screen.findByRole("button", { name: MAIN_REFRESH });
-    await waitFor(() => expect(refresh).toBeEnabled());
+    await waitFor(() => expectActionable(refresh));
     refresh.focus();
     expect(document.activeElement).toBe(refresh);
 
@@ -891,11 +899,11 @@ describe("App", () => {
     mockWith({ check_pack_update: () => Promise.resolve(offlineUpdate) });
     render(<App />);
     const refresh = await screen.findByRole("button", { name: MAIN_REFRESH });
-    await waitFor(() => expect(refresh).toBeEnabled());
+    await waitFor(() => expectActionable(refresh));
     refresh.focus();
     fireEvent.click(refresh);
     await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "get_install_state")).toHaveLength(2));
-    await waitFor(() => expect(refresh).toBeEnabled());
+    await waitFor(() => expectActionable(refresh));
     expect(document.activeElement).toBe(refresh);
   });
 
@@ -906,7 +914,7 @@ describe("App", () => {
     await clickPlay();
     expect(await screen.findByRole("alert")).toHaveTextContent("Play error: Delete Everything was interrupted");
     expect(screen.queryByRole("heading", { name: "Settings & Console" })).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     fail = false;
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
@@ -941,7 +949,7 @@ describe("App", () => {
       sync_pack: () => new Promise((_resolve, reject) => { rejectSync = reject; }),
     });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
     expectBusyLocked(screen.getByRole("button", { name: "Install" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sync_pack"));
@@ -997,7 +1005,7 @@ describe("App", () => {
   it("FE-5: keeps keyboard focus on the pressed Play button while it is busy", async () => {
     mockWith({ play: () => new Promise(() => undefined) });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     const play = screen.getByRole("button", { name: "Play" });
     play.focus();
     fireEvent.click(play);
@@ -1077,7 +1085,7 @@ describe("App", () => {
     });
     mockReadyDetection();
     const { unmount } = render(<StrictMode><App /></StrictMode>);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(invokeMock.mock.calls.filter(([command]) => command === "get_install_state")).toHaveLength(1);
     expect(invokeMock.mock.calls.filter(([command]) => command === "check_pack_update")).toHaveLength(1);
     expect(listenMock.mock.calls.filter(([event]) => event === "pz-session-launched")).toHaveLength(2);
@@ -1103,7 +1111,7 @@ describe("App", () => {
     await clickPlay();
     act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
     await act(async () => resolvePlay?.());
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
     await screen.findByRole("heading", { name: "Settings & Console" });
     expect(logText()).toContain("Game session ended. Cachedir: data");
@@ -1175,7 +1183,7 @@ describe("App", () => {
     mockPack();
     render(<App />);
     expect(await screen.findByText("Choose where to install the modpack, then click Install.")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue(DEFAULT_ROOT);
     expect(screen.getByText("Download size: about 2.43 GB")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Import from Steam Workshop copy" })).not.toBeInTheDocument();
@@ -1186,7 +1194,7 @@ describe("App", () => {
     expect(callsOf("get_optimization_status")).toHaveLength(0);
 
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(callsOf("choose_install_root")).toStrictEqual([["choose_install_root", { path: DEFAULT_ROOT }]]);
     expect(callsOf("sync_pack")).toStrictEqual([["sync_pack"]]);
     expect(invokeMock).toHaveBeenCalledWith("get_launcher_settings", { workshopPath: DEFAULT_ROOT });
@@ -1199,11 +1207,11 @@ describe("App", () => {
     openMock.mockReset();
     openMock.mockResolvedValueOnce(null).mockResolvedValueOnce("D:\\Games\\13thPandemic");
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Change folder" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Change folder" })));
     fireEvent.click(screen.getByRole("button", { name: "Change folder" }));
     await waitFor(() => expect(openMock).toHaveBeenCalledTimes(1));
     expect(openMock.mock.calls[0]).toStrictEqual([{ directory: true, multiple: false, defaultPath: DEFAULT_ROOT, title: "Choose the install folder" }]);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Change folder" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Change folder" })));
     expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue(DEFAULT_ROOT);
     fireEvent.click(screen.getByRole("button", { name: "Change folder" }));
     await waitFor(() => expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue("D:\\Games\\13thPandemic"));
@@ -1214,7 +1222,7 @@ describe("App", () => {
   it("a refused install folder alerts once and keeps the first-run chooser", async () => {
     mockPack({ overrides: { choose_install_root: () => Promise.reject("The install folder must be empty") } });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Install failed: The install folder must be empty");
     expect(screen.getAllByRole("alert")).toHaveLength(1);
@@ -1231,7 +1239,7 @@ describe("App", () => {
       await waitFor(() => expect(listeners["pack-sync-progress"]).toBeDefined());
       // Events outside a pack operation are ignored.
       emitProgress({ phase: "downloading", doneBytes: 1, totalBytes: 2, doneFiles: 1, totalFiles: 2 });
-      await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
       expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
       expect(screen.getByText("A modpack update is available. Update before playing.")).toBeInTheDocument();
       expect(screen.getByText("Download size: about 48.3 MB")).toBeInTheDocument();
@@ -1275,16 +1283,17 @@ describe("App", () => {
     const sync = deferred<unknown>();
     mockPack({ overrides: { sync_pack: () => sync.promise, cancel_sync: () => Promise.resolve(undefined) } });
     render(<App />);
-    // Generous timeouts: this test flaked under load with the 1 s default (Task 6 report).
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled(), { timeout: 5_000 });
+    // Flaked before: `toBeEnabled()` matched the busy Install of the initial refresh, whose
+    // click is ignored. `expectActionable` waits for the settled button; 3 s for load.
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })), { timeout: 3_000 });
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
-    const cancel = await screen.findByRole("button", { name: "Cancel" }, { timeout: 5_000 });
+    const cancel = await screen.findByRole("button", { name: "Cancel" });
     fireEvent.click(cancel);
     expectBusyLocked(screen.getByRole("button", { name: "Cancelling…" }));
     fireEvent.click(screen.getByRole("button", { name: "Cancelling…" }));
     expect(callsOf("cancel_sync")).toStrictEqual([["cancel_sync"]]);
     await act(async () => sync.reject(NATIVE_CANCELLED));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled(), { timeout: 5_000 });
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
@@ -1296,11 +1305,11 @@ describe("App", () => {
     mockPack({ state: { ...installedState, installedRelease: null, inProgress: true } });
     render(<App />);
     expect(await screen.findByText("The last install did not finish. Click Install to continue; files already downloaded are reused.")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     // The folder is already configured: no chooser, and Install does not choose again.
     expect(screen.queryByRole("textbox", { name: "Install folder" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(callsOf("choose_install_root")).toHaveLength(0);
   });
 
@@ -1308,7 +1317,7 @@ describe("App", () => {
     mockPack({ state: { ...installedState, inProgress: true }, update: upToDate });
     render(<App />);
     expect(await screen.findByText("The last modpack update did not finish. Update the modpack before playing.")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
     expect(screen.queryByRole("button", { name: "Play" })).not.toBeInTheDocument();
   });
 
@@ -1328,9 +1337,9 @@ describe("App", () => {
     const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
     expect(screen.getByText(/You can unsubscribe from the\s+Workshop item in Steam|Afterwards you can unsubscribe/)).toBeInTheDocument();
     expect(screen.getByText(LEGACY)).toBeInTheDocument();
-    await waitFor(() => expect(importButton).toBeEnabled());
+    await waitFor(() => expectActionable(importButton));
     fireEvent.click(importButton);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(callsOf("choose_install_root")).toStrictEqual([["choose_install_root", { path: DEFAULT_ROOT }]]);
     expect(callsOf("import_workshop")).toStrictEqual([["import_workshop"]]);
     expect(callsOf("sync_pack")).toStrictEqual([["sync_pack"]]);
@@ -1362,7 +1371,7 @@ describe("App", () => {
     mockPack({ state: { ...firstRunState, legacyWorkshopPath: LEGACY }, overrides: { import_workshop: () => importing.promise } });
     render(<App />);
     const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expect(importButton).toBeEnabled());
+    await waitFor(() => expectActionable(importButton));
     fireEvent.click(importButton);
     const bar = await screen.findByRole("progressbar", { name: "Importing the modpack" });
     emitProgress({ phase: "import", doneBytes: 750_000, totalBytes: 3_000_000, doneFiles: 1, totalFiles: 6 });
@@ -1384,14 +1393,14 @@ describe("App", () => {
     });
     render(<App />);
     const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expect(importButton).toBeEnabled());
+    await waitFor(() => expectActionable(importButton));
     expect(screen.queryByRole("button", { name: "Restore original game files on the old Workshop copy" })).not.toBeInTheDocument();
     fireEvent.click(importButton);
     expect(await screen.findByRole("alert")).toHaveTextContent("Import failed: " + OPTIMIZATION_APPLIED_TEXT);
     expect(screen.getByRole("alert").textContent).not.toContain("[E_");
     expect(callsOf("sync_pack")).toHaveLength(0);
     const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
-    await waitFor(() => expect(restore).toBeEnabled());
+    await waitFor(() => expectActionable(restore));
     // The root was stored by the first attempt. Settings offers the same restore-only action
     // for the old copy; its Delete actions target only the install folder (M-8).
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
@@ -1402,7 +1411,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
     await waitFor(() => expect(screen.queryByRole("complementary")).not.toBeInTheDocument());
     fireEvent.click(restore);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(callsOf("restore_optimizations")).toStrictEqual([["restore_optimizations", { workshopPath: LEGACY }]]);
     expect(callsOf("import_workshop")).toHaveLength(2);
     expect(callsOf("choose_install_root")).toHaveLength(1);
@@ -1422,13 +1431,13 @@ describe("App", () => {
     });
     render(<App />);
     const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expect(importButton).toBeEnabled());
+    await waitFor(() => expectActionable(importButton));
     fireEvent.click(importButton);
     const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
-    await waitFor(() => expect(restore).toBeEnabled());
+    await waitFor(() => expectActionable(restore));
     fireEvent.click(restore);
     await waitFor(() => expect(callsOf("restore_optimizations")).toHaveLength(1));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" })));
     expect(callsOf("import_workshop")).toHaveLength(1);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
@@ -1450,14 +1459,14 @@ describe("App", () => {
     expect(screen.queryByRole("textbox", { name: "Install folder" })).not.toBeInTheDocument();
     expect(screen.queryByText(/not installed/i)).not.toBeInTheDocument();
     await act(async () => check.resolve(upToDate));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
   });
 
   it("I-1: a Refresh keeps Play on screen while the update check is pending", async () => {
     let pending: Deferred<unknown> | null = null;
     mockPack({ state: installedState, update: offlineUpdate, overrides: { check_pack_update: () => pending ? pending.promise : Promise.resolve(offlineUpdate) } });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     pending = deferred<unknown>();
     fireEvent.click(screen.getByRole("button", { name: MAIN_REFRESH }));
     await waitFor(() => expect(callsOf("check_pack_update")).toHaveLength(2));
@@ -1465,7 +1474,7 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Checking..." })).not.toBeInTheDocument();
     await act(async () => pending?.resolve(upToDate));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
   });
 
   it("I-2: focus moves to the main button when Import unmounts and when Cancel unmounts", async () => {
@@ -1476,7 +1485,7 @@ describe("App", () => {
     });
     render(<App />);
     const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expect(importButton).toBeEnabled());
+    await waitFor(() => expectActionable(importButton));
     importButton.focus();
     fireEvent.click(importButton);
     const cancel = await screen.findByRole("button", { name: "Cancel" });
@@ -1503,10 +1512,10 @@ describe("App", () => {
     });
     render(<App />);
     const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expect(importButton).toBeEnabled());
+    await waitFor(() => expectActionable(importButton));
     fireEvent.click(importButton);
     const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
-    await waitFor(() => expect(restore).toBeEnabled());
+    await waitFor(() => expectActionable(restore));
     restore.focus();
     fireEvent.click(restore);
     await screen.findByRole("progressbar", { name: "Importing the modpack" });
@@ -1532,10 +1541,10 @@ describe("App", () => {
     });
     render(<App />);
     const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expect(importButton).toBeEnabled());
+    await waitFor(() => expectActionable(importButton));
     fireEvent.click(importButton);
     const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
-    await waitFor(() => expect(restore).toBeEnabled());
+    await waitFor(() => expectActionable(restore));
     restore.focus();
     fireEvent.click(restore);
     await screen.findByRole("progressbar", { name: "Importing the modpack" });
@@ -1553,14 +1562,14 @@ describe("App", () => {
     });
     render(<App />);
     const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expect(importButton).toBeEnabled());
+    await waitFor(() => expectActionable(importButton));
     fireEvent.click(importButton);
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     expect(callsOf("cancel_sync")).toStrictEqual([["cancel_sync"]]);
     // Native finished the copy before it reached a cancel check.
     await act(async () => importing.resolve({ copiedFiles: 6, copiedBytes: 3_000_000, skippedLinks: 0 }));
     await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     expect(callsOf("sync_pack")).toHaveLength(0);
     expect(screen.queryByRole("button", { name: "Cancelling…" })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -1614,19 +1623,19 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Apply Optimization failed: The Steam Workshop copy still has optimizations applied");
     expect(screen.getByRole("alert").textContent).not.toContain("E_WORKSHOP_OPTIMIZED");
-    await waitFor(() => expect(screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" })));
   });
 
   it("I-5/M-1: only E_CANCELLED is a cancel; the old uncoded cancel text and a failure racing Cancel both alert", async () => {
     const sync = deferred<unknown>();
     mockPack({ state: installedState, update: behind, overrides: { sync_pack: () => sync.promise, cancel_sync: () => Promise.resolve(undefined) } });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
     fireEvent.click(screen.getByRole("button", { name: "Update" }));
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     await act(async () => sync.reject(nativeError("E_PACK_INTEGRITY", "Pack verification failed: bad signature")));
     expect(await screen.findByRole("alert")).toHaveTextContent("Update failed: Pack verification failed: bad signature");
-    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
     expect(screen.queryByRole("button", { name: "Cancelling…" })).not.toBeInTheDocument();
 
     // Wording no longer matters: the uncoded legacy text is an ordinary failure.
@@ -1639,11 +1648,11 @@ describe("App", () => {
     const sync = deferred<unknown>();
     mockPack({ state: installedState, update: behind, overrides: { sync_pack: () => sync.promise, cancel_sync: () => Promise.resolve(undefined) } });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
     fireEvent.click(screen.getByRole("button", { name: "Update" }));
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     await act(async () => sync.reject(NATIVE_CANCELLED));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
     expect(logText()).toContain("Update cancelled. Files downloaded so far are kept; Update again to finish before playing.");
@@ -1659,7 +1668,7 @@ describe("App", () => {
       },
     });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not read the modpack install: installed.json is corrupt");
     expect(screen.getAllByRole("alert")).toHaveLength(1);
@@ -1667,7 +1676,7 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "Updating..." })).not.toBeInTheDocument();
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     const refresh = screen.getByRole("button", { name: MAIN_REFRESH });
-    await waitFor(() => expect(refresh).toBeEnabled());
+    await waitFor(() => expectActionable(refresh));
     broken = false;
     fireEvent.click(refresh);
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
@@ -1680,10 +1689,10 @@ describe("App", () => {
     mockPack({ state: installedState, update: repairUpdate });
     render(<App />);
     expect(await screen.findByText("Delete Data or Delete Everything removed modpack files. Click Repair to restore them before playing.")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Repair" })));
     expect(screen.queryByRole("button", { name: "Play" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Repair" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(callsOf("verify_pack")).toStrictEqual([["verify_pack"]]);
     expect(callsOf("sync_pack")).toHaveLength(0);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -1693,7 +1702,7 @@ describe("App", () => {
     mockPack({ state: { ...installedState, inProgress: true }, update: offlineUpdate });
     render(<App />);
     expect(await screen.findByText("The last modpack update did not finish and the update server is unreachable. Check your connection, then click Refresh.")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: MAIN_REFRESH })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: MAIN_REFRESH })));
     expect(screen.getByRole("button", { name: "Update" })).toBeDisabled();
   });
 
@@ -1701,7 +1710,7 @@ describe("App", () => {
     mockPack({ state: installedState, update: { ...offlineUpdate, needsRepair: true } });
     render(<App />);
     expect(await screen.findByText(/Repair needs the update server/)).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: MAIN_REFRESH })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: MAIN_REFRESH })));
     expect(screen.getByRole("button", { name: "Repair" })).toBeDisabled();
   });
 
@@ -1718,7 +1727,7 @@ describe("App", () => {
     render(<App />);
     await openSettings();
     fireEvent.click(screen.getByRole("button", { name: "Delete Data" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Repair" })));
     expect(callsOf("delete_data")).toStrictEqual([["delete_data", { workshopPath: ROOT }]]);
     expect(logText()).toContain("Delete Data completed. Removed 3 items.");
     fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
@@ -1726,7 +1735,7 @@ describe("App", () => {
     // Native refuses Play with E_NEEDS_REPAIR (e.g. another window deleted): the re-check offers Repair.
     update = upToDate;
     fireEvent.click(screen.getByRole("button", { name: "Repair" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     invokeMock.mockImplementation((command: string) => {
       if (command === "play") { update = repairUpdate; return Promise.reject(nativeError("E_NEEDS_REPAIR", "Delete Data or Delete Everything removed modpack files. Repair the modpack (Verify files) before playing.")); }
       if (command === "check_pack_update") return Promise.resolve(update);
@@ -1737,7 +1746,7 @@ describe("App", () => {
     });
     await clickPlay();
     expect(await screen.findByRole("alert")).toHaveTextContent("Play error: Delete Data or Delete Everything removed modpack files.");
-    await waitFor(() => expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Repair" })));
   });
 
   it("M-2: Change folder stays available while nothing is installed, and Install stores the newly picked folder", async () => {
@@ -1750,22 +1759,22 @@ describe("App", () => {
     openMock.mockReset();
     openMock.mockResolvedValue("E:\\Games\\13thPandemic");
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Install failed: Could not download the pack: connection refused");
     // The root is stored, nothing is installed: the chooser stays and shows the stored folder.
-    await waitFor(() => expect(screen.getByRole("button", { name: "Change folder" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Change folder" })));
     expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue(DEFAULT_ROOT);
     // Retrying with the same folder does not choose again.
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
     await waitFor(() => expect(callsOf("sync_pack")).toHaveLength(2));
     expect(callsOf("choose_install_root")).toHaveLength(1);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Change folder" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Change folder" })));
     fireEvent.click(screen.getByRole("button", { name: "Change folder" }));
     await waitFor(() => expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue("E:\\Games\\13thPandemic"));
     refuse = false;
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(callsOf("choose_install_root")).toStrictEqual([
       ["choose_install_root", { path: DEFAULT_ROOT }],
       ["choose_install_root", { path: "E:\\Games\\13thPandemic" }],
@@ -1786,7 +1795,7 @@ describe("App", () => {
       },
     });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
     fireEvent.click(screen.getByRole("button", { name: "Update" }));
     await screen.findByRole("progressbar");
     await act(async () => sync.resolve({ release: "r43", downloadedBytes: 1, files: 1 }));
@@ -1803,7 +1812,7 @@ describe("App", () => {
     mockPack({ state: installedState, update: { ...behind, downloadBytes: 12_300 }, overrides: { sync_pack: () => sync.promise } });
     render(<App />);
     expect(await screen.findByText("Download size: about 13 KB")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
     fireEvent.click(screen.getByRole("button", { name: "Update" }));
     const bar = await screen.findByRole("progressbar");
     emitProgress({ phase: "downloading", doneBytes: 995, totalBytes: 1000, doneFiles: 0, totalFiles: 0 });
@@ -1815,8 +1824,9 @@ describe("App", () => {
   it("M-7: Install is disabled offline before the first install; Verify files is disabled offline but available on a rolled-back channel", async () => {
     mockPack({ update: { ...offlineUpdate, installedRelease: null } });
     const { unmount } = render(<App />);
-    // Generous timeout: this test flaked under load with the 1 s default (Task 6 report).
-    await waitFor(() => expect(screen.getByRole("button", { name: MAIN_REFRESH })).toBeEnabled(), { timeout: 5_000 });
+    // Flaked before: `toBeEnabled()` matched the busy Refresh of the initial load, while
+    // Install was still busy rather than disabled. 3 s for load.
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: MAIN_REFRESH })), { timeout: 3_000 });
     expect(screen.getByRole("button", { name: "Install" })).toBeDisabled();
     unmount();
 
@@ -1838,9 +1848,9 @@ describe("App", () => {
   it("needsRepair on a rolled-back channel: Repair stays available (native repairs against the installed release)", async () => {
     mockPack({ state: installedState, update: { channelRelease: "r41", installedRelease: "r42", upToDate: false, offline: false, downloadBytes: 0, channelOlder: true, needsRepair: true } });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Repair" })));
     fireEvent.click(screen.getByRole("button", { name: "Repair" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(callsOf("verify_pack")).toStrictEqual([["verify_pack"]]);
     expect(callsOf("sync_pack")).toHaveLength(0);
   });
@@ -1848,14 +1858,14 @@ describe("App", () => {
   it("needsRepair from get_install_state offers Repair even when the update check fails", async () => {
     mockPack({ state: { ...installedState, needsRepair: true }, overrides: { check_pack_update: () => Promise.reject(nativeError("E_PACK_INTEGRITY", "bad channel")) } });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Repair" })));
     expect(screen.queryByRole("button", { name: "Play" })).not.toBeInTheDocument();
   });
 
   it("offline with a complete install keeps Play available with a warning and no alert", async () => {
     mockPack({ state: installedState, update: offlineUpdate });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(screen.getByText("Couldn't reach the update server; you can still play the last installed version.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: MAIN_REFRESH })).toBeEnabled();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -1881,7 +1891,7 @@ describe("App", () => {
   ] as const)("treats %s as ready: Play, no Update", async (_label, update) => {
     mockPack({ state: installedState, update });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(screen.queryByRole("button", { name: "Update" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: MAIN_REFRESH })).not.toBeInTheDocument();
   });
@@ -1890,7 +1900,7 @@ describe("App", () => {
     const verify = deferred<unknown>();
     mockPack({ state: installedState, update: behind, overrides: { verify_pack: () => verify.promise } });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
     await screen.findByRole("heading", { name: "Modpack" });
     expect(screen.getByText("Installed release").nextSibling).toHaveTextContent("r42");
@@ -1901,14 +1911,14 @@ describe("App", () => {
     for (const name of ["Delete Data", "Delete Everything", SETTINGS_REFRESH]) expect(screen.getByRole("button", { name })).toBeDisabled();
     expect(callsOf("verify_pack")).toStrictEqual([["verify_pack"]]);
     await act(async () => verify.resolve({ release: "r42", downloadedBytes: 1_200_000, files: 1 }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Verify files" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Verify files" })));
     expect(logText()).toContain("Verified release r42: 1.2 MB downloaded, 1 files written.");
   });
 
   it("disables Verify files and maintenance before an install folder exists", async () => {
     mockPack();
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
     await screen.findByRole("heading", { name: "Settings & Console" });
     for (const name of ["Verify files", "Delete Data", "Delete Everything", "Apply Optimization", "Open Install Folder", "Open Data Folder"]) {
@@ -1939,14 +1949,14 @@ describe("App", () => {
     render(<App />);
     await clickPlay();
     expect(await screen.findByRole("alert")).toHaveTextContent("Play error: A modpack update is available");
-    await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
     expect(screen.getAllByRole("alert")).toHaveLength(1);
   });
 
   it("a failed update check alerts once but leaves Play to the native gate", async () => {
     mockPack({ state: installedState, overrides: { check_pack_update: () => Promise.reject("channel signature is invalid") } });
     render(<App />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     expect(screen.getAllByRole("alert")).toHaveLength(1);
     expect(screen.getByRole("alert")).toHaveTextContent("Update check failed: channel signature is invalid");
   });
@@ -1960,7 +1970,7 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Install" })).toBeDisabled();
     broken = false;
     fireEvent.click(screen.getByRole("button", { name: MAIN_REFRESH }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
   });
 
   it("keeps one progress listener under StrictMode and removes it on unmount", async () => {
@@ -1973,7 +1983,7 @@ describe("App", () => {
     });
     mockPack({ state: installedState, update: upToDate });
     const { unmount } = render(<StrictMode><App /></StrictMode>);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     await waitFor(() => expect(active.get("pack-sync-progress")?.size).toBe(1));
     unmount();
     await waitFor(() => expect(active.get("pack-sync-progress")?.size).toBe(0));
@@ -2016,7 +2026,7 @@ describe("App", () => {
       const pack = invokeMock.getMockImplementation()!;
       invokeMock.mockImplementation((command: string, payload: unknown) => { order.push(command); return pack(command, payload); });
       render(<StrictMode><App /></StrictMode>);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
       expect(checkMock).toHaveBeenCalledTimes(1);
       expect(checkMock).toHaveBeenCalledWith({ timeout: 10_000 });
       expect(order[0]).toBe("launcher-check");
@@ -2034,7 +2044,7 @@ describe("App", () => {
       expect(region).toHaveTextContent("Launcher update 0.5.0 available");
       expect(within(region).getByRole("button", { name: "Update now" })).toBeEnabled();
       expect(within(region).getByRole("button", { name: "Later" })).toBeEnabled();
-      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
       expect(callsOf("check_pack_update")).toHaveLength(1);
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
@@ -2046,7 +2056,7 @@ describe("App", () => {
       checkMock.mockResolvedValue(update);
       mockPack({ state: installedState, update: upToDate });
       render(<App />);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
       const updateNow = within(banner()!).getByRole("button", { name: "Update now" });
       updateNow.focus();
       fireEvent.click(updateNow);
@@ -2079,11 +2089,11 @@ describe("App", () => {
       checkMock.mockResolvedValue(update);
       mockPack({ state: installedState, update: upToDate });
       render(<App />);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
       fireEvent.click(within(banner()!).getByRole("button", { name: "Update now" }));
       expect(await screen.findByRole("alert")).toHaveTextContent("Launcher update failed: signature mismatch");
       expect(relaunchMock).not.toHaveBeenCalled();
-      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+      await waitFor(() => expectActionable(within(banner()!).getByRole("button", { name: "Update now" })));
       expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
     });
 
@@ -2095,7 +2105,7 @@ describe("App", () => {
         overrides: { prepare_self_update: () => Promise.reject("[E_BUSY] Another launcher instance is using optimization or maintenance state; retry after it finishes") },
       });
       render(<App />);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
       fireEvent.click(within(banner()!).getByRole("button", { name: "Update now" }));
       const alert = await screen.findByRole("alert");
       expect(alert).toHaveTextContent("Launcher update refused: Another launcher instance is using optimization or maintenance state; retry after it finishes");
@@ -2105,7 +2115,7 @@ describe("App", () => {
       expect(update.install).not.toHaveBeenCalled();
       expect(relaunchMock).not.toHaveBeenCalled();
       // The offer stays and nothing stays locked.
-      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+      await waitFor(() => expectActionable(within(banner()!).getByRole("button", { name: "Update now" })));
       expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
     });
 
@@ -2117,7 +2127,7 @@ describe("App", () => {
         overrides: { prepare_self_update: () => Promise.reject("[E_GAME_RUNNING] Project Zomboid is running; close the game before changing optimization or maintenance state") },
       });
       render(<App />);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
       fireEvent.click(within(banner()!).getByRole("button", { name: "Update now" }));
       expect(await screen.findByRole("alert")).toHaveTextContent("Launcher update refused: Project Zomboid is running");
       expect(update.install).not.toHaveBeenCalled();
@@ -2132,14 +2142,14 @@ describe("App", () => {
       checkMock.mockResolvedValue(update);
       mockPack({ state: installedState, update: upToDate });
       render(<App />);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
       fireEvent.click(within(banner()!).getByRole("button", { name: "Update now" }));
       expect(await screen.findByRole("alert")).toHaveTextContent("Launcher update failed: " + reason);
       expect(screen.getAllByRole("alert")).toHaveLength(1);
       expect(update.install).not.toHaveBeenCalled();
       expect(callsOf("prepare_self_update")).toHaveLength(0);
       expect(relaunchMock).not.toHaveBeenCalled();
-      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+      await waitFor(() => expectActionable(within(banner()!).getByRole("button", { name: "Update now" })));
       expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
     });
 
@@ -2152,7 +2162,7 @@ describe("App", () => {
       expect(banner()).not.toBeInTheDocument();
       expect(update.close).toHaveBeenCalledTimes(1);
       expect(update.download).not.toHaveBeenCalled();
-      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
     });
 
     it("a failed check is a log line only: no alert, pack checks and Play continue", async () => {
@@ -2172,7 +2182,7 @@ describe("App", () => {
         checkMock.mockRejectedValue(new Error("error sending request"));
         mockPack({ state: installedState, update: offlineUpdate });
         render(<App />);
-        await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+        await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
         fireEvent.click(screen.getByTitle("Show Settings & Console"));
         expect(logText()).toContain("Launcher update check skipped: offline.");
         expect(logText()).not.toContain("error sending request");
@@ -2192,7 +2202,7 @@ describe("App", () => {
         await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
         expect(callsOf("get_install_state")).toHaveLength(0);
         await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
-        await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+        await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
         // A late answer is released, never offered.
         const update = fakeUpdate();
@@ -2210,7 +2220,7 @@ describe("App", () => {
       checkMock.mockResolvedValue(fakeUpdate());
       mockPack({ state: installedState, update: upToDate });
       render(<App />);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
       fireEvent.click(screen.getByRole("button", { name: "Play" }));
       await waitFor(() => expect(screen.getByRole("button", { name: "Playing..." })).toBeInTheDocument());
       expect(banner()).toHaveTextContent("Close Project Zomboid first: the launcher restarts to update.");
@@ -2218,7 +2228,7 @@ describe("App", () => {
       act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: false } }));
       expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeDisabled();
       act(() => listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } }));
-      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+      await waitFor(() => expectActionable(within(banner()!).getByRole("button", { name: "Update now" })));
     });
 
     it("refuses to self-update while a pack operation runs", async () => {
@@ -2227,7 +2237,7 @@ describe("App", () => {
       checkMock.mockResolvedValue(update);
       mockPack({ state: installedState, update: behind, overrides: { sync_pack: () => sync.promise } });
       render(<App />);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Update" })).toBeEnabled());
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
       fireEvent.click(screen.getByRole("button", { name: "Update" }));
       await waitFor(() => expect(banner()).toHaveTextContent("Available when the modpack operation finishes."));
       const updateNow = within(banner()!).getByRole("button", { name: "Update now" });
@@ -2235,7 +2245,7 @@ describe("App", () => {
       fireEvent.click(updateNow);
       expect(update.download).not.toHaveBeenCalled();
       await act(async () => { sync.resolve({ release: "r43", downloadedBytes: 1, files: 1 }); });
-      await waitFor(() => expect(within(banner()!).getByRole("button", { name: "Update now" })).toBeEnabled());
+      await waitFor(() => expectActionable(within(banner()!).getByRole("button", { name: "Update now" })));
     });
   });
 });
