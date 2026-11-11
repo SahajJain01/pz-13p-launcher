@@ -1,3 +1,4 @@
+import type { ReactNode, Ref } from "react";
 import { ActionButton } from "./ActionButton";
 import { PathRow } from "./PathRow";
 import { DevelopmentTools } from "./PrimitiveShowcase";
@@ -61,6 +62,10 @@ type SettingsPanelProps = {
   readonly saveOutcome: "idle" | "saved" | "failed";
   readonly onSettingsChange: (settings: LauncherSettings) => void;
   readonly onRefresh: () => void;
+  /** The running pack task's progress and Cancel (rendered in the Modpack section, FF-4), or null. */
+  readonly progress?: ReactNode;
+  /** The Close button, the focus target when a focused Settings control unmounts (FF-3). */
+  readonly closeButtonRef?: Ref<HTMLButtonElement>;
 };
 
 function optimizationSummary(status: OptimizationStatus | null): string {
@@ -89,7 +94,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
           <p className="settings-panel__eyebrow">Launcher maintenance</p>
           <h2 id="settings-title">Settings &amp; Console</h2>
         </div>
-        <ActionButton autoFocus aria-label="Close Settings" onClick={props.onClose}>Close</ActionButton>
+        <ActionButton ref={props.closeButtonRef} autoFocus aria-label="Close Settings" onClick={props.onClose}>Close</ActionButton>
       </header>
 
       {props.lastError ? <p className="main-alert settings-panel__alert" role="alert">{props.lastError}</p> : null}
@@ -115,6 +120,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         {props.verifyUnavailable && props.installedRelease !== null
           ? <p className="setting-hint">Verify files needs the update server. Check your connection, then Refresh.</p>
           : null}
+        {props.progress ?? null}
       </SettingsSection>
 
       <SettingsSection title="Launch options" description="Preferences are saved per install folder, outside the Data Folder.">

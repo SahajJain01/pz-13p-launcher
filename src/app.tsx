@@ -107,6 +107,9 @@ const MAIN_LABELS: Record<Status, string> = {
   playing: "Playing...",
   waiting: "Waiting for game...",
 };
+// The main button while the install state is unknown (FF-1): never "Install" before
+// get_install_state has answered, and a neutral label after it failed (Refresh + alert).
+const STATE_UNAVAILABLE_LABEL = "Unavailable";
 const PACK_OPERATION_LABELS: Record<PackOperation, string> = {
   install: "Install",
   import: "Import",
@@ -152,6 +155,8 @@ const PACK_CANCELLED_LOGS: Record<PackOperation, string> = {
   update: "Update cancelled. Files downloaded so far are kept; Update again to finish before playing.",
   verify: "Verify files cancelled. Files repaired so far are kept.",
 };
+// After an import (FR-12): what unsubscribing from the Workshop item deletes.
+const UNSUBSCRIBE_WARNING = "You can then unsubscribe from the Steam Workshop item, but unsubscribing deletes the Workshop copy, including its saves (they were copied into the install folder) and anything you play there after this import.";
 // Cancel pressed while import_workshop was finishing: the sync is never started (I-3).
 const IMPORT_CANCELLED_BEFORE_SYNC = nativeError("E_CANCELLED", "Import cancelled before the download started.");
 
@@ -235,7 +240,12 @@ function App() {
   const [log, setLog] = useState<readonly string[]>([]);
   const [lastError, setLastError] = useState<string | null>(null);
   const [sessionTracking, setSessionTracking] = useState<SessionTracking>("pending");
-  const [status, setStatus] = useState<Status>("not_installed");
+  // "checking" until the install state is known, so the first render never says Install (FF-1).
+  const [status, setStatus] = useState<Status>("checking");
+  // get_install_state failed on the last reload (the state_unavailable presentation).
+  const [stateFailed, setStateFailed] = useState(false);
+  // A notice after a successful import (the unsubscribe warning, FR-12); cleared by the next pack task.
+  const [importNotice, setImportNotice] = useState<string | null>(null);
   const [operation, setOperation] = useState<NativeOperation>(null);
   const [optimizationStatus, setOptimizationStatus] = useState<OptimizationStatus | null>(null);
   const [optimizationError, setOptimizationError] = useState<string | null>(null);
@@ -244,14 +254,19 @@ function App() {
   const [launcherUpdatePhase, setLauncherUpdatePhase] = useState<LauncherUpdatePhase>({ kind: "available" });
   const operationInFlight = useRef<NativeOperation>(null);
   const cancelRequested = useRef(false);
+  // The progress phase for which cancel_sync was re-sent (FF-5).
+  const cancelResentPhase = useRef<string | null>(null);
   // Progress events are applied only while a pack task's command runs; the throttle's trailing
   // event after completion is ignored (M-4).
   const progressAccepting = useRef(false);
   // The last settled update check, so a Refresh keeps the current presentation (I-1).
   const packUpdateRef = useRef<PackUpdate | null | "pending">("pending");
-  // A focused control that is about to unmount (first-run panel, progress panel): once it
-  // leaves the DOM, focus moves to the main button instead of falling to <body> (I-2).
-  const focusRescueFrom = useRef<Element | null>(null);
+  // A focused control that is about to unmount (first-run panel, progress panel, launcher
+  // update banner, a Settings control): once it leaves the DOM, focus moves to the main
+  // button, or to Settings' Close button for a control inside Settings, instead of falling
+  // to <body> (I-2, FF-2, FF-3, FF-4).
+  const focusRescueFrom = useRef<{ readonly from: Element; readonly target: "main" | "settings" } | null>(null);
+  const settingsCloseRef = useRef<HTMLButtonElement>(null);
   // Start of the current progress phase, for the transfer-rate ETA.
   const etaBase = useRef<{ phase: string; time: number; bytes: number } | null>(null);
   const [launcherSettings, setLauncherSettings] = useState<LauncherSettings | null>(null);
@@ -329,9 +344,11 @@ function App() {
       addLog(entry);
       setLastError(previous => previous ? previous + " " + entry : entry);
       setInstallState(null);
+      setStateFailed(true);
       setStatus(previous => previous === "playing" || previous === "waiting" ? previous : "not_installed");
       return;
     }
+    setStateFailed(false);
     setInstallState(state);
     // The chooser shows the stored root while nothing is installed yet (M-2).
     setPendingRoot(previous => previous ?? state.installRoot ?? state.defaultInstallRoot);
@@ -479,6 +496,13 @@ function App() {
     Promise.resolve().then(() => listen<SyncProgress>("pack-sync-progress", event => {
       const progress = event.payload;
       if (!progress || !progressAccepting.current || !isPackOperation(operationInFlight.current)) return;
+      // A cancel_sync that reached native before the sync registered its operation (or
+      // between import_workshop and sync_pack) is a no-op there. Progress proves the task is
+      // registered now: send the (idempotent) cancel again, once per phase (FF-5).
+      if (cancelRequested.current && cancelResentPhase.current !== progress.phase) {
+        cancelResentPhase.current = progress.phase;
+        invoke("cancel_sync").catch(error => addLog("Cancel failed: " + errorMessage(error)));
+      }
       const now = Date.now();
       const base = etaBase.current;
       let etaSeconds: number | null = null;
@@ -511,16 +535,24 @@ function App() {
   // inside the lock so the next state reflects what native now reports.
   const armFocusRescue = () => {
     const active = document.activeElement;
-    if (active && active !== document.body && active.closest(".first-run, .sync-progress")) focusRescueFrom.current = active;
+    if (!active || active === document.body) return;
+    if (active.closest(".settings-panel")) focusRescueFrom.current = { from: active, target: "settings" };
+    else if (active.closest(".first-run, .sync-progress, .launcher-update")) focusRescueFrom.current = { from: active, target: "main" };
   };
   useEffect(() => {
-    const from = focusRescueFrom.current;
-    if (!from) return;
+    const rescue = focusRescueFrom.current;
+    if (!rescue) return;
+    const { from, target } = rescue;
     const active = document.activeElement;
     if (from.isConnected && active === from) return;
     // Only when focus was lost with the control; a deliberate move elsewhere is kept.
     const lost = !from.isConnected && (active === null || active === document.body || active === from);
     if (!lost) { focusRescueFrom.current = null; return; }
+    if (target === "settings") {
+      focusRescueFrom.current = null;
+      settingsCloseRef.current?.focus();
+      return;
+    }
     // A natively disabled main button cannot take focus (e.g. during the legacy restore):
     // stay armed and retry on a later render, once it is enabled or busy.
     const main = mainButtonRef.current;
@@ -532,6 +564,8 @@ function App() {
   const runPackTask = async (kind: PackOperation, task: () => Promise<void>) => {
     if (sessionActive || !beginOperation(kind)) return;
     cancelRequested.current = false;
+    cancelResentPhase.current = null;
+    setImportNotice(null);
     progressAccepting.current = true;
     setPackRunning(true);
     etaBase.current = null;
@@ -608,15 +642,19 @@ function App() {
     // A Cancel that landed as the import finished must not start a multi-GB download (I-3).
     if (cancelRequested.current) throw IMPORT_CANCELLED_BEFORE_SYNC;
     logSync("Installed", await invoke<SyncResult>("sync_pack"));
-    // The skipped count comes first: unsubscribing removes the Workshop copy, links included.
-    addLog(skipped > 0
-      ? "The modpack now runs from the install folder. " + skipped + " linked files or folders in the Workshop copy were not copied: copy anything you still need from them first, then you can unsubscribe from the Steam Workshop item."
-      : "The modpack now runs from the install folder. You can unsubscribe from the Steam Workshop item.");
+    // The skipped count comes first: unsubscribing removes the Workshop copy, links included,
+    // and the saves in it (they were copied, so the install folder has them) (FR-12).
+    const notice = skipped > 0
+      ? "The modpack now runs from the install folder. " + skipped + " linked files or folders in the Workshop copy were not copied: copy anything you still need from them first. " + UNSUBSCRIBE_WARNING
+      : "The modpack now runs from the install folder. " + UNSUBSCRIBE_WARNING;
+    addLog(notice);
+    setImportNotice(notice);
   });
 
   const handleCancel = () => {
     if (!isPackOperation(operationInFlight.current) || cancelRequested.current) return;
     cancelRequested.current = true;
+    cancelResentPhase.current = null;
     setCancelling(true);
     addLog("Cancelling…");
     invoke("cancel_sync").catch(error => addLog("Cancel failed: " + errorMessage(error)));
@@ -710,6 +748,8 @@ function App() {
   const handleLauncherUpdateLater = () => {
     const update = launcherUpdate;
     if (!update || operationInFlight.current === "launcherUpdate") return;
+    // The banner (and the focused Later button) unmounts: focus moves to the main button (FF-2).
+    armFocusRescue();
     setLauncherUpdate(null);
     addLog("Launcher update " + update.version + " postponed until the next start.");
     void update.close().catch(() => undefined);
@@ -827,11 +867,21 @@ function App() {
   const legacyRestoreOffered = installState?.legacyWorkshopPath ? legacyRestoreNeeded || legacyOptimized : false;
   const showDownloadSize = (status === "not_installed" || status === "needs_update") && packUpdate !== null && !offline && packUpdate.downloadBytes > 0;
   const closeSettings = () => { setShowSettings(false); settingsToggleRef.current?.focus(); };
+  // Before the install state is known (or while it is re-read) the presentation is "checking".
+  const stateLoading = installState === null && (!stateFailed || operation === "refresh");
+  const mainLabel = installState === null && !sessionActive
+    ? stateLoading ? MAIN_LABELS.checking : STATE_UNAVAILABLE_LABEL
+    : MAIN_LABELS[status];
+  const progressPanel = status === "updating" && isPackOperation(operation) && packRunning ? (
+    <SyncProgressPanel progress={progressView.progress} etaSeconds={progressView.etaSeconds}
+      title={PACK_OPERATION_TITLES[operation]} cancelling={cancelling} onCancel={handleCancel} />
+  ) : null;
   return (
     <main className={"app-container" + (showSettings ? " app-container--settings-open" : "")}>
       <section className="main-panel" aria-labelledby="launcher-title">
         <h1 className="title" id="launcher-title">PZ 13th Pandemic</h1>
-        <p className="message" aria-live="polite">{USER_MESSAGES[messageKey(status, installState, operation === "refresh", packUpdate, launcherSettings, sessionTracking)]}</p>
+        <p className="message" aria-live="polite">{USER_MESSAGES[messageKey(status, installState, stateLoading, packUpdate, launcherSettings, sessionTracking)]}</p>
+        {importNotice && !packRunning ? <p className="main-hint">{importNotice}</p> : null}
         {offline && status === "ready" ? <p className="main-warning">{OFFLINE_WARNING}</p> : null}
         {showDownloadSize ? <p className="main-hint">Download size: about {formatBytes(packUpdate.downloadBytes)}</p> : null}
         {/* At <=1200px the main panel is hidden while Settings is open, so Settings renders
@@ -851,12 +901,11 @@ function App() {
         <ActionButton ref={mainButtonRef} variant="primary" size="main"
           busy={operation === "play" || operation === "refresh" || isPackOperation(operation)}
           disabled={disabled} onClick={handleMainButton}>
-          {MAIN_LABELS[status]}
+          {mainLabel}
         </ActionButton>
-        {status === "updating" && isPackOperation(operation) && packRunning ? (
-          <SyncProgressPanel progress={progressView.progress} etaSeconds={progressView.etaSeconds}
-            title={PACK_OPERATION_TITLES[operation]} cancelling={cancelling} onCancel={handleCancel} />
-        ) : null}
+        {/* While Settings is open the progress and Cancel render there instead: at <=1200px
+            (the production window is 800px) the main panel is hidden behind it (FF-4). */}
+        {progressPanel && !showSettings ? progressPanel : null}
         {firstRun ? (
           <FirstRunPanel
             installFolder={canChangeFolder ? pendingRoot ?? installState.installRoot ?? installState.defaultInstallRoot : null}
@@ -920,6 +969,8 @@ function App() {
             onRefresh={() => { void runRefresh(); }}
             isPlaying={sessionActive}
             installRootConfigured={installRoot.length > 0}
+            progress={progressPanel}
+            closeButtonRef={settingsCloseRef}
           />
         </div>
       ) : null}

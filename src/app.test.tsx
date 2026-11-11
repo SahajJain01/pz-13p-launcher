@@ -1353,14 +1353,18 @@ describe("App", () => {
     }
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
     expect(logText()).toContain("Imported 6 files (3.0 MB) from the Steam Workshop copy.");
+    // FR-12: the unsubscribe advice warns what unsubscribing deletes; shown on screen and logged.
+    const warning = "You can then unsubscribe from the Steam Workshop item, but unsubscribing deletes the Workshop copy, including its saves (they were copied into the install folder) and anything you play there after this import.";
     if (skippedLogged) {
       expect(logText()).toContain("Skipped 2 linked files or folders");
       // The count comes before the unsubscribe advice, in the same line.
-      const advice = "The modpack now runs from the install folder. 2 linked files or folders in the Workshop copy were not copied: copy anything you still need from them first, then you can unsubscribe from the Steam Workshop item.";
+      const advice = "The modpack now runs from the install folder. 2 linked files or folders in the Workshop copy were not copied: copy anything you still need from them first. " + warning;
       expect(logText()).toContain(advice);
-      expect(logText()).not.toContain("You can unsubscribe from the Steam Workshop item.");
+      expect(within(screen.getByRole("region", { name: "PZ 13th Pandemic" })).getByText(advice)).toBeInTheDocument();
     } else {
-      expect(logText()).toContain("The modpack now runs from the install folder. You can unsubscribe from the Steam Workshop item.");
+      const advice = "The modpack now runs from the install folder. " + warning;
+      expect(logText()).toContain(advice);
+      expect(within(screen.getByRole("region", { name: "PZ 13th Pandemic" })).getByText(advice)).toBeInTheDocument();
       expect(logText()).not.toContain("Skipped");
       expect(logText()).not.toContain("were not copied");
     }
@@ -1460,6 +1464,76 @@ describe("App", () => {
     expect(screen.queryByText(/not installed/i)).not.toBeInTheDocument();
     await act(async () => check.resolve(upToDate));
     await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+  });
+
+  it("FF-1: from the first render an installed player never sees Install while the launcher check is pending", async () => {
+    const launcherCheck = deferred<null>();
+    checkMock.mockReturnValue(launcherCheck.promise);
+    mockPack({ state: installedState, update: upToDate });
+    render(<App />);
+    // The very first render, before any effect settled.
+    expect(screen.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Checking..." })).toBeInTheDocument();
+    expect(screen.getByText("Checking the modpack…")).toBeInTheDocument();
+    await waitFor(() => expect(checkMock).toHaveBeenCalledTimes(1));
+    expect(callsOf("get_install_state")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Checking..." })).toHaveAttribute("aria-busy", "true");
+    await act(async () => launcherCheck.resolve(null));
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+  });
+
+  it("FF-5: a Cancel sent before native registered the sync is re-sent once per phase when progress arrives", async () => {
+    const sync = deferred<unknown>();
+    mockPack({ state: installedState, update: behind, overrides: { sync_pack: () => sync.promise } });
+    render(<App />);
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(callsOf("cancel_sync")).toHaveLength(1);
+    // Native had not begun yet, so that cancel was a no-op there; progress proves it has now.
+    emitProgress({ phase: "checking", doneBytes: 0, totalBytes: 0, doneFiles: 0, totalFiles: 0 });
+    await waitFor(() => expect(callsOf("cancel_sync")).toHaveLength(2));
+    emitProgress({ phase: "checking", doneBytes: 0, totalBytes: 0, doneFiles: 0, totalFiles: 0 });
+    expect(callsOf("cancel_sync")).toHaveLength(2);
+    emitProgress({ phase: "downloading", doneBytes: 1, totalBytes: 10, doneFiles: 0, totalFiles: 1 });
+    await waitFor(() => expect(callsOf("cancel_sync")).toHaveLength(3));
+    await act(async () => sync.reject(NATIVE_CANCELLED));
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Update" })));
+    // Without a Cancel, progress never sends cancel_sync.
+    const second = deferred<unknown>();
+    mockPack({ state: installedState, update: behind, overrides: { sync_pack: () => second.promise } });
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    await screen.findByRole("button", { name: "Cancel" });
+    const before = callsOf("cancel_sync").length;
+    emitProgress({ phase: "checking", doneBytes: 0, totalBytes: 0, doneFiles: 0, totalFiles: 0 });
+    expect(callsOf("cancel_sync")).toHaveLength(before);
+    await act(async () => second.resolve({ release: "r43", downloadedBytes: 1, files: 1 }));
+  });
+
+  it("FF-4: Verify files started from Settings shows its progress and Cancel inside Settings", async () => {
+    const verify = deferred<unknown>();
+    mockPack({ state: installedState, update: upToDate, overrides: { verify_pack: () => verify.promise } });
+    render(<App />);
+    await openSettings();
+    const settings = screen.getByRole("complementary");
+    fireEvent.click(within(settings).getByRole("button", { name: "Verify files" }));
+    const bar = await within(settings).findByRole("progressbar", { name: "Verifying files" });
+    const cancel = within(settings).getByRole("button", { name: "Cancel" });
+    // Exactly one progress panel (none hidden behind Settings in the main panel).
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    emitProgress({ phase: "scanning", doneBytes: 5, totalBytes: 10, doneFiles: 1, totalFiles: 2 });
+    expect(bar).toHaveAttribute("aria-valuenow", "50");
+    cancel.focus();
+    fireEvent.click(cancel);
+    expect(callsOf("cancel_sync")).toHaveLength(1);
+    await act(async () => verify.reject(NATIVE_CANCELLED));
+    await waitFor(() => expect(within(settings).queryByRole("progressbar")).not.toBeInTheDocument());
+    // The focused Cancel unmounted inside Settings: focus stays in Settings (its Close button).
+    await waitFor(() => expect(within(settings).getByRole("button", { name: "Close Settings" })).toHaveFocus());
+    // Closing Settings shows the main panel again without a stale progress panel.
+    fireEvent.click(within(settings).getByRole("button", { name: "Close Settings" }));
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
   });
 
   it("I-1: a Refresh keeps Play on screen while the update check is pending", async () => {
@@ -1607,6 +1681,27 @@ describe("App", () => {
     expect(logText()).toContain("Restored the original game files from the old Steam Workshop copy (7 files).");
     expect(logText()).not.toContain("Importing again");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("FF-3: after a successful restore from Settings, focus moves to Settings' Close button", async () => {
+    let legacyApplied = true;
+    mockPack({
+      state: { ...installedState, legacyWorkshopPath: LEGACY },
+      update: upToDate,
+      overrides: {
+        get_optimization_status: payload => Promise.resolve((payload as { workshopPath: string }).workshopPath === LEGACY
+          ? { ...optimizationStatus, state: legacyApplied ? "applied" : "not_applied", files: legacyApplied ? 7 : 0 }
+          : { ...optimizationStatus, state: "not_applied", files: 0 }),
+        restore_optimizations: () => { legacyApplied = false; return Promise.resolve({ restored: true, files: 7 }); },
+      },
+    });
+    render(<App />);
+    await openSettings();
+    const restore = screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" });
+    restore.focus();
+    fireEvent.click(restore);
+    await waitFor(() => expect(restore).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Close Settings" })).toHaveFocus());
   });
 
   it("I-4: an Apply refused with E_WORKSHOP_OPTIMIZED offers the restore in Settings", async () => {
@@ -1967,7 +2062,9 @@ describe("App", () => {
     render(<App />);
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not read the modpack install: installed.json is corrupt");
     expect(screen.getByText("The launcher could not read the modpack install. Click Refresh to try again.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Install" })).toBeDisabled();
+    // FF-1: never "Install" while the install state is unknown.
+    expect(screen.getByRole("button", { name: "Unavailable" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
     broken = false;
     fireEvent.click(screen.getByRole("button", { name: MAIN_REFRESH }));
     await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
@@ -2163,6 +2260,18 @@ describe("App", () => {
       expect(update.close).toHaveBeenCalledTimes(1);
       expect(update.download).not.toHaveBeenCalled();
       await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+    });
+
+    it("FF-2: Later moves keyboard focus to the main button instead of <body>", async () => {
+      checkMock.mockResolvedValue(fakeUpdate());
+      mockPack({ state: installedState, update: upToDate });
+      render(<App />);
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+      const later = within(await screen.findByRole("region", { name: "Launcher update" })).getByRole("button", { name: "Later" });
+      later.focus();
+      fireEvent.click(later);
+      expect(banner()).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toHaveFocus());
     });
 
     it("a failed check is a log line only: no alert, pack checks and Play continue", async () => {
