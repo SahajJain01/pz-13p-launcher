@@ -424,6 +424,7 @@ async fn prepare_self_update(app_handle: tauri::AppHandle) -> CommandResult<()> 
         Ok(install::prepare_self_update(
             install::slot(),
             &config_dir(&app_handle)?,
+            &default_install_root(&app_handle)?,
             roots::detected_workshop().as_deref(),
         )?)
     })

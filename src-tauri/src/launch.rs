@@ -66,6 +66,25 @@ pub(crate) struct SessionTracker {
 pub(crate) struct SessionLease {
     tracker: SessionTracker,
     _maintenance: MaintenanceLock,
+    /// The canonical root registered in [`PLAY_SESSIONS`] while this lease lives.
+    root: PathBuf,
+}
+
+/// Canonical install roots whose maintenance lock is held by a Play session lease of this
+/// process (one entry per live lease). Lets the self-update probe tell "this launcher's own
+/// game session" apart from another holder of the lock.
+static PLAY_SESSIONS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn play_sessions() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    PLAY_SESSIONS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// True while a Play session lease of this process holds the lock of `root` (canonical, as
+/// returned by `canonical_directory`).
+pub(crate) fn play_session_holds(root: &Path) -> bool {
+    play_sessions().iter().any(|held| held == root)
 }
 
 impl SessionLease {
@@ -73,9 +92,12 @@ impl SessionLease {
         maintenance: MaintenanceLock,
         baseline: impl IntoIterator<Item = ProcessIdentity>,
     ) -> Self {
+        let root = maintenance.pack().root().to_path_buf();
+        play_sessions().push(root.clone());
         Self {
             tracker: SessionTracker::new(baseline),
             _maintenance: maintenance,
+            root,
         }
     }
 
@@ -85,6 +107,15 @@ impl SessionLease {
         startup_timed_out: bool,
     ) -> SessionLeaseUpdate {
         self.tracker.update(current, startup_timed_out)
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        let mut sessions = play_sessions();
+        if let Some(index) = sessions.iter().position(|held| *held == self.root) {
+            sessions.remove(index);
+        }
     }
 }
 

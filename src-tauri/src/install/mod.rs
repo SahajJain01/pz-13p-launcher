@@ -324,8 +324,11 @@ pub(crate) fn run_import(
 /// - a pack operation running in this launcher (the [`OperationSlot`]): `E_BUSY`;
 /// - the maintenance locks, in the usual order (detected Steam Workshop copy, then the
 ///   configured install root): held by a sync, verify, import, Apply, maintenance command or
-///   a Play session lease (in this or another launcher) gives `E_BUSY`; acquiring either
-///   refuses with `E_GAME_RUNNING` while Project Zomboid runs;
+///   a Play session lease (in this or another launcher) gives `E_BUSY`, worded
+///   [`SELF_UPDATE_DURING_PLAY`] when this launcher's own Play session holds the install
+///   root; acquiring either refuses with `E_GAME_RUNNING` while Project Zomboid runs;
+/// - corrupt preferences (`InvalidSettings`) never block the update: the default install
+///   root is probed instead of the configured one;
 /// - with no lock to take (no configured root on disk, no usable Workshop copy), Project
 ///   Zomboid running still refuses with `E_GAME_RUNNING`.
 ///
@@ -336,10 +339,18 @@ pub(crate) fn run_import(
 pub(crate) fn prepare_self_update(
     slot: &OperationSlot,
     config: &Path,
+    default_root: &Path,
     workshop: Option<&Path>,
 ) -> BackendResult<()> {
     let _guard = slot.begin()?;
-    let configured = settings::install_root(config)?;
+    // Corrupt preferences must not block a launcher update (the update may be the fix): probe
+    // the default install root instead, the same fallback cleanup uses. A busy settings lock
+    // or an I/O error is still reported.
+    let configured = match settings::install_root(config) {
+        Ok(configured) => configured,
+        Err(BackendError::InvalidSettings(_)) => Some(default_root.to_path_buf()),
+        Err(error) => return Err(error),
+    };
     let install_root = configured
         .as_deref()
         .filter(|root| fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()))
@@ -362,15 +373,27 @@ pub(crate) fn prepare_self_update(
         .as_deref()
         .map(MaintenanceLock::acquire)
         .transpose()?;
-    let install_lock = install_root
-        .as_deref()
-        .map(MaintenanceLock::acquire)
-        .transpose()?;
+    let install_lock = match install_root.as_deref().map(MaintenanceLock::acquire) {
+        Some(Err(BackendError::MaintenanceBusy))
+            if install_root
+                .as_deref()
+                .is_some_and(crate::launch::play_session_holds) =>
+        {
+            return Err(BackendError::Refused(
+                ErrorCode::Busy,
+                SELF_UPDATE_DURING_PLAY.to_owned(),
+            ))
+        }
+        other => other.transpose()?,
+    };
     if workshop_lock.is_none() && install_lock.is_none() {
         crate::lock::ensure_project_zomboid_not_running()?;
     }
     Ok(())
 }
+
+/// `prepare_self_update` while this launcher's own Play session holds the install root's lock.
+pub(crate) const SELF_UPDATE_DURING_PLAY: &str = "A game session started by this launcher is still active. Close Project Zomboid (if the game never started, wait until the launcher stops waiting for it, or restart the launcher), then update the launcher.";
 
 /// Review N-2: the Steam Workshop copy is reached through a symbolic link or junction (a
 /// Steam library behind a link), so its optimization state cannot be checked safely.

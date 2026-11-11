@@ -2029,12 +2029,12 @@ fn real_data_import_then_sync() {
 #[test]
 fn prepare_self_update_allows_an_unconfigured_launcher() {
     let env = Env::new();
-    super::prepare_self_update(&env.slot, &env.config, None).unwrap();
+    super::prepare_self_update(&env.slot, &env.config, &env.path("default"), None).unwrap();
     // A configured root that is missing on disk has nothing to lock and is not created.
     let missing = env.path("roots/missing");
     env.choose(&missing).unwrap();
     fs::remove_dir_all(&missing).unwrap();
-    super::prepare_self_update(&env.slot, &env.config, None).unwrap();
+    super::prepare_self_update(&env.slot, &env.config, &env.path("default"), None).unwrap();
     assert!(!missing.exists());
 }
 
@@ -2043,11 +2043,16 @@ fn prepare_self_update_refuses_while_native_state_is_held() {
     let env = Env::new();
     let install = env.path("install");
     env.choose(&install).unwrap();
-    super::prepare_self_update(&env.slot, &env.config, None).unwrap();
+    super::prepare_self_update(&env.slot, &env.config, &env.path("default"), None).unwrap();
 
     // The install root's maintenance lock (a sync, verify, import or Play session lease).
     let held = crate::lock::acquire_maintenance_lock(&install).unwrap();
-    let message = refused_ipc(super::prepare_self_update(&env.slot, &env.config, None));
+    let message = refused_ipc(super::prepare_self_update(
+        &env.slot,
+        &env.config,
+        &env.path("default"),
+        None,
+    ));
     assert!(message.starts_with("[E_BUSY] "), "{message}");
     drop(held);
 
@@ -2057,15 +2062,27 @@ fn prepare_self_update_refuses_while_native_state_is_held() {
     let message = refused_ipc(super::prepare_self_update(
         &env.slot,
         &env.config,
+        &env.path("default"),
         Some(&workshop.root),
     ));
     assert!(message.starts_with("[E_BUSY] "), "{message}");
     drop(held);
-    super::prepare_self_update(&env.slot, &env.config, Some(&workshop.root)).unwrap();
+    super::prepare_self_update(
+        &env.slot,
+        &env.config,
+        &env.path("default"),
+        Some(&workshop.root),
+    )
+    .unwrap();
 
     // A pack operation running in this launcher (before it reaches the lock).
     let busy = env.slot.begin().unwrap();
-    let message = refused_ipc(super::prepare_self_update(&env.slot, &env.config, None));
+    let message = refused_ipc(super::prepare_self_update(
+        &env.slot,
+        &env.config,
+        &env.path("default"),
+        None,
+    ));
     assert!(message.starts_with("[E_BUSY] "), "{message}");
     drop(busy);
 
@@ -2073,4 +2090,68 @@ fn prepare_self_update_refuses_while_native_state_is_held() {
     assert!(!env.slot.is_running());
     drop(crate::lock::acquire_maintenance_lock(&install).unwrap());
     drop(crate::lock::acquire_maintenance_lock(&workshop.root).unwrap());
+}
+
+#[test]
+fn prepare_self_update_probes_the_default_root_when_the_settings_are_corrupt() {
+    let env = Env::new();
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let default_root = env.path("default");
+    fs::create_dir_all(&default_root).unwrap();
+    fs::write(env.config.join("launcher-settings.json"), b"{ not json").unwrap();
+    assert!(matches!(
+        settings::install_root(&env.config),
+        Err(BackendError::InvalidSettings(_))
+    ));
+    // Not blocked by the corrupt preferences.
+    super::prepare_self_update(&env.slot, &env.config, &default_root, None).unwrap();
+    // The default root's lock is what gets probed.
+    let held = crate::lock::acquire_maintenance_lock(&default_root).unwrap();
+    let message = refused_ipc(super::prepare_self_update(
+        &env.slot,
+        &env.config,
+        &default_root,
+        None,
+    ));
+    assert!(message.starts_with("[E_BUSY] "), "{message}");
+    drop(held);
+    // A missing default root is simply skipped (and not created).
+    fs::remove_dir_all(&default_root).unwrap();
+    super::prepare_self_update(&env.slot, &env.config, &default_root, None).unwrap();
+    assert!(!default_root.exists());
+}
+
+#[test]
+fn prepare_self_update_names_this_launchers_own_play_session() {
+    let env = Env::new();
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let default_root = env.path("default");
+    let lease =
+        launch::SessionLease::new(crate::lock::acquire_maintenance_lock(&install).unwrap(), []);
+    let message = refused_ipc(super::prepare_self_update(
+        &env.slot,
+        &env.config,
+        &default_root,
+        None,
+    ));
+    assert_eq!(
+        message,
+        format!("[E_BUSY] {}", super::SELF_UPDATE_DURING_PLAY)
+    );
+    assert!(message.contains("A game session started by this launcher is still active"));
+    drop(lease);
+    super::prepare_self_update(&env.slot, &env.config, &default_root, None).unwrap();
+    // Another holder of the lock (not a Play session of this launcher) keeps the generic busy text.
+    let held = crate::lock::acquire_maintenance_lock(&install).unwrap();
+    let message = refused_ipc(super::prepare_self_update(
+        &env.slot,
+        &env.config,
+        &default_root,
+        None,
+    ));
+    assert!(message.starts_with("[E_BUSY] "), "{message}");
+    assert!(!message.contains("game session"), "{message}");
+    drop(held);
 }
