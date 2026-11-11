@@ -67,6 +67,8 @@ rustls = { version = "0.23", default-features = false, features = ["std"] }
 [dev-dependencies]
 # Range-serving HTTP server for the sync engine tests.
 tiny_http = "0.12"
+# The real publisher, for the publish -> sync end-to-end test (fix wave FR-14).
+pz13p-publish = { path = "crates/pz13p-publish" }
 # Throwaway CA and server certificates for the TLS verifier tests (test-only, generated at
 # run time; no key material is committed).
 rcgen = "0.14"
@@ -94,4 +96,10 @@ strip = true
 # MiB takes tens of seconds, which made the codec and publisher tests slow. Debug builds of the
 # Rust code are unaffected.
 [profile.dev.package.zstd-sys]
+opt-level = 3
+
+# SHA-256 at opt-level 0 hashes a few tens of MiB per second, which dominated the
+# publisher -> sync end-to-end test (~80 MiB hashed several times). Debug builds of the
+# launcher's own code are unaffected.
+[profile.dev.package.sha2]
 opt-level = 3

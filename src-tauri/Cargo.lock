@@ -4153,6 +4153,7 @@ dependencies = [
  "junction",
  "open",
  "pack-core",
+ "pz13p-publish",
  "rcgen",
  "regex",
  "rustls",

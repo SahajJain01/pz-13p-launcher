@@ -2406,3 +2406,134 @@ fn installed_state_over_the_read_limit_is_never_written() {
     assert!(matches!(error, BackendError::PackIntegrity(_)), "{error}");
     assert!(!fixture.root.join(".pack/installed.json").exists());
 }
+
+// ---------------------------------------------------------------------------------------
+// Publisher -> launcher end to end (fix wave FR-14)
+// ---------------------------------------------------------------------------------------
+
+/// Every regular file under `<base>/mods/13thPandemic`, keyed by its `/` path relative to
+/// that folder, skipping the launcher's own `Launcher/` state.
+fn pack_tree(base: &Path) -> BTreeMap<String, Vec<u8>> {
+    let top = base.join("mods").join("13thPandemic");
+    let mut out = BTreeMap::new();
+    let mut stack = vec![top.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path
+                .strip_prefix(&top)
+                .unwrap()
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if relative == "Launcher" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Publishes with the real publisher (`pz13p_publish::publish`, including the streaming
+/// encoder for files of 32 MiB and more and the raw fallback for an incompressible one),
+/// serves the site over HTTP and syncs it with the launcher's engine; then publishes an
+/// update (changed large file, added and removed files) and syncs again. Byte equality both
+/// times. Format drift between the two writers would fail here.
+#[test]
+fn publisher_output_syncs_byte_exact_through_the_launcher_engine() {
+    use pz13p_publish::{
+        keygen::keygen,
+        publish::{publish, PublishOptions, STREAM_ENCODE_BYTES},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("pack");
+    let site_dir = temp.path().join("site");
+    let root = temp.path().join("install root");
+    fs::create_dir_all(&site_dir).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let put = |relative: &str, bytes: &[u8]| {
+        let mut path = source.join("mods").join("13thPandemic");
+        for part in relative.split('/') {
+            path.push(part);
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    // ~40 MiB, compressible (mostly zeros with noise islands): streaming zstd path.
+    let stream = usize::try_from(STREAM_ENCODE_BYTES).unwrap();
+    let mut big = vec![0_u8; stream + 8 * 1024 * 1024];
+    for (index, chunk) in big.chunks_mut(1024 * 1024).enumerate() {
+        let island = noise(index as u64 + 1, 4096);
+        chunk[..island.len()].copy_from_slice(&island);
+    }
+    put("Zomboid/Mods/big/media/big.bin", &big);
+    // Just over the streaming threshold and incompressible: streamed, then stored raw.
+    put(
+        "Zomboid/Mods/big/media/random.bin",
+        &noise(99, stream + 64 * 1024),
+    );
+    put("Launcher.xml", &noise(1, 3_000));
+    put("mod.info", b"name=13th Pandemic\n");
+    put("Zomboid/options.ini", b"fov=90\n");
+    put("Zomboid/Lua/a.lua", &text("lua", 400));
+    put("Zomboid/Mods/m1/empty.txt", b"");
+    for n in 0..150 {
+        put(
+            &format!("Zomboid/Mods/m2/f{n}.txt"),
+            &text(&format!("f{n}"), 20 + n),
+        );
+    }
+    put("Zomboid/Mods/m2/gone.txt", b"removed by the update\n");
+
+    let keys = keygen(&temp.path().join("keys"), None).unwrap();
+    let verifying = pack_core::decode_public_key(&keys.public_key).unwrap();
+    let options = |release: &str| {
+        let mut options = PublishOptions::new(source.clone(), site_dir.clone(), keys.key.clone());
+        options.release = Some(release.to_owned());
+        options.quiet = true;
+        options
+    };
+    let server = RangeServer::start(&site_dir);
+    let mut config = SyncConfig::new(server.url.clone(), verifying);
+    config.timeouts = HttpTimeouts {
+        connect: Duration::from_secs(5),
+        response: Duration::from_secs(30),
+        read: Duration::from_secs(30),
+        ..HttpTimeouts::default()
+    };
+
+    let first = publish(&options("r1")).unwrap();
+    assert!(first.published);
+    let outcome = sync(&root, &config, &NoProgress, &AtomicBool::new(false)).unwrap();
+    assert_eq!(outcome.release, "r1");
+    assert_eq!(pack_tree(&root), pack_tree(&source));
+
+    // An update: a changed region in the large file, one file added, one removed.
+    big[stream + 1234..stream + 1234 + 4096].copy_from_slice(&noise(7, 4096));
+    put("Zomboid/Mods/big/media/big.bin", &big);
+    put("Zomboid/Mods/m3/new.txt", &text("new", 50));
+    let mut gone = source.join("mods/13thPandemic/Zomboid/Mods/m2/gone.txt");
+    if !gone.exists() {
+        gone = source
+            .join("mods")
+            .join("13thPandemic")
+            .join("Zomboid")
+            .join("Mods")
+            .join("m2")
+            .join("gone.txt");
+    }
+    fs::remove_file(gone).unwrap();
+    let second = publish(&options("r2")).unwrap();
+    assert!(second.published && second.reused_blobs > 0);
+    let update = sync(&root, &config, &NoProgress, &AtomicBool::new(false)).unwrap();
+    assert_eq!(update.release, "r2");
+    assert_eq!(update.deleted_files, 1);
+    assert_eq!(pack_tree(&root), pack_tree(&source));
+}
