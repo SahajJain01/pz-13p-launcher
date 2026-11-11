@@ -12,8 +12,58 @@
 //! - `plugins.updater.pubkey` is a base64 minisign public key; no `dangerous*` switches.
 //! - `windows` holds only `installMode`, which is `passive`; `bundle.createUpdaterArtifacts` is `true`; the NSIS
 //!   `installMode` stays `currentUser`.
+//! - A release build (no debug assertions) refuses the committed staging values: the staging
+//!   updater public key and the staging pack public key (in `pack_public_keys` or the legacy
+//!   `pack_public_key`), in addition to any plain-http/loopback base URL. A launcher shipped
+//!   with a staging key would reject every production release (pack key) or could only be
+//!   updated with the staging private key (updater key). Debug builds and tests accept them.
 
 use serde_json::Value;
+
+/// The minisign key line (base64 of `Ed` + key id + 32-byte key) of the staging updater key,
+/// key id `982DF172212A042F`. Its private key lives only on the developer's staging machine.
+pub const STAGING_UPDATER_KEY_LINES: &[&str] =
+    &["RWQvBCohcvEtmDo594I3M2o2//xNDw8O7EE2ZOzoniifkMQ/rqgfA+Eo"];
+
+/// Base64 of the staging pack-signing public key(s) committed in `distribution.json`.
+pub const STAGING_PACK_PUBLIC_KEYS: &[&str] = &["EM7VDzLV3T3mso/dZ9DXsF3yFhjwcfyf5AqR4kqfDb0="];
+
+/// True when `key` (base64, surrounding whitespace ignored) decodes to a staging pack key.
+pub fn is_staging_pack_key(key: &str) -> bool {
+    let Some(bytes) = decode_base64(key.trim()) else {
+        return false;
+    };
+    STAGING_PACK_PUBLIC_KEYS
+        .iter()
+        .any(|staging| decode_base64(staging).is_some_and(|staging| staging == bytes))
+}
+
+/// True when the minisign key line decodes to a staging updater key (algorithm, key id and
+/// key bytes compared).
+fn is_staging_updater_key_line(line: &str) -> bool {
+    let Some(bytes) = decode_base64(line.trim()) else {
+        return false;
+    };
+    STAGING_UPDATER_KEY_LINES
+        .iter()
+        .any(|staging| decode_base64(staging).is_some_and(|staging| staging == bytes))
+}
+
+/// Every pack public key named in `distribution.json` (`pack_public_keys` and the legacy
+/// `pack_public_key`); non-string entries are ignored here (the launcher refuses them).
+fn distribution_pack_keys(dist: &Value) -> Vec<&str> {
+    let list = dist
+        .get("pack_public_keys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    dist.get("pack_public_key")
+        .and_then(Value::as_str)
+        .into_iter()
+        .chain(list)
+        .collect()
+}
 
 /// The path of the updater manifest under the distribution base URL.
 pub const LATEST_JSON_PATH: &str = "/launcher/latest.json";
@@ -68,6 +118,17 @@ pub fn check(tauri_conf: &str, distribution: &str, debug_build: bool) -> Result<
         .and_then(Value::as_str)
         .ok_or("tauri.conf.json plugins.updater.pubkey is missing")?;
     check_pubkey(pubkey)?;
+    if !debug_build {
+        if updater_key_line(pubkey).is_some_and(|line| is_staging_updater_key_line(&line)) {
+            return Err("tauri.conf.json plugins.updater.pubkey is the committed staging updater key; a release build needs the production key (docs/publishing.md handover table)".into());
+        }
+        if distribution_pack_keys(&dist)
+            .into_iter()
+            .any(is_staging_pack_key)
+        {
+            return Err("distribution.json lists the committed staging pack public key; a release build needs the production pack_public_keys (docs/publishing.md handover table)".into());
+        }
+    }
     let windows = updater.get("windows").and_then(Value::as_object);
     // Only `installMode`: anything else (e.g. `installerArgs`) reaches the NSIS command line.
     if let Some(key) = windows
@@ -129,6 +190,12 @@ pub fn check_transport(url: &str, debug_build: bool) -> Result<(), String> {
     Err(format!(
         "updater endpoint must use https:// (plain http is accepted only for a loopback host in debug builds; a release build with it would fail to start): {url}"
     ))
+}
+
+/// The second line (the key line) of the base64 minisign public key file.
+fn updater_key_line(pubkey: &str) -> Option<String> {
+    let text = String::from_utf8(decode_base64(pubkey.trim())?).ok()?;
+    text.lines().nth(1).map(str::to_owned)
 }
 
 /// The pubkey is the base64 of a minisign public key file, as written by
@@ -200,6 +267,7 @@ mod tests {
     fn distribution(base_url: &str) -> String {
         let mut dist: serde_json::Value = serde_json::from_str(DISTRIBUTION).unwrap();
         dist["base_url"] = base_url.into();
+        dist["pack_public_keys"] = serde_json::json!([OTHER_PACK_KEY]);
         dist.to_string()
     }
 
@@ -219,7 +287,12 @@ mod tests {
         let set = |url: &str| {
             let url = url.to_owned();
             conf_with(move |conf| {
-                conf["plugins"]["updater"]["endpoints"] = serde_json::json!([url])
+                conf["plugins"]["updater"]["endpoints"] = serde_json::json!([url]);
+                // A non-staging key: release builds refuse the committed staging key.
+                conf["plugins"]["updater"]["pubkey"] = base64(&format!(
+                    "untrusted comment: minisign public key: 0000000000000000\n{OTHER_UPDATER_LINE}\n"
+                ))
+                .into();
             })
         };
         let good = set(&expected_endpoint(https));
@@ -299,6 +372,92 @@ mod tests {
         for conf in &bad {
             assert!(check(conf, dist, true).is_err(), "{conf}");
         }
+    }
+
+    /// A production-looking distribution (https, a non-staging pack key) and the matching
+    /// endpoint, with the updater key line replaced.
+    fn production_pair(updater_key_line: &str, pack_keys: serde_json::Value) -> (String, String) {
+        let https = "https://cdn.13thpandemic.net";
+        let pubkey = base64(&format!(
+            "untrusted comment: minisign public key: 0000000000000000\n{updater_key_line}\n"
+        ));
+        let conf = conf_with(|conf| {
+            conf["plugins"]["updater"]["endpoints"] = serde_json::json!([expected_endpoint(https)]);
+            conf["plugins"]["updater"]["pubkey"] = pubkey.into();
+        });
+        let dist = serde_json::json!({
+            "base_url": https,
+            "channel": "stable",
+            "pack_public_keys": pack_keys,
+        });
+        (conf, dist.to_string())
+    }
+
+    fn base64(text: &str) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = text.as_bytes();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    // An unrelated, well-formed minisign key line and pack key (not the staging ones).
+    const OTHER_UPDATER_LINE: &str = "RWQBAgMEBQYHCAoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygp";
+    const OTHER_PACK_KEY: &str = "O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik=";
+
+    #[test]
+    fn release_builds_refuse_the_committed_staging_keys() {
+        use super::{STAGING_PACK_PUBLIC_KEYS, STAGING_UPDATER_KEY_LINES};
+        let staging_line = STAGING_UPDATER_KEY_LINES[0];
+        let staging_pack = STAGING_PACK_PUBLIC_KEYS[0];
+        // The committed files really carry the staging keys (so the denylist is not stale).
+        assert!(DISTRIBUTION.contains(staging_pack));
+        let conf: serde_json::Value = serde_json::from_str(TAURI_CONF).unwrap();
+        assert_eq!(
+            super::updater_key_line(conf["plugins"]["updater"]["pubkey"].as_str().unwrap())
+                .as_deref(),
+            Some(staging_line)
+        );
+
+        let (conf, dist) = production_pair(OTHER_UPDATER_LINE, serde_json::json!([OTHER_PACK_KEY]));
+        check(&conf, &dist, false).unwrap();
+
+        let (conf, dist) = production_pair(staging_line, serde_json::json!([OTHER_PACK_KEY]));
+        let error = check(&conf, &dist, false).unwrap_err();
+        assert!(error.contains("staging updater key"), "{error}");
+        check(&conf, &dist, true).unwrap();
+
+        for keys in [
+            serde_json::json!([staging_pack]),
+            serde_json::json!([OTHER_PACK_KEY, staging_pack]),
+            serde_json::json!([format!(" {staging_pack}\n")]),
+        ] {
+            let (conf, dist) = production_pair(OTHER_UPDATER_LINE, keys.clone());
+            let error = check(&conf, &dist, false).unwrap_err();
+            assert!(error.contains("staging pack public key"), "{keys}: {error}");
+            check(&conf, &dist, true).unwrap();
+        }
+        // The legacy single-key field is checked too.
+        let (conf, dist) = production_pair(OTHER_UPDATER_LINE, serde_json::json!([OTHER_PACK_KEY]));
+        let mut legacy: serde_json::Value = serde_json::from_str(&dist).unwrap();
+        legacy.as_object_mut().unwrap().remove("pack_public_keys");
+        legacy["pack_public_key"] = staging_pack.into();
+        assert!(check(&conf, &legacy.to_string(), false).is_err());
+        assert!(check(&conf, &legacy.to_string(), true).is_ok());
     }
 
     #[test]

@@ -39,6 +39,10 @@ pub struct PublishOptions {
     pub pack: PathBuf,
     pub site: PathBuf,
     pub signing_key: PathBuf,
+    /// Pack key rotation: the previous pack public key (base64, or a path to its
+    /// `pack-signing.pub`). A live channel that verifies with it (instead of the signing key)
+    /// may be replaced; without it such a channel is refused.
+    pub previous_public_key: Option<String>,
     /// Release id; default `YYYYMMDD-HHMMSS` (UTC).
     pub release: Option<String>,
     /// Paths matching any glob become `seed` (case-insensitive; `*` stays in one folder,
@@ -66,6 +70,7 @@ impl PublishOptions {
             pack,
             site,
             signing_key,
+            previous_public_key: None,
             release: None,
             seed_globs: DEFAULT_SEED_GLOBS.iter().map(|g| (*g).to_owned()).collect(),
             dry_run: false,
@@ -159,6 +164,15 @@ struct Hashed<'a> {
     mode: Mode,
 }
 
+/// A public key given as base64 or as a path to a `.pub` file holding it.
+fn read_public_key(value: &str) -> Result<pack_core::VerifyingKey> {
+    let text = match fs::read_to_string(value) {
+        Ok(text) => text,
+        Err(_) => value.to_owned(),
+    };
+    pack_core::decode_public_key(&text).with_context(|| format!("public key {value}"))
+}
+
 pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     let quiet = options.quiet;
     let site_dir = &options.site;
@@ -167,6 +181,12 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     let key = decode_signing_key(&key_text)
         .with_context(|| format!("signing key {}", options.signing_key.display()))?;
     let verifying = key.verifying_key();
+    let previous_key = options
+        .previous_public_key
+        .as_deref()
+        .map(read_public_key)
+        .transpose()
+        .context("--previous-public-key")?;
     let seeds = seed_set(&options.seed_globs)?;
     if let Some(release) = &options.release {
         site::check_new_release_id(release)?;
@@ -180,6 +200,8 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     // The web server publishes everything in the site: the key must live elsewhere.
     fsutil::ensure_outside_site("signing key", &options.signing_key, site_dir)?;
     fsutil::ensure_site_has_no_keys(site_dir)?;
+    // Everything under the pack folder goes onto every player's disk.
+    fsutil::ensure_outside_pack("signing key", &options.signing_key, &options.pack)?;
 
     // Dry runs write nothing, not even the lock file.
     let _lock = if options.dry_run {
@@ -188,7 +210,14 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         Some(SiteLock::acquire(site_dir)?)
     };
 
-    let live = site::read_live(site_dir, &verifying)?;
+    let live = site::read_live(site_dir, &verifying, previous_key.as_ref())?;
+    if let Some(live) = live.as_ref().filter(|live| live.signed_by_previous) {
+        eprintln!(
+            "note: the live channel (release {}) is signed by the previous pack key; this publish {} it with a channel signed by the new key (key rotation)",
+            live.channel.release,
+            if options.dry_run { "would replace" } else { "replaces" }
+        );
+    }
     let on_disk = site::manifests_on_disk(site_dir)?;
     let (mut history, loss) = site::load_history(site_dir)?;
     // A live release missing from the history (an earlier publish died after its channel swap)
@@ -325,6 +354,27 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     }
     if scanned.files.is_empty() {
         bail!("no files found under {}", source.pack_dir.display());
+    }
+    let key_files: Vec<&str> = scanned
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .filter(|path| {
+            path.rsplit('/')
+                .next()
+                .is_some_and(fsutil::is_key_file_name)
+        })
+        .collect();
+    if !key_files.is_empty() {
+        bail!(
+            "{} file(s) in the pack folder look like private keys (*.key, *.pem, *.p12, *.pfx) and would be sent to every player; move them out of the pack folder and, if one is the pack signing key, treat it as leaked:\n{}",
+            key_files.len(),
+            key_files
+                .iter()
+                .map(|path| format!("  {path}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 
     say!(quiet, "Hashing {} files...", scanned.files.len());

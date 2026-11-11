@@ -18,8 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use pack_core::limits::CHANNEL_NAME;
 use pack_core::{
-    channel_object_path, decode_manifest, manifest_object_path, pack_object_path, parse_channel,
-    sha256_hex, validate_release_id, Channel, Manifest, ValidatedManifest, VerifyingKey,
+    channel_object_path, decode_manifest, manifest_object_path, pack_object_path,
+    parse_channel_any, sha256_hex, validate_release_id, Channel, Manifest, ValidatedManifest,
+    VerifyingKey,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,22 +64,43 @@ pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
 pub struct Live {
     pub channel: Channel,
     pub manifest: Manifest,
+    /// The channel verified only with the previous key (`--previous-public-key`): this
+    /// publish is the key rotation that replaces it.
+    pub signed_by_previous: bool,
 }
 
-/// Reads and verifies the live channel and manifest, if the site has one.
-pub fn read_live(site: &Path, key: &VerifyingKey) -> Result<Option<Live>> {
+/// Reads and verifies the live channel and manifest, if the site has one. The channel must
+/// verify with `key` (the signing key's public half), or with `previous` when given (pack key
+/// rotation: replacing a channel signed by the earlier key).
+pub fn read_live(
+    site: &Path,
+    key: &VerifyingKey,
+    previous: Option<&VerifyingKey>,
+) -> Result<Option<Live>> {
     let path = channel_path(site);
     let Some(bytes) = read_optional(&path)? else {
         return Ok(None);
     };
-    let channel = parse_channel(&bytes, key).with_context(|| {
-        format!(
-            "{} does not verify with this signing key (wrong key file, or the channel is corrupt)",
-            path.display()
-        )
+    let keys: Vec<VerifyingKey> = std::iter::once(*key).chain(previous.copied()).collect();
+    let (channel, index) = parse_channel_any(&bytes, &keys).with_context(|| {
+        if previous.is_some() {
+            format!(
+                "{} verifies neither with this signing key nor with --previous-public-key (wrong key files, or the channel is corrupt)",
+                path.display()
+            )
+        } else {
+            format!(
+                "{} does not verify with this signing key (wrong key file, or the channel is corrupt). If the live channel was signed by your previous pack key (key rotation), pass that key with --previous-public-key (docs/publishing.md, \"Changing the pack key\")",
+                path.display()
+            )
+        }
     })?;
     let manifest = read_manifest(site, &channel.release, Some(&channel.manifest_sha256))?;
-    Ok(Some(Live { channel, manifest }))
+    Ok(Some(Live {
+        channel,
+        manifest,
+        signed_by_previous: index > 0,
+    }))
 }
 
 /// Reads the channel without verifying its signature (prune does not need the private key).

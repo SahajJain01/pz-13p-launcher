@@ -5,6 +5,8 @@
 //! site = 'C:\caddy\site'
 //! signing_key = 'C:\pz13p-keys\pack-signing.key'
 //! seed_globs = ["mods/13thPandemic/Zomboid/options.ini", "mods/13thPandemic/Zomboid/Lua/**"]
+//! # Only while rotating the pack key: the old key's pack-signing.pub (or the base64 key).
+//! previous_public_key = 'C:\pz13p\keys\old\pack-signing.pub'
 //! ```
 //!
 //! Relative paths are resolved against the folder holding the config file.
@@ -22,6 +24,8 @@ pub struct PublishConfig {
     pub site: Option<PathBuf>,
     pub signing_key: Option<PathBuf>,
     pub seed_globs: Option<Vec<String>>,
+    /// Pack key rotation: the previous public key (base64) or a path to its `.pub` file.
+    pub previous_public_key: Option<String>,
 }
 
 impl PublishConfig {
@@ -36,6 +40,14 @@ impl PublishConfig {
                 if value.is_relative() {
                     *value = base.join(&*value);
                 }
+            }
+        }
+        // A relative path to an existing .pub file resolves like the other paths; anything
+        // else (a base64 key) is kept as written.
+        if let Some(value) = config.previous_public_key.as_mut() {
+            let candidate = base.join(value.as_str());
+            if Path::new(value.as_str()).is_relative() && candidate.is_file() {
+                *value = candidate.to_string_lossy().into_owned();
             }
         }
         Ok(config)
@@ -63,6 +75,28 @@ mod tests {
             dir.path().join("keys/pack-signing.key")
         );
         assert!(config.seed_globs.is_none());
+        assert!(config.previous_public_key.is_none());
+
+        fs::create_dir_all(dir.path().join("old")).unwrap();
+        fs::write(dir.path().join("old/pack-signing.pub"), "k\n").unwrap();
+        fs::write(&path, "previous_public_key = 'old/pack-signing.pub'\n").unwrap();
+        assert_eq!(
+            PathBuf::from(
+                PublishConfig::load(&path)
+                    .unwrap()
+                    .previous_public_key
+                    .unwrap()
+            ),
+            dir.path().join("old/pack-signing.pub")
+        );
+        fs::write(&path, "previous_public_key = 'AAAA'\n").unwrap();
+        assert_eq!(
+            PublishConfig::load(&path)
+                .unwrap()
+                .previous_public_key
+                .unwrap(),
+            "AAAA"
+        );
 
         fs::write(&path, "pak = 'x'\n").unwrap();
         assert!(PublishConfig::load(&path).is_err());

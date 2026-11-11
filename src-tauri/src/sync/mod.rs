@@ -1,7 +1,8 @@
 //! Native pack sync engine (spec "Sync engine"): installs and updates the self-hosted pack
 //! under a launcher-owned install root.
 //!
-//! Trust chain: compiled-in public key (`SyncConfig::public_key`) → signed channel → manifest
+//! Trust chain: compiled-in public keys (`SyncConfig::public_keys`; any one of them may sign
+//! the channel, for gap-free key rotation) → signed channel → manifest
 //! SHA-256 → per-blob SHA-256. Nothing fetched is used before it is verified, and every
 //! verification failure aborts before the install tree changes (only `<root>/.pack/` holds
 //! downloads until the commit).
@@ -51,7 +52,7 @@ use std::{
 
 use pack_core::{
     channel_object_path, decode_manifest, fold_case, limits::MAX_CHANNEL_JSON_BYTES,
-    limits::MAX_MANIFEST_JSON_BYTES, parse_channel, plan, Channel, Mode, ValidatedManifest,
+    limits::MAX_MANIFEST_JSON_BYTES, parse_channel_any, plan, Channel, Mode, ValidatedManifest,
     VerifyingKey,
 };
 
@@ -96,8 +97,9 @@ pub(crate) struct SyncConfig {
     pub(crate) base_url: String,
     /// Channel name (`stable`).
     pub(crate) channel: String,
-    /// The compiled-in pack-signing public key.
-    pub(crate) public_key: VerifyingKey,
+    /// The compiled-in pack-signing public keys (1..=4, `distribution.json`
+    /// `pack_public_keys`); a channel signed by any of them is accepted.
+    pub(crate) public_keys: Vec<VerifyingKey>,
     /// Accept a channel published before the installed release (review M-7).
     pub(crate) allow_downgrade: bool,
     pub(crate) mode: SyncMode,
@@ -129,7 +131,7 @@ impl SyncConfig {
         Self {
             base_url: base_url.into(),
             channel: pack_core::limits::CHANNEL_NAME.to_owned(),
-            public_key,
+            public_keys: vec![public_key],
             allow_downgrade: false,
             mode: SyncMode::Normal,
             concurrency: 4,
@@ -234,7 +236,8 @@ fn fetch_channel_with(
         client.get_small(&channel_object_path(name), MAX_CHANNEL_JSON_BYTES)
     })
     .map_err(http::FetchError::into_inner)?;
-    parse_channel(&bytes, &config.public_key)
+    parse_channel_any(&bytes, &config.public_keys)
+        .map(|(channel, _)| channel)
         .map_err(|error| BackendError::PackIntegrity(format!("channel {name} rejected: {error}")))
 }
 

@@ -406,6 +406,102 @@ fn publish_refuses_a_channel_signed_by_another_key_and_invalid_paths() {
 }
 
 #[test]
+fn key_rotation_replaces_a_channel_signed_by_the_previous_key_only_when_named() {
+    let fx = fixture();
+    publish(&options(&fx, "r1")).unwrap();
+    let new = keygen(&fx.site.parent().unwrap().join("new-keys"), None).unwrap();
+    let new_verifying = decode_public_key(&new.public_key).unwrap();
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m1/added.txt",
+        b"new\n",
+    );
+
+    // Without the previous key: unchanged refusal, nothing written.
+    let mut rotate = options(&fx, "r2");
+    rotate.signing_key = new.key.clone();
+    let error = format!("{:#}", publish(&rotate).unwrap_err());
+    assert!(error.contains("--previous-public-key"), "{error}");
+    reconstruct(&fx.site, &fx.verifying);
+
+    // A wrong previous key is refused too.
+    let unrelated = keygen(&fx.site.parent().unwrap().join("unrelated"), None).unwrap();
+    rotate.previous_public_key = Some(unrelated.public_key.clone());
+    let error = format!("{:#}", publish(&rotate).unwrap_err());
+    assert!(error.contains("verifies neither"), "{error}");
+
+    // The previous key as a .pub path (or base64) allows the replacement; the new channel is
+    // signed by the new key only.
+    let old_pub = fx.key.with_file_name("pack-signing.pub");
+    assert!(old_pub.is_file());
+    rotate.previous_public_key = Some(old_pub.to_string_lossy().into_owned());
+    let summary = publish(&rotate).unwrap();
+    assert!(summary.published);
+    assert_eq!(summary.previous_release.as_deref(), Some("r1"));
+    let (manifest, files) = reconstruct(&fx.site, &new_verifying);
+    assert_eq!(manifest.release, "r2");
+    assert_eq!(files, source_files(&fx.pack));
+    let channel = fs::read(site::channel_path(&fx.site)).unwrap();
+    assert!(parse_channel(&channel, &fx.verifying).is_err());
+
+    // Afterwards the new key alone publishes normally; the old key is now refused.
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m1/added2.txt",
+        b"newer\n",
+    );
+    let mut next = options(&fx, "r3");
+    next.signing_key = new.key.clone();
+    publish(&next).unwrap();
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m1/added3.txt",
+        b"newest\n",
+    );
+    let error = format!("{:#}", publish(&options(&fx, "r4")).unwrap_err());
+    assert!(error.contains("does not verify"), "{error}");
+}
+
+#[test]
+fn publish_refuses_a_signing_key_or_key_files_inside_the_pack_folder() {
+    let fx = fixture();
+    // The signing key inside the pack folder (even outside mods/13thPandemic).
+    let inside = fx.pack.join("keys");
+    let keys = keygen(&inside, None).unwrap();
+    let mut options_inside = options(&fx, "r1");
+    options_inside.signing_key = keys.key.clone();
+    let error = format!("{:#}", publish(&options_inside).unwrap_err());
+    assert!(error.contains("inside the pack folder"), "{error}");
+    assert!(!site::channel_path(&fx.site).exists());
+    fs::remove_dir_all(&inside).unwrap();
+
+    // Key-looking files in the pack content are listed and refused.
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/pack-signing.key",
+        b"secret",
+    );
+    put(
+        &fx.pack,
+        "mods/13thPandemic/Zomboid/Mods/m1/server.PEM",
+        b"secret",
+    );
+    put(&fx.pack, "mods/13thPandemic/cert.pfx", b"secret");
+    put(&fx.pack, "mods/13thPandemic/id.p12", b"secret");
+    let error = format!("{:#}", publish(&options(&fx, "r1")).unwrap_err());
+    assert!(error.contains("4 file(s)"), "{error}");
+    for path in [
+        "mods/13thPandemic/Zomboid/pack-signing.key",
+        "mods/13thPandemic/Zomboid/Mods/m1/server.PEM",
+        "mods/13thPandemic/cert.pfx",
+        "mods/13thPandemic/id.p12",
+    ] {
+        assert!(error.contains(path), "{path}: {error}");
+    }
+    assert!(!site::channel_path(&fx.site).exists());
+}
+
+#[test]
 fn concurrent_publish_is_refused_by_the_site_lock() {
     let fx = fixture();
     let _held = crate::fsutil::SiteLock::acquire(&fx.site).unwrap();

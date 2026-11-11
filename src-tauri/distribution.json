@@ -1,5 +1,5 @@
 {
   "base_url": "http://127.0.0.1:8787",
   "channel": "stable",
-  "pack_public_key": "EM7VDzLV3T3mso/dZ9DXsF3yFhjwcfyf5AqR4kqfDb0="
+  "pack_public_keys": ["EM7VDzLV3T3mso/dZ9DXsF3yFhjwcfyf5AqR4kqfDb0="]
 }

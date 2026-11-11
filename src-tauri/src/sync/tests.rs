@@ -848,7 +848,7 @@ fn bad_signature_and_tampered_channel_are_rejected_before_any_change() {
         .publish("r1", "2026-11-10T10:00:00Z", &release_one());
 
     let mut wrong_key = fixture.config();
-    wrong_key.public_key = generate_signing_key().verifying_key();
+    wrong_key.public_keys = vec![generate_signing_key().verifying_key()];
     let error = fixture.sync_with(&wrong_key).expect_err("wrong key");
     assert!(matches!(error, BackendError::PackIntegrity(_)), "{error}");
 
@@ -863,6 +863,22 @@ fn bad_signature_and_tampered_channel_are_rejected_before_any_change() {
     assert!(no_zomboid_files(&fixture));
     assert!(fixture.pack_requests().is_empty());
     assert!(!fixture.root.join(".pack/installed.json").exists());
+}
+
+#[test]
+fn a_channel_signed_by_any_configured_key_is_accepted() {
+    // Pack key rotation: a launcher shipped with [old, new] accepts channels signed by either.
+    let mut fixture = Fixture::new();
+    fixture
+        .site
+        .publish("r1", "2026-11-10T10:00:00Z", &release_one());
+    let mut rotated = fixture.config();
+    let site_key = rotated.public_keys[0];
+    rotated.public_keys = vec![generate_signing_key().verifying_key(), site_key];
+    fixture
+        .sync_with(&rotated)
+        .expect("signed by the second key");
+    assert!(fixture.root.join(".pack/installed.json").exists());
 }
 
 #[test]

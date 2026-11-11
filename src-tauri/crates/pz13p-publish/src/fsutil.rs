@@ -189,6 +189,18 @@ pub fn ensure_outside_site(what: &str, path: &Path, site: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a key located inside the pack source folder: everything there is published.
+pub fn ensure_outside_pack(what: &str, path: &Path, pack: &Path) -> Result<()> {
+    if is_within(path, pack)? {
+        bail!(
+            "{what} {} is inside the pack folder {}, whose files are sent to every player; keep keys outside it (for example C:\\pz13p\\keys) and, if it was ever published, treat it as leaked",
+            path.display(),
+            pack.display()
+        );
+    }
+    Ok(())
+}
+
 /// True for file names that look like private key material (`*.key`, `*.pem`, `*.p12`,
 /// `*.pfx`, any case).
 pub fn is_key_file_name(name: &str) -> bool {

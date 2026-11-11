@@ -45,6 +45,11 @@ enum Command {
         /// pack-signing.key from `keygen`.
         #[arg(long)]
         signing_key: Option<PathBuf>,
+        /// Pack key rotation only: the previous pack public key (its pack-signing.pub, or the
+        /// base64 key). Lets this publish replace a live channel signed by that key; otherwise
+        /// such a channel is refused. See docs/publishing.md, "Changing the pack key".
+        #[arg(long)]
+        previous_public_key: Option<String>,
         /// Release id (default: UTC time, YYYYMMDD-HHMMSS). Lower case only. Must be new: an id
         /// already published or with a manifest on disk (compared ignoring case) is refused.
         #[arg(long)]
@@ -118,7 +123,7 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(warning) = files.permission_warning {
                 eprintln!("warning: {warning}");
             }
-            println!("Public key (pack_public_key in distribution.json):");
+            println!("Public key (an entry of pack_public_keys in distribution.json):");
             println!("{}", files.public_key);
             println!("Back up the .key file somewhere safe and never put it in the web root.");
         }
@@ -127,6 +132,7 @@ fn run(cli: Cli) -> Result<()> {
             pack,
             site,
             signing_key,
+            previous_public_key,
             release,
             seed_globs,
             dry_run,
@@ -147,6 +153,7 @@ fn run(cli: Cli) -> Result<()> {
                 .or(config.signing_key)
                 .context("missing --signing-key (or `signing_key` in publish.toml)")?;
             let mut options = PublishOptions::new(pack, site, signing_key);
+            options.previous_public_key = previous_public_key.or(config.previous_public_key);
             options.release = release;
             if !seed_globs.is_empty() {
                 options.seed_globs = seed_globs;

@@ -85,20 +85,39 @@ impl Channel {
         key.verify_strict(&self.signing_bytes(), &Signature::from_bytes(&bytes))
             .map_err(|_| PackError::Signature("does not verify".to_owned()))
     }
+
+    /// Verifies `signature` with the first of `keys` that accepts it; returns its index.
+    pub fn verify_any(&self, keys: &[VerifyingKey]) -> PackResult<usize> {
+        let mut last = PackError::Signature("no public key configured".to_owned());
+        for (index, key) in keys.iter().enumerate() {
+            match self.verify(key) {
+                Ok(()) => return Ok(index),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
 }
 
 /// Parses channel JSON fetched from the site: size limit, schema, signature, then structure.
 /// Nothing in the returned channel is trusted unless this returns `Ok`.
 pub fn parse_channel(bytes: &[u8], key: &VerifyingKey) -> PackResult<Channel> {
+    parse_channel_any(bytes, std::slice::from_ref(key)).map(|(channel, _)| channel)
+}
+
+/// [`parse_channel`] accepting a signature by any of `keys` (pack key rotation: the launcher
+/// ships the current and the next key). Also returns the index of the key that verified.
+/// An empty key list verifies nothing.
+pub fn parse_channel_any(bytes: &[u8], keys: &[VerifyingKey]) -> PackResult<(Channel, usize)> {
     if bytes.len() as u64 > MAX_CHANNEL_JSON_BYTES {
         return Err(PackError::Limit(format!(
             "channel JSON larger than {MAX_CHANNEL_JSON_BYTES} bytes"
         )));
     }
     let channel: Channel = serde_json::from_slice(bytes)?;
-    channel.verify(key)?;
+    let index = channel.verify_any(keys)?;
     channel.validate()?;
-    Ok(channel)
+    Ok((channel, index))
 }
 
 /// Serialises a signed channel for publishing (pretty-printed; the signature covers the
@@ -276,6 +295,25 @@ mod tests {
             parse_channel(&channel_to_json(&wrong), &signing.verifying_key()),
             Err(PackError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn a_channel_signed_by_any_listed_key_is_accepted() {
+        let mut channel = channel();
+        channel.sign(&key(8));
+        let json = channel_to_json(&channel);
+        let old_and_new = [key(7).verifying_key(), key(8).verifying_key()];
+        let (parsed, index) = parse_channel_any(&json, &old_and_new).unwrap();
+        assert_eq!((parsed, index), (channel.clone(), 1));
+        assert!(matches!(
+            parse_channel_any(&json, &[key(7).verifying_key(), key(9).verifying_key()]),
+            Err(PackError::Signature(_))
+        ));
+        assert!(matches!(
+            parse_channel_any(&json, &[]),
+            Err(PackError::Signature(_))
+        ));
+        assert!(parse_channel(&json, &key(8).verifying_key()).is_ok());
     }
 
     #[test]

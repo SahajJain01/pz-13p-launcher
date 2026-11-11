@@ -20,3 +20,8 @@ seed_globs = [
   "mods/13thPandemic/Zomboid/options.ini",
   "mods/13thPandemic/Zomboid/Lua/**",
 ]
+
+# Only while changing the pack key (docs/publishing.md, "Changing the pack key"): the OLD
+# key's pack-signing.pub, so this publish may replace the channel the old key signed.
+# Remove the line again after the first publish with the new key.
+# previous_public_key = 'C:\pz13p\keys\old\pack-signing.pub'

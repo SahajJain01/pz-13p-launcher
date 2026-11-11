@@ -32,5 +32,6 @@ pub use path::{
 pub use plan::{plan, BlobFetch, FetchRange, LocalFile, LocalState, SyncPlan};
 pub use signing::{
     canonical_json, channel_to_json, decode_public_key, decode_signing_key, encode_public_key,
-    encode_signing_key, generate_signing_key, parse_channel, SigningKey, VerifyingKey,
+    encode_signing_key, generate_signing_key, parse_channel, parse_channel_any, SigningKey,
+    VerifyingKey,
 };
