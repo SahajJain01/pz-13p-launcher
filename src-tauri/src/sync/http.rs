@@ -502,6 +502,8 @@ mod tests {
     /// A throwaway CA (never written anywhere except a test temp file) and a server
     /// certificate for `127.0.0.1` signed by it.
     struct TestPki {
+        // Read only by the Unix trust-store test (SSL_CERT_FILE).
+        #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
         ca_pem: String,
         server_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
         server_key: rustls::pki_types::PrivateKeyDer<'static>,
