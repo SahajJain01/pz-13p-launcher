@@ -629,3 +629,22 @@ fn contended_preferences_lock_reports_busy() {
     drop(held);
     assert!(settings::read_at(&config, temp.path()).is_ok());
 }
+
+/// AGENTS.md: package.json, Cargo.toml (and its Cargo.lock entry) and tauri.conf.json report
+/// the same release version.
+#[test]
+fn release_versions_are_synchronized() {
+    let version = env!("CARGO_PKG_VERSION");
+    let package: serde_json::Value =
+        serde_json::from_str(include_str!("../../package.json")).unwrap();
+    let tauri: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    assert_eq!(package["version"], version);
+    assert_eq!(tauri["version"], version);
+    let lock = include_str!("../Cargo.lock");
+    assert!(
+        lock.contains(&format!("name = \"tauri-app\"\nversion = \"{version}\"\n")),
+        "Cargo.lock records tauri-app {version}"
+    );
+    assert_eq!(version, "0.5.0", "the self-hosted pack release line");
+}

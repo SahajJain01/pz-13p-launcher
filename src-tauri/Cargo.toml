@@ -10,7 +10,7 @@ resolver = "2"
 
 [package]
 name = "tauri-app"
-version = "0.4.2"
+version = "0.5.0"
 description = "Windows launcher for the Project Zomboid 13th Pandemic modpack"
 authors = ["Sahaj Jain <jainsahaj@gmail.com>"]
 edition = "2021"
