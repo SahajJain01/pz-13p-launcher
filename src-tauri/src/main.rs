@@ -25,8 +25,9 @@ mod sync;
 mod configuration_tests;
 #[cfg(test)]
 mod safety_tests;
-// Also compiled into build.rs (`#[path]`), which enforces it at build time.
-#[cfg(test)]
+// Also compiled into build.rs (`#[path]`), which enforces it at build time. Production code
+// uses only the staging-key denylist (`distribution::parse`); the rest is for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
 mod updater_config;
 
 use cleanup::CleanupResult;

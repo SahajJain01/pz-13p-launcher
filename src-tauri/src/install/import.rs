@@ -439,8 +439,8 @@ fn copy_files(
     let mut counter = 0_u64;
     for file in &plan.files {
         check_cancel(cancel)?;
-        let from = join(&source, &file.relative);
-        let to = join(&target, &file.relative);
+        let from = join(source, &file.relative);
+        let to = join(target, &file.relative);
         let existing = match fs::symlink_metadata(&to) {
             Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
