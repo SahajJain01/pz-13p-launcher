@@ -446,11 +446,16 @@ impl Engine<'_> {
         progress::check_cancel(self.cancel)?;
         let installed = self.state.load_installed()?.unwrap_or_default();
         let channel = fetch_channel_with(&self.client, self.config, self.cancel)?;
-        check_downgrade(&installed, &channel, self.config.allow_downgrade)?;
-        let target = ReleaseRef {
-            release: channel.release.clone(),
-            published_at: channel.published_at.clone(),
-            manifest_sha256: channel.manifest_sha256.clone(),
+        let target = match check_downgrade(&installed, &channel, self.config.allow_downgrade) {
+            Ok(()) => ReleaseRef {
+                release: channel.release.clone(),
+                published_at: channel.published_at.clone(),
+                manifest_sha256: channel.manifest_sha256.clone(),
+            },
+            Err(error @ BackendError::PackDowngrade { .. }) => self
+                .repair_target_while_rolled_back(&installed)
+                .ok_or(error)?,
+            Err(error) => return Err(error),
         };
 
         // Interrupted targets other than the channel release (and the installed one).
@@ -479,6 +484,20 @@ impl Engine<'_> {
         outcome.resumed = resumed;
         self.tracker.start(SyncPhase::Done, 0, 0);
         Ok(outcome)
+    }
+
+    /// While the channel is older than the installed release (an owner rollback), an update
+    /// is refused, but Verify files still repairs the install against the release that is
+    /// installed, without changing it. Otherwise Delete Data / Delete Everything (which set
+    /// `needsRepair`, refusing Play) could not be undone until the channel moved forward.
+    /// Its manifest is the one `installed.json` names, verified by that hash (stored locally
+    /// or fetched again). Only for a complete install: interrupted targets keep the refusal.
+    fn repair_target_while_rolled_back(&self, installed: &InstalledState) -> Option<ReleaseRef> {
+        let complete = installed.in_progress.is_none() && installed.interrupted.is_empty();
+        match (&self.config.mode, &installed.release) {
+            (SyncMode::Verify, Some(release)) if complete => Some(release.clone()),
+            _ => None,
+        }
     }
 
     fn decode_release(

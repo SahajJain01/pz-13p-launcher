@@ -1469,6 +1469,139 @@ fn deletes_mark_the_install_for_repair_until_a_sync_or_verify_finishes() {
     prepare(&install, &online).unwrap();
 }
 
+#[test]
+fn get_install_state_reports_needs_repair() {
+    let mut env = Env::new();
+    env.site
+        .publish("r1", "2026-11-10T10:00:00Z", &release_files());
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    let default_root = env.path("default");
+    let state = install_state(&env.config, &default_root, None).unwrap();
+    assert!(!state.needs_repair);
+    assert_eq!(
+        serde_json::to_value(&state).unwrap()["needsRepair"],
+        serde_json::json!(false)
+    );
+    env.sync(SyncMode::Normal).unwrap();
+    let pack = PackRoot::from_workshop(&fs::canonicalize(&install).unwrap());
+    sync::mark_needs_repair_locked(&pack).unwrap();
+    let state = install_state(&env.config, &default_root, None).unwrap();
+    assert!(state.needs_repair);
+    assert_eq!(
+        serde_json::to_value(&state).unwrap()["needsRepair"],
+        serde_json::json!(true)
+    );
+}
+
+#[test]
+fn delete_everything_marks_needs_repair_before_it_deletes_anything() {
+    let mut env = Env::new();
+    env.site
+        .publish("r1", "2026-11-10T10:00:00Z", &release_files());
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    env.sync(SyncMode::Normal).unwrap();
+    let canonical = fs::canonicalize(&install).unwrap();
+    // The run fails right after clearing Data (a crash at that point leaves the same disk
+    // state): the flag must already be on disk.
+    let error =
+        crate::maintenance::delete_everything_at_roots_with_post_clear_failure(&canonical, None)
+            .unwrap_err();
+    assert!(error.to_string().contains("injected"), "{error}");
+    assert_eq!(
+        installed_json(&install)["needsRepair"],
+        serde_json::json!(true)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_data_marks_needs_repair_before_it_deletes_anything() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut env = Env::new();
+    let mut files = release_files();
+    files.push(managed("Zomboid/Server/servertest.ini", text("server", 4)));
+    env.site.publish("r1", "2026-11-10T10:00:00Z", &files);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    env.sync(SyncMode::Normal).unwrap();
+    // A folder whose contents cannot be removed makes Delete Data fail part-way.
+    let server = pack_file(&install, "Zomboid/Server/servertest.ini");
+    let folder = server.parent().unwrap().to_path_buf();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    let default_root = env.path("default");
+    let anchors = roots::Anchors {
+        config: &env.config,
+        default_root: &default_root,
+        workshop: None,
+    };
+    let result = crate::maintenance::delete_data_at_path(
+        &crate::maintenance::Confirmed::for_test(),
+        &anchors,
+        &install.to_string_lossy(),
+    );
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err(), "the read-only folder stops the clear");
+    assert_eq!(
+        installed_json(&install)["needsRepair"],
+        serde_json::json!(true)
+    );
+}
+
+#[test]
+fn verify_repairs_against_the_installed_release_while_the_channel_is_rolled_back() {
+    use crate::ipc_error::ErrorCode;
+
+    let mut env = Env::new();
+    let mut r1 = release_files();
+    r1.push(managed("Zomboid/Server/servertest.ini", text("server", 4)));
+    let p1 = env.site.publish("r1", "2026-11-10T10:00:00Z", &r1);
+    let mut r2 = release_files();
+    r2.push(managed("Zomboid/Server/servertest.ini", text("server2", 5)));
+    env.site.publish("r2", "2026-11-10T11:00:00Z", &r2);
+    let install = env.path("install");
+    env.choose(&install).unwrap();
+    env.sync(SyncMode::Normal).unwrap();
+
+    // The owner rolls the channel back to r1; Delete Data then removes a modpack file.
+    let (_, r1_sha) = pack_core::encode_manifest(&p1.manifest).unwrap();
+    env.site
+        .point_channel("r1", "2026-11-10T10:00:00Z", &r1_sha);
+    let default_root = env.path("default");
+    let anchors = roots::Anchors {
+        config: &env.config,
+        default_root: &default_root,
+        workshop: None,
+    };
+    crate::maintenance::delete_data_at_path(
+        &crate::maintenance::Confirmed::for_test(),
+        &anchors,
+        &install.to_string_lossy(),
+    )
+    .unwrap();
+    let server = pack_file(&install, "Zomboid/Server/servertest.ini");
+    assert!(!server.exists());
+    let check = check_pack_update(&env.config, &env.sync_config()).unwrap();
+    assert!(check.channel_older && check.needs_repair);
+
+    // An update still refuses the older channel...
+    let error = env.sync(SyncMode::Normal).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Downgrade, "{error}");
+    // ...but Verify files repairs against the installed release r2, which stays installed.
+    let repaired = env.sync(SyncMode::Verify).unwrap();
+    assert_eq!(repaired.release, "r2");
+    assert_eq!(fs::read(&server).unwrap(), text("server2", 5));
+    assert!(installed_json(&install).get("needsRepair").is_none());
+    assert_eq!(
+        installed_json(&install)["release"]["release"],
+        serde_json::json!("r2")
+    );
+    let online = launch::channel_check(&env.sync_config()).unwrap();
+    prepare(&install, &online).unwrap();
+}
+
 // ---------------------------------------------------------------------------------------
 // Fix round 2 (re-review N-1 to N-4)
 // ---------------------------------------------------------------------------------------

@@ -492,7 +492,7 @@ impl Site {
         }
     }
 
-    fn point_channel(&self, release: &str, published_at: &str, manifest_sha256: &str) {
+    pub(crate) fn point_channel(&self, release: &str, published_at: &str, manifest_sha256: &str) {
         let mut channel = Channel {
             format: 1,
             release: release.to_owned(),

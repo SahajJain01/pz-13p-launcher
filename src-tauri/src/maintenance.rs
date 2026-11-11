@@ -120,13 +120,13 @@ pub(crate) fn delete_data_resolving_game_root(
         })?;
         optimization::recover_pending_at_root_locked(&maintenance, &destination)?;
     }
-    let result = cleanup::clear_data_root(
+    // The Data folder holds modpack files too: Play refuses until Verify files repairs them.
+    // Recorded before anything is deleted, so a crash part-way still leaves the flag set.
+    sync::mark_needs_repair_locked(maintenance.pack())?;
+    cleanup::clear_data_root(
         &maintenance.pack().data_root(),
         CleanupMode::PreserveUserConfig,
-    )?;
-    // The Data folder holds modpack files too: Play refuses until Verify files repairs them.
-    sync::mark_needs_repair_locked(maintenance.pack())?;
-    Ok(result)
+    )
 }
 
 pub(crate) fn delete_everything_at_path(
@@ -214,6 +214,8 @@ fn delete_everything_locked_with_hook(
             state
         }
     };
+    // Recorded before anything is deleted (crash-safe); see `delete_data_resolving_game_root`.
+    sync::mark_needs_repair_locked(maintenance.pack())?;
     if matches!(state.phase, DeleteEverythingPhase::ClearingData) {
         cleanup::clear_data_root(&maintenance.pack().data_root(), CleanupMode::Everything)?;
         lock::write_delete_everything_state(maintenance.pack(), &state.cleared())?;
@@ -223,7 +225,6 @@ fn delete_everything_locked_with_hook(
         optimization::execute_restore_plan_locked(maintenance, plan)?;
     }
     lock::finish_delete_everything(maintenance.pack())?;
-    sync::mark_needs_repair_locked(maintenance.pack())?;
     Ok(CleanupResult {
         removed: state.removed(),
     })

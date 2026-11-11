@@ -64,6 +64,9 @@ pub(crate) struct InstallState {
     pub(crate) in_progress: bool,
     /// The detected Steam Workshop item, if any (migration source).
     pub(crate) legacy_workshop_path: Option<String>,
+    /// Delete Data or Delete Everything removed (or started removing) files from the
+    /// install (`installed.json` `needsRepair`); Play refuses until Verify files finishes.
+    pub(crate) needs_repair: bool,
 }
 
 /// `check_pack_update`.
@@ -197,6 +200,7 @@ pub(crate) fn install_state(
             .as_ref()
             .is_some_and(|state| state.in_progress.is_some() || !state.interrupted.is_empty()),
         legacy_workshop_path: legacy_workshop.map(display_path),
+        needs_repair: installed.as_ref().is_some_and(|state| state.needs_repair),
     })
 }
 
