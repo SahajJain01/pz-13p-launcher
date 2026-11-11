@@ -44,6 +44,185 @@ impl EncodedBlob {
             data,
         })
     }
+
+    /// [`encode`](Self::encode) taking ownership: a blob stored `raw` keeps `raw` itself
+    /// instead of a copy, and the zstd output never holds more than the raw-rule limit.
+    pub fn encode_owned(raw: Vec<u8>) -> PackResult<Self> {
+        let sha256 = sha256_hex(&raw);
+        let size = raw.len() as u64;
+        match compress_within_limit(&raw)? {
+            Some(data) => Ok(Self {
+                sha256,
+                size,
+                codec: Codec::Zstd,
+                data,
+            }),
+            None => Ok(Self {
+                sha256,
+                size,
+                codec: Codec::Raw,
+                data: raw,
+            }),
+        }
+    }
+
+    /// A blob stored `raw` (the codec rule already decided against zstd).
+    pub fn raw(raw: Vec<u8>) -> Self {
+        Self {
+            sha256: sha256_hex(&raw),
+            size: raw.len() as u64,
+            codec: Codec::Raw,
+            data: raw,
+        }
+    }
+}
+
+/// The largest zstd output the codec rule accepts for `raw_len` input bytes: zstd is used
+/// only when `compressed * 100 < raw_len * RAW_THRESHOLD_PERCENT`.
+fn zstd_limit(raw_len: u64) -> u64 {
+    let limit = (u128::from(raw_len) * u128::from(RAW_THRESHOLD_PERCENT)).saturating_sub(1) / 100;
+    u64::try_from(limit).unwrap_or(u64::MAX)
+}
+
+fn compression_context() -> PackResult<zstd::zstd_safe::CCtx<'static>> {
+    use zstd::zstd_safe::{CCtx, CParameter};
+    let mut context = CCtx::try_create()
+        .ok_or_else(|| PackError::Codec("cannot allocate a zstd context".to_owned()))?;
+    for parameter in [
+        CParameter::CompressionLevel(ZSTD_LEVEL),
+        CParameter::WindowLog(ZSTD_WINDOW_LOG),
+    ] {
+        context
+            .set_parameter(parameter)
+            .map_err(|code| codec_error(zstd::zstd_safe::get_error_name(code)))?;
+    }
+    Ok(context)
+}
+
+/// zstd output of `raw` if the codec rule picks zstd, written into a buffer of exactly the
+/// rule's limit (so nothing larger is ever allocated), or `None` for `raw`.
+fn compress_within_limit(raw: &[u8]) -> PackResult<Option<Vec<u8>>> {
+    use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
+    let limit = usize::try_from(zstd_limit(raw.len() as u64)).unwrap_or(usize::MAX);
+    if limit == 0 {
+        return Ok(None);
+    }
+    let mut context = compression_context()?;
+    let mut out = Vec::with_capacity(limit);
+    let too_small = 0usize.wrapping_sub(ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall as usize);
+    match context.compress2(&mut out, raw) {
+        Ok(_) => {
+            out.shrink_to_fit();
+            Ok(Some(out))
+        }
+        Err(code) if code == too_small => Ok(None),
+        Err(code) => Err(codec_error(zstd::zstd_safe::get_error_name(code))),
+    }
+}
+
+/// The result of [`encode_blob_stream`].
+#[derive(Debug)]
+pub enum StreamEncoded {
+    /// The codec rule picked zstd; the blob is complete.
+    Encoded(EncodedBlob),
+    /// The zstd output reached the raw-rule limit: store the content `raw` (the caller
+    /// reads it again; nothing of it was kept).
+    Raw,
+}
+
+/// A `Vec` writer that refuses to grow past `limit` bytes.
+struct LimitedVec {
+    data: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for LimitedVec {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.data.len().saturating_add(bytes.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                OVER_LIMIT,
+            ));
+        }
+        self.data.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+const OVER_LIMIT: &str = "zstd output reached the raw limit";
+
+fn over_limit(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WriteZero && error.to_string() == OVER_LIMIT
+}
+
+/// Encodes a blob of `size` bytes read from `reader` in 1 MiB chunks, with the same codec
+/// rule, level and window as [`EncodedBlob::encode`], without ever holding the raw content:
+/// memory is the zstd context plus at most the raw-rule limit of output. Used by the
+/// publisher for large files. A reader yielding other than `size` bytes is a
+/// [`PackError::SizeMismatch`] (the file changed).
+pub fn encode_blob_stream<R: Read>(mut reader: R, size: u64) -> PackResult<StreamEncoded> {
+    let limit = usize::try_from(zstd_limit(size)).unwrap_or(usize::MAX);
+    let mut encoder = zstd::stream::write::Encoder::new(
+        LimitedVec {
+            data: Vec::new(),
+            limit,
+        },
+        ZSTD_LEVEL,
+    )
+    .map_err(codec_error)?;
+    encoder.include_contentsize(true).map_err(codec_error)?;
+    encoder
+        .set_pledged_src_size(Some(size))
+        .map_err(codec_error)?;
+    encoder.window_log(ZSTD_WINDOW_LOG).map_err(codec_error)?;
+    let mut hasher = Sha256Stream::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut total = 0u64;
+    let mut raw = limit == 0;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(codec_error(error)),
+        };
+        total += read as u64;
+        if total > size {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        if !raw {
+            match encoder.write_all(&buffer[..read]) {
+                Ok(()) => {}
+                Err(error) if over_limit(&error) => raw = true,
+                Err(error) => return Err(codec_error(error)),
+            }
+        }
+    }
+    if total != size {
+        return Err(PackError::SizeMismatch {
+            expected: size,
+            actual: total,
+        });
+    }
+    if raw {
+        return Ok(StreamEncoded::Raw);
+    }
+    let data = match encoder.finish() {
+        Ok(out) => out.data,
+        Err(error) if over_limit(&error) => return Ok(StreamEncoded::Raw),
+        Err(error) => return Err(codec_error(error)),
+    };
+    Ok(StreamEncoded::Encoded(EncodedBlob {
+        sha256: hasher.finish().1,
+        size,
+        codec: Codec::Zstd,
+        data,
+    }))
 }
 
 /// zstd level 19 with the window pinned to 2^[`ZSTD_WINDOW_LOG`], so every frame decodes
@@ -59,12 +238,9 @@ fn compress(raw: &[u8]) -> PackResult<Vec<u8>> {
 
 /// Applies the codec rule: zstd level 19, unless the result is ≥ 95 % of the raw size.
 pub fn encode_blob_bytes(raw: &[u8]) -> PackResult<(Codec, Vec<u8>)> {
-    let compressed = compress(raw)?;
-    let raw_len = raw.len() as u128;
-    if (compressed.len() as u128) * 100 >= raw_len * u128::from(RAW_THRESHOLD_PERCENT) {
-        Ok((Codec::Raw, raw.to_vec()))
-    } else {
-        Ok((Codec::Zstd, compressed))
+    match compress_within_limit(raw)? {
+        Some(compressed) => Ok((Codec::Zstd, compressed)),
+        None => Ok((Codec::Raw, raw.to_vec())),
     }
 }
 
@@ -440,6 +616,77 @@ mod tests {
         encoder.write_all(&raw).unwrap();
         let oversized = encoder.finish().unwrap();
         assert!(decompress_bounded(&oversized, raw.len() as u64).is_err());
+    }
+
+    #[test]
+    fn the_raw_limit_matches_the_95_percent_rule() {
+        for raw_len in [0_u64, 1, 19, 20, 21, 100, 1000, 12_345] {
+            let limit = zstd_limit(raw_len);
+            // `limit` is accepted, `limit + 1` is not.
+            assert!(raw_len == 0 || limit * 100 < raw_len * RAW_THRESHOLD_PERCENT);
+            assert!((limit + 1) * 100 >= raw_len * RAW_THRESHOLD_PERCENT);
+        }
+    }
+
+    #[test]
+    fn owned_and_streamed_encoding_follow_the_codec_rule() {
+        let text = compressible(300_000);
+        let random = noise(300_000, 9);
+        for raw in [&text, &random] {
+            let borrowed = EncodedBlob::encode(raw).unwrap();
+            let owned = EncodedBlob::encode_owned(raw.clone()).unwrap();
+            assert_eq!(owned, borrowed);
+            assert_eq!(
+                owned.data.capacity(),
+                owned.data.len(),
+                "no oversized buffer kept"
+            );
+        }
+        // Streamed: compressible content is complete and decodes under the readers' cap.
+        let streamed = match encode_blob_stream(&text[..], text.len() as u64).unwrap() {
+            StreamEncoded::Encoded(blob) => blob,
+            StreamEncoded::Raw => panic!("text compresses"),
+        };
+        assert_eq!(streamed.codec, Codec::Zstd);
+        assert_eq!(streamed.sha256, sha256_hex(&text));
+        assert_eq!(streamed.size, text.len() as u64);
+        assert!(streamed.data.len() < text.len() / 10);
+        assert_eq!(
+            capped_decode(&streamed.data, ZSTD_WINDOW_LOG_MAX).unwrap(),
+            text
+        );
+        assert_eq!(
+            read_blob(
+                &streamed.data,
+                0,
+                &BlobRef {
+                    pack: "p".into(),
+                    offset: 0,
+                    length: streamed.data.len() as u64,
+                    codec: Codec::Zstd,
+                },
+                streamed.size,
+                &streamed.sha256,
+            )
+            .unwrap(),
+            text
+        );
+        // Incompressible content stops at the raw limit and is reported as raw.
+        assert!(matches!(
+            encode_blob_stream(&random[..], random.len() as u64).unwrap(),
+            StreamEncoded::Raw
+        ));
+        assert!(matches!(
+            encode_blob_stream(&b"x"[..], 1).unwrap(),
+            StreamEncoded::Raw
+        ));
+        // A reader that yields other than the expected size (the file changed) fails.
+        for size in [text.len() as u64 - 1, text.len() as u64 + 1] {
+            assert!(matches!(
+                encode_blob_stream(&text[..], size),
+                Err(PackError::SizeMismatch { .. })
+            ));
+        }
     }
 
     #[test]

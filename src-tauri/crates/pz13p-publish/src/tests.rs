@@ -1567,3 +1567,31 @@ fn prune_refuses_two_manifests_that_differ_only_in_case() {
     let error = prune(&fx.site, 1, true, false).unwrap_err();
     assert!(format!("{error:#}").contains("differ only in case"));
 }
+
+#[test]
+fn files_above_the_stream_threshold_are_encoded_from_the_file_and_round_trip() {
+    let fx = fixture();
+    // Every non-empty file is streamed: both codecs, shared content and pack rolling go
+    // through the chunked encoder.
+    let mut streamed = options(&fx, "r1");
+    streamed.stream_encode_bytes = 1;
+    let summary = publish(&streamed).unwrap();
+    assert!(summary.published);
+    assert_eq!(summary.new_blobs, 19);
+    let (manifest, files) = reconstruct(&fx.site, &fx.verifying);
+    assert_eq!(files, source_files(&fx.pack));
+    let codecs: BTreeSet<_> = manifest.files.iter().map(|f| f.blob.codec).collect();
+    assert_eq!(codecs.len(), 2, "noise stays raw, text compresses");
+
+    // The in-memory encoder makes the same codec choices for the same files.
+    let fx2 = fixture();
+    publish(&options(&fx2, "r1")).unwrap();
+    let (in_memory, _) = reconstruct(&fx2.site, &fx2.verifying);
+    let choices = |m: &Manifest| -> BTreeMap<String, pack_core::Codec> {
+        m.files
+            .iter()
+            .map(|f| (f.path.clone(), f.blob.codec))
+            .collect()
+    };
+    assert_eq!(choices(&manifest), choices(&in_memory));
+}

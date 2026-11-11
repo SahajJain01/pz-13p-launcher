@@ -16,8 +16,9 @@ pub mod plan;
 pub mod signing;
 
 pub use codec::{
-    copy_hashed, decode_manifest, encode_blob_bytes, encode_manifest, read_blob, EncodedBlob,
-    PackReader, PackWriter, PlacedBlob, SealedPack, VerifiedBlob,
+    copy_hashed, decode_manifest, encode_blob_bytes, encode_blob_stream, encode_manifest,
+    read_blob, EncodedBlob, PackReader, PackWriter, PlacedBlob, SealedPack, StreamEncoded,
+    VerifiedBlob,
 };
 pub use error::{PackError, PackResult};
 pub use hash::{hash_reader, is_sha256_hex, sha256_hex, verify_bytes, Sha256Stream};

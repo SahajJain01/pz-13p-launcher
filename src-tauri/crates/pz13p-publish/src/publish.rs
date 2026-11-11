@@ -9,7 +9,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use pack_core::limits::{FORMAT, PACK_TARGET_BYTES};
 use pack_core::{
     decode_signing_key, encode_manifest, manifest_object_path, parse_channel, BlobRef, Channel,
-    EncodedBlob, FileEntry, Manifest, Mode, PackRef, PackWriter, SealedPack,
+    EncodedBlob, FileEntry, Manifest, Mode, PackRef, PackWriter, SealedPack, StreamEncoded,
 };
 use rayon::prelude::*;
 
@@ -24,7 +24,15 @@ pub const DEFAULT_SEED_GLOBS: [&str; 2] = [
 ];
 
 /// Raw bytes encoded in parallel per batch; bounds memory while zstd runs on every core.
-const ENCODE_BATCH_BYTES: u64 = 512 * 1024 * 1024;
+/// Each batch's encoded blobs are held until they are appended, so this is roughly the
+/// encoded data in memory at once (512 MiB peaked at 1.3 GiB RSS on a 3,000-file subset).
+const ENCODE_BATCH_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Files at least this large are compressed straight from the file in chunks
+/// (`pack_core::encode_blob_stream`), so their raw content is never held in memory; only the
+/// zstd output (below the raw-rule limit) is. A large incompressible file is read again and
+/// stored raw.
+pub const STREAM_ENCODE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct PublishOptions {
@@ -41,6 +49,9 @@ pub struct PublishOptions {
     pub force: bool,
     pub quiet: bool,
     pub pack_target_bytes: u64,
+    /// Files at least this large are encoded from the file in chunks ([`STREAM_ENCODE_BYTES`];
+    /// tests lower it).
+    pub stream_encode_bytes: u64,
     /// Test hook: fail after packs and manifest are written, before the channel swap.
     #[cfg(test)]
     pub fail_before_channel: bool,
@@ -61,6 +72,7 @@ impl PublishOptions {
             force: false,
             quiet: false,
             pack_target_bytes: PACK_TARGET_BYTES,
+            stream_encode_bytes: STREAM_ENCODE_BYTES,
             #[cfg(test)]
             fail_before_channel: false,
             #[cfg(test)]
@@ -451,14 +463,9 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
             let encoded: Vec<Result<EncodedBlob>> = batch
                 .par_iter()
                 .map(|item| {
-                    let raw = fs::read(&item.file.abs)
-                        .with_context(|| format!("reading {}", item.file.abs.display()))?;
-                    let blob = EncodedBlob::encode(&raw)?;
+                    let blob = encode_file(item, options.stream_encode_bytes)?;
                     if blob.sha256 != item.sha256 {
-                        bail!(
-                            "{} changed while publishing; finish updating the pack folder and run again",
-                            item.file.path
-                        );
+                        return Err(changed_while_publishing(item));
                     }
                     progress.add_file();
                     progress.add_bytes(item.size);
@@ -629,6 +636,32 @@ fn default_release(taken: &BTreeSet<String>) -> String {
         .map(|n| format!("{base}-{n}"))
         .find(|candidate| !taken.contains(candidate))
         .expect("unbounded candidates")
+}
+
+fn changed_while_publishing(item: &Hashed<'_>) -> anyhow::Error {
+    anyhow!(
+        "{} changed while publishing; finish updating the pack folder and run again",
+        item.file.path
+    )
+}
+
+/// Reads and encodes one file: in memory below `stream_bytes`, otherwise from the file in
+/// chunks (the raw content is read whole only when it is stored raw).
+fn encode_file(item: &Hashed<'_>, stream_bytes: u64) -> Result<EncodedBlob> {
+    let path = &item.file.abs;
+    let read = || fs::read(path).with_context(|| format!("reading {}", path.display()));
+    if item.size < stream_bytes {
+        return Ok(EncodedBlob::encode_owned(read()?)?);
+    }
+    let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    match pack_core::encode_blob_stream(std::io::BufReader::new(file), item.size) {
+        Ok(StreamEncoded::Encoded(blob)) => Ok(blob),
+        Ok(StreamEncoded::Raw) => Ok(EncodedBlob::raw(read()?)),
+        Err(pack_core::PackError::SizeMismatch { .. }) => Err(changed_while_publishing(item)),
+        Err(error) => {
+            Err(anyhow::Error::new(error).context(format!("encoding {}", path.display())))
+        }
+    }
 }
 
 fn batches<'a, 'b>(items: &'b [&'a Hashed<'a>]) -> Vec<&'b [&'a Hashed<'a>]> {
