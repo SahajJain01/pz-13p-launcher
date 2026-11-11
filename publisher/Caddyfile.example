@@ -2,6 +2,22 @@
 # Copy to C:\pz13p\caddy\Caddyfile and replace the host name.
 # Caddy gets and renews the HTTPS certificate itself; ports 80 and 443 must be reachable.
 
+# Global options (must stay the first block).
+{
+	# Let's Encrypt sends certificate expiry and problem notices here. Replace it with an
+	# address you read.
+	email owner@example.com
+
+	# Certificates, private keys and the ACME account are stored here instead of the
+	# service account's profile (for LocalSystem that is
+	# C:\Windows\System32\config\systemprofile\AppData\Roaming\Caddy, which backups miss
+	# and which changes when the service account changes). Back this folder up with the
+	# keys; restoring it avoids re-issuing certificates after a server move.
+	storage file_system {
+		root C:\pz13p\caddy\data
+	}
+}
+
 cdn.13thpandemic.net {
 	root * C:\pz13p\site
 

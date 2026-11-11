@@ -41,7 +41,8 @@
 2. Open the launcher. It shows the **Install folder**, by default
    `%LOCALAPPDATA%\13thPandemic`. Click **Change folder** to pick another one. The folder must:
    - be on a local drive of this PC (not a network drive, USB stick or the drive's root);
-   - be empty (or not exist yet);
+   - be empty, not exist yet, or already hold a 13th Pandemic install from this launcher (for
+     example after reinstalling the launcher with **Delete application data** checked);
    - not be inside Program Files, Windows, OneDrive, Dropbox, Google Drive or iCloud Drive;
    - not be inside a Steam library or the Project Zomboid folder.
 3. Click **Install**. The full modpack is about **7.7 GB** to download and about **11.7 GB**
@@ -142,8 +143,10 @@ Afterwards click **Repair** to restore the modpack files.
 
 - [docs/hosting-windows.md](docs/hosting-windows.md): one-time setup of the Windows 10 server
   (folders, DNS, firewall, Caddy with automatic HTTPS, running Caddy as a service).
-- [docs/publishing.md](docs/publishing.md): signing keys, publishing a modpack release with
-  `publish.bat`, `verify`, pruning old releases, publishing a launcher update, key backups.
+- [docs/publishing.md](docs/publishing.md): your pack folder (the master copy) and the order of
+  a modpack update, signing keys, publishing a modpack release with `publish.bat`, `verify`,
+  pruning old releases, publishing a launcher update (with the staging → production handover
+  table), key backups, changing the pack key, and the disaster runbook.
 
 ## What's new in v0.5.0
 
@@ -415,9 +418,12 @@ Validation uses temporary fixtures and parsed configuration only. Do not run the
 cleanup commands against a real install folder, Workshop, Data Folder, or Game Folder during QA.
 
 `src-tauri/distribution.json` holds the update server's base URL, the channel name and the
-pack-signing public key. The committed values point at a local staging server
-(`http://127.0.0.1:8787`), so release builds refuse them; production values are filled in for
-a launcher release ([docs/publishing.md](docs/publishing.md#6-publish-a-launcher-update)).
+pack-signing public keys (`pack_public_keys`, 1 to 4; a release signed by any of them is
+accepted, which makes a pack key change possible without an outage). The committed values point
+at a local staging server (`http://127.0.0.1:8787`) with the staging pack key, and
+`tauri.conf.json` carries the staging updater key; release builds refuse all three on purpose.
+Production values are filled in for a launcher release (handover table in
+[docs/publishing.md](docs/publishing.md#6a-get-a-signed-installer)).
 
 For browser layout and keyboard QA, run the dev server and open `/qa/preview.html`.
 This development-only fixture simulates IPC; it cannot launch the game or mutate
@@ -431,7 +437,8 @@ Before publishing, run the commands above plus `bun run tauri build` (produces t
 
 ## Troubleshooting
 
-- **"Couldn't reach the update server"**: check your connection, then Refresh. You can still Play the last fully installed release. If your antivirus or a company network inspects HTTPS traffic, modpack downloads can fail with a certificate error: they trust the standard public certificate authorities, not certificates the antivirus adds. Modpack downloads also ignore the Windows proxy setting (they only use the `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` environment variables). Launcher self-updates do use the Windows proxy setting and certificate store.
+- **"Couldn't reach the update server"**: check your connection, then Refresh. You can still Play the last fully installed release. Modpack downloads and launcher self-updates both use the Windows certificate store (so antivirus HTTPS scanning that installs its own certificate works) and the Windows proxy setting (Settings > Network > Proxy, manual proxy) or the `HTTPS_PROXY`/`ALL_PROXY` environment variables. A proxy set up only through a setup script (PAC) is not supported for modpack downloads.
+- **Play refused because the install state is damaged (`installed.json`)**: the file `<install folder>\.pack\installed.json` could not be read (disk damage or a manual edit). Click **Install** (or Settings → Verify files): every file is checked against the published release and the file is rebuilt; your own files are kept. If that does not work, rename or delete that file and try again.
 - **Install folder refused**: pick an empty folder on a local drive, outside Program Files, Windows, OneDrive/Dropbox/Google Drive/iCloud, Steam libraries and the game folder. The message says which rule failed.
 - **"The Steam Workshop copy still has optimizations applied"**: click **Restore original game files on the old Workshop copy** (first-run panel or Settings → Optimization), then Import or Apply again.
 - **"The Steam Workshop copy ... is in a Steam library reached through a linked folder"**: add that Steam library in Steam under its real folder, or use Install instead of Import. Do not unsubscribe before importing if you want the saves in that copy.
@@ -445,6 +452,13 @@ Before publishing, run the commands above plus `bun run tauri build` (produces t
 - **Steam not detected**: make sure Steam is installed and has run at least once on this account.
 - **Stuck on "Waiting for game..."**: Steam did not start the game. Fully exit Steam (tray icon > Exit), close and reopen the launcher, then press Play again.
 - **Old version still listed after upgrading**: the setup normally removes a v0.4.1 MSI install itself. If an old entry remains (for example, the MSI removal was cancelled), uninstall it from Settings > Apps. Leave **Delete application data** unchecked in any uninstaller to keep your preferences.
+
+## Third-party notices
+
+The launcher and the publisher include third-party open-source packages (Rust crates and the
+bundled JavaScript packages), all under permissive licences. The list with each package's
+licence and source is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); regenerate it with
+`python3 scripts/third_party_notices.py` when dependencies change.
 
 ## Contributing
 

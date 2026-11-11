@@ -9,8 +9,8 @@ You need:
 
 - the Windows 10 server, reachable from the internet on TCP ports **80** and **443**;
 - a DNS name for it, for example `cdn.13thpandemic.net`;
-- disk space: about 10 GB for the first release, plus roughly the size of whatever changed for
-  each later release (until you prune);
+- disk space: reserve **30 GB** for the site. The first release takes about 8 GB (7.2 GiB), and
+  each later release adds roughly the compressed size of whatever changed (until you prune);
 - from the launcher developer: `pz13p-publish.exe`, `publish.bat`, `publish.example.toml` and
   `Caddyfile.example` (the `publisher/` folder of the repository plus the built exe).
 
@@ -20,7 +20,7 @@ Use one folder for everything. This guide uses `C:\pz13p`:
 
 ```text
 C:\pz13p\
-  caddy\        caddy.exe, Caddyfile, access.log
+  caddy\        caddy.exe, Caddyfile, access.log, data\ (certificates; back it up)
   site\         the web root Caddy serves (the publisher writes here)
     channel\stable.json         which release is live (signed)
     manifests\<release>.json.zst
@@ -29,13 +29,14 @@ C:\pz13p\
     launcher\<version>\...      launcher installers
     .publisher\                 publisher lock and history (not served)
   publisher\    pz13p-publish.exe, publish.bat, publish.toml
-  keys\         pack-signing.key (secret; never inside site\)
+  keys\         pack-signing.key (secret; never inside site\ or pack\)
+  pack\         your master copy of the modpack (what you publish)
 ```
 
-`pack` (the folder you publish) is wherever the game server's copy of the modpack lives, for
-example the server's Steam Workshop folder
-`...\steamapps\workshop\content\108600\<item id>`. The publisher also accepts a folder that
-contains `mods\13thPandemic`, or the `13thPandemic` folder itself, and prints which one it found.
+`pack` (the folder you publish) is your own master copy of the modpack, for example
+`C:\pz13p\pack`: the folder you uploaded to the Workshop, containing `mods\13thPandemic\...`.
+Never use a folder Steam manages (`...\steamapps\workshop\content\108600\<item id>`). See
+[publishing.md §0](publishing.md#0-your-pack-folder-the-master-copy).
 
 ## 2. DNS
 
@@ -65,7 +66,9 @@ only uses HTTPS.
    build, no plugins needed).
 2. Rename the file to `caddy.exe` and put it in `C:\pz13p\caddy\`.
 3. Copy `Caddyfile.example` to `C:\pz13p\caddy\Caddyfile`. Change `cdn.13thpandemic.net` to your
-   DNS name and, if you did not use `C:\pz13p`, the `root` and `log` paths.
+   DNS name, `owner@example.com` to an e-mail address you read (Let's Encrypt sends certificate
+   expiry and problem notices there) and, if you did not use `C:\pz13p`, the `root`, `storage`
+   and `log` paths.
 4. Test it in a command prompt:
 
    ```bat
@@ -86,9 +89,14 @@ files as `application/json`, marks packs and manifests as cacheable forever and 
 always-revalidate, and only gzips the small JSON files. Do **not** add `encode` for `/packs` or
 `/manifests`.
 
-The service in the next step runs as the LocalSystem account, which has its own certificate
-storage, so Caddy obtains the certificate once more the first time the service starts. That is
-expected.
+Certificates and Caddy's ACME account are stored in `C:\pz13p\caddy\data` (the `storage` line
+in the Caddyfile), not in the profile of the account the service runs as. Without that line a
+service running as LocalSystem keeps them in
+`C:\Windows\System32\config\systemprofile\AppData\Roaming\Caddy`, which ordinary backups miss
+and which is lost when the service account changes. Back up `C:\pz13p\caddy\data` with the keys.
+
+If you add an AAAA (IPv6) record, the server must accept ports 80 and 443 on IPv6 too, or
+certificate issuance and some players' downloads fail.
 
 ## 5. Run Caddy as a Windows service
 
@@ -116,144 +124,75 @@ nssm start caddy
 
 Either way, check `services.msc` shows **caddy** as Running with startup type Automatic.
 
-## 6. One-time: create the signing key
-
-The launcher only accepts a pack signed with your private key. In a command prompt:
+**Optional hardening.** Both options run Caddy as LocalSystem, which is more than it needs
+(Windows has no privileged ports). To run it as its own low-privilege virtual account instead
+(administrator command prompt, after creating the service with Option A):
 
 ```bat
-cd C:\pz13p\publisher
-pz13p-publish.exe keygen --out C:\pz13p\keys
+sc.exe config caddy obj= "NT SERVICE\caddy"
+icacls C:\pz13p\site /grant "NT SERVICE\caddy:(OI)(CI)RX"
+icacls C:\pz13p\caddy /grant "NT SERVICE\caddy:(OI)(CI)M"
+sc.exe stop caddy
+sc.exe start caddy
 ```
 
-It writes `C:\pz13p\keys\pack-signing.key` (secret) and `pack-signing.pub`, and prints the
-**public key**. Send the public key (not the `.key` file) to the launcher developer; it is built
-into the launcher. `keygen` refuses to overwrite an existing key.
+Do not grant it access to `C:\pz13p\keys`.
 
-**Where the key may live.** Everything inside `C:\pz13p\site` can be downloaded by anyone, so
-the key must never be inside it. The tool enforces this:
+## 6. Next: keys and publishing
+
+The jobs you repeat are in [publishing.md](publishing.md), which assumes the layout above:
+
+1. [Your pack folder](publishing.md#0-your-pack-folder-the-master-copy): what to publish and
+   the order of a modpack update (master copy → publish → game server → players).
+2. [Create the pack-signing key](publishing.md#1-one-time-the-pack-signing-key) once
+   (`keygen --out C:\pz13p\keys --site C:\pz13p\site`) and send the public key to the
+   developer.
+3. [Configure `publish.toml`](publishing.md#2-one-time-publishtoml), then
+   [publish](publishing.md#3-publish-a-modpack-release), [verify](publishing.md#4-check-a-release-with-verify),
+   [prune](publishing.md#5-prune-old-releases) and
+   [publish launcher updates](publishing.md#6-publish-a-launcher-update).
+4. [Key custody, key changes and the disaster runbook](publishing.md#7-key-custody-and-backups).
+
+**Where keys may live.** Everything inside `C:\pz13p\site` can be downloaded by anyone, and
+everything inside the pack folder is sent to every player, so keys must be in neither. The tool
+enforces this (the checks resolve the real path, so `..`, links/junctions and differences in
+upper/lower case do not get around them):
 
 - `keygen` refuses an `--out` folder inside a folder that looks like a site (one with
-  `.publisher\`, `channel\stable.json`, or `packs\` and `manifests\`). Add
-  `--site C:\pz13p\site` to have it check against your site even before the first publish.
-- `publish` refuses a `signing_key` inside the site. The check resolves the real path, so
-  `..`, links/junctions and differences in upper/lower case do not get around it.
+  `.publisher\`, `channel\stable.json`, or `packs\` and `manifests\`), and inside `--site`.
+- `publish` refuses a `signing_key` inside the site or inside the pack folder.
 - `publish` and `launcher` refuse to run while any key file (`*.key`, `*.pem`, `*.p12`,
-  `*.pfx`) is anywhere in the site. If that happens, move the file out; if it was
-  `pack-signing.key`, treat the key as leaked (see below).
+  `*.pfx`) is anywhere in the site, and `publish` refuses a pack folder that contains one.
 
-On Windows the tool tries to restrict `pack-signing.key` to your user account (`icacls`). This is
-best effort: if it prints a warning, right-click the file → Properties → Security and make sure
-only your account (and Administrators) can read it.
+## 7. Publisher messages and fixes
 
-**Back up the key now**: copy `pack-signing.key` to a USB stick or a password manager and keep
-it somewhere other than this server. If you lose it, you cannot publish packs the existing
-launchers accept; the developer has to ship a launcher update with a new public key and every
-player has to install it. If it leaks, tell the developer so the key can be replaced.
-
-## 7. Configure publishing
-
-1. Put `pz13p-publish.exe`, `publish.bat` and `publish.example.toml` in `C:\pz13p\publisher\`.
-2. Copy `publish.example.toml` to `publish.toml` in the same folder and set:
-   - `pack`: the game server's copy of the modpack (see the layout section);
-   - `site`: `C:\pz13p\site`;
-   - `signing_key`: `C:\pz13p\keys\pack-signing.key`.
-   Leave `seed_globs` as it is unless the developer says otherwise. Files matching it
-   (`options.ini`, `Zomboid\Lua\...`) are only installed when a player does not have them yet, so
-   player settings survive updates.
-
-## 8. Publish a pack update
-
-After you update the game server's mods:
-
-1. Double-click `C:\pz13p\publisher\publish.bat`.
-2. It reads the live release, scans and hashes the pack (a progress line every couple of
-   seconds), compresses only what changed, writes new packs and the manifest, and switches
-   `channel\stable.json` to the new release **last**. Players see the new release only after
-   that final switch, and never a half-written one.
-3. At the end it prints the release id, how many files were added/changed/removed and how much
-   new data was written. If nothing changed it says so and publishes nothing.
-
-`publish.bat` checks the program's exit code exactly and shows one of three endings:
-
-- **Publish finished** (code 0): done.
-- **THE NEW RELEASE IS LIVE, but the publisher could not finish its bookkeeping** (code 2): the
-  error line says `release <id> IS LIVE; post-publish bookkeeping failed`. Players already get
-  the new release, but the last step (re-reading the channel or saving
-  `site\.publisher\history.json`) failed, for example because the disk is full or antivirus
-  locked the file. Fix the cause and run `publish.bat` (or `prune`) again; it puts the release
-  back in the history ("note: the live release was missing from the publish history ... added it
-  back"), so a later prune still counts it.
-- **PUBLISH FAILED - exit code N** (any other code). If an `error:` line is shown above it, nothing
-  changed for players; the previous release stays live. If there is no `error:` line, the
-  publisher crashed (for example code 101, or a large negative Windows crash code): run `verify`
-  (below) to see which release is live, then publish again.
-
-Fix what the message says and run it again. Common messages:
+Fix what the `error:` line says and run it again. Common messages:
 
 - *path(s) cannot be published*: a file name Windows or the launcher cannot use (for example
   `NUL.txt`, a name ending in a dot or space, or a `:`). Rename or remove the listed files.
 - *another pz13p-publish run is using this site*: a publish or prune is already running; wait.
 - *does not verify with this signing key*: `publish.toml` points at a different key than the one
-  that signed the live release.
-- *changed while publishing*: a file was modified during the publish; wait for the server's mod
-  update to finish, then run again.
+  that signed the live release. If you are changing the pack key on purpose, add the old public
+  key as `previous_public_key` ([publishing.md §7a](publishing.md#7a-changing-the-pack-key-rotation)).
+- *verifies neither with this signing key nor with --previous-public-key*: both keys are wrong
+  for the live channel; check the paths.
+- *changed while publishing*: a file was modified during the publish; wait for your changes to
+  the pack folder to finish, then run again.
 - *is inside the site folder* / *contains key files*: a key is in (or `signing_key` points into)
-  the web root. Move it out (see section 6).
+  the web root. Move it out (section 6); if it was `pack-signing.key`, treat the key as leaked.
+- *is inside the pack folder* / *look like private keys*: a key is in (or `signing_key` points
+  into) the pack folder. Move it out; if it was ever published, treat it as leaked.
+- *release ... IS LIVE; post-publish bookkeeping failed* (exit code 2): players already get the
+  new release, but re-reading the channel or saving `site\.publisher\history.json` failed (disk
+  full, antivirus holding the file). Fix the cause and run `publish.bat` (or `prune`) again; it
+  puts the release back in the history ("note: the live release was missing from the publish
+  history ... added it back"), so a later prune still counts it.
+- No `error:` line and a code such as 101 or a large negative number: the publisher crashed.
+  Run `verify` to see which release is live, then publish again.
 
-The first publish of the full pack takes a while (all ~10 GB are compressed at high zstd level);
-later publishes only compress changed files.
+### If history.json is lost
 
-Options (command prompt, `pz13p-publish.exe publish --help`): `--dry-run` reports what would be
-published without writing anything; `--release <id>` sets the release name (default is the UTC
-time, `YYYYMMDD-HHMMSS`; use lower case only: an id with upper-case letters is refused, and
-ids are compared ignoring case like Windows file names, so an id that was already published, or
-whose `manifests\<id>.json.zst` already exists, in any mix of case, is refused, because a
-manifest is never replaced); `--force` publishes even if nothing changed.
-
-Check from outside: `https://cdn.13thpandemic.net/channel/stable.json` shows the new `release`.
-
-Check the whole release end to end (after the first publish, after restoring a backup and after
-moving servers):
-
-```bat
-cd C:\pz13p\publisher
-pz13p-publish.exe verify --site C:\pz13p\site --public-key C:\pz13p\keys\pack-signing.pub
-```
-
-`verify` does what a launcher does: it checks the channel signature with the public key, the
-manifest hash, every pack's size and SHA-256, and unpacks every file against its hash. It prints
-`Release ... verified` or names the damaged file. It only reads.
-
-When a publish writes a new release, it first re-checks the SHA-256 of every live pack the new
-release reuses (this adds a read of those packs to that publish). A damaged pack is never
-reused: its files are stored again. `--dry-run` and a run that finds no changes check existing
-packs by size only and read none of them, so they stay fast; a pack damaged without a size
-change (bit rot) is caught by `verify`, and `publish --force` then repairs the site.
-
-## 9. Prune old releases
-
-Old packs stay on disk so players still updating from an older release keep working. Every month
-or so, free space with:
-
-```bat
-cd C:\pz13p\publisher
-pz13p-publish.exe prune --site C:\pz13p\site --keep 3 --dry-run
-pz13p-publish.exe prune --site C:\pz13p\site --keep 3
-```
-
-`--dry-run` lists what would be deleted. `prune` keeps the newest N releases (always including
-the live one) and every pack they use, and deletes older manifests, unused packs and leftover
-temp files. Do not prune right after publishing with `--keep 1`; keep at least 2 so players in
-the middle of an update can finish.
-
-Only releases that actually went live count toward N (they are listed in
-`site\.publisher\history.json`). A manifest left behind by a publish that failed before its
-final switch was never seen by players; prune reports it as "never published" and deletes it
-without counting it. If the live release is missing from `history.json` (a publish was
-interrupted right after its final switch), publish and prune add it back first, so it is never
-mistaken for a "never published" manifest.
-
-**If `history.json` is lost.** When `history.json` is missing (for example the site was copied
+When `history.json` is missing (for example the site was copied
 without the `.publisher` folder), unreadable, or lists no release at all while manifests exist,
 the publisher cannot tell older real releases from leftovers of failed publishes, and it never
 guesses from file dates. This holds whether or not `channel\stable.json` still exists. Publish
@@ -289,42 +228,19 @@ it used. It only takes effect once an earlier run (a publish, or a prune without
 has saved the incomplete mark, so you have seen the list first. Given in the same run that
 finds the history incomplete, it is ignored: prune prints the list, saves the mark, deletes
 nothing (not even temp files) and asks you to check the list and run it again. Do not put
-`--accept-history` in a scheduled task. Keep `.publisher\` whenever you copy or move the site
-(section 11).
+`--accept-history` in a scheduled task. Keep `.publisher\` whenever you copy or move the site.
 
-If Caddy is in the middle of sending a pack, Windows may not let prune delete it. Prune then
-prints `warning: could not delete ...`, carries on with everything else, and exits with an
-error that says how many files were left. Run it again later; the next run removes them.
+## 8. Backups and moving servers
 
-## 10. Launcher updates
+What to back up and the full recovery sequence (disk lost, keys lost) are in
+[publishing.md §7 and §7b](publishing.md#7b-disaster-runbook). In short: back up
+`C:\pz13p\keys\` (most important), `publish.toml`, the Caddyfile, `C:\pz13p\caddy\data\`, the
+pack folder and, if you can, `C:\pz13p\site\` **including** `site\.publisher\`.
 
-When the developer sends a new launcher build (a folder with `... _x64-setup.exe` and
-`... _x64-setup.exe.sig`):
-
-```bat
-cd C:\pz13p\publisher
-pz13p-publish.exe launcher --bundle C:\path\to\nsis --site C:\pz13p\site --version 0.5.0 --base-url https://cdn.13thpandemic.net --notes "What changed"
-```
-
-It copies the installer and signature to `site\launcher\<version>\` and replaces
-`site\launcher\latest.json` last. Running launchers offer the update on their next start.
-
-- `--version` must be a version such as `0.5.0` or `0.5.0-beta.1`, and the installer's file
-  name must contain it (`..._0.5.0_x64-setup.exe`, which is how Tauri names it). A mismatch is
-  refused, because it would make every launcher install the same build over and over.
-- A version that was already published is never replaced silently: installers are cached as
-  "never changes". Running the same command again with the same files is fine; a different
-  build under the same version is refused. Give the new build a new version number (preferred),
-  or add `--force` if you really must replace it.
-
-## 11. Backups and moving servers
-
-Back up `C:\pz13p\keys\` (most important), `C:\pz13p\publisher\publish.toml` and
-`C:\pz13p\caddy\Caddyfile`. The `site` folder can be rebuilt by publishing again, but copying it
-keeps players' downloads incremental; copy it whole, including the `site\.publisher\`
-folder (the publish history, see section 9). To move servers, copy `C:\pz13p` to the new machine,
-repeat steps 3–5 and point the DNS record at the new address. Keep `keys\` outside `site\` on
-the new machine too, and run `pz13p-publish.exe verify` (section 8) once the copy is done.
+To move servers, copy `C:\pz13p` to the new machine (copy `keys\` with a normal copy, see
+[publishing.md §1](publishing.md#1-one-time-the-pack-signing-key)), repeat sections 3 to 5, point
+the DNS record at the new address, and run `pz13p-publish.exe verify` once the copy is done.
+Keep `keys\` outside `site\` on the new machine too.
 
 ## Building the publisher (developer)
 
