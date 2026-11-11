@@ -32,6 +32,8 @@ type InstallState = {
   /** An update started and did not finish (not "a sync is running now"). */
   readonly inProgress: boolean;
   readonly legacyWorkshopPath: string | null;
+  /** Delete Data / Delete Everything removed (or started removing) modpack files: Repair before Play. */
+  readonly needsRepair?: boolean;
 };
 type PackUpdate = {
   readonly channelRelease: string | null;
@@ -172,9 +174,13 @@ function packStatus(state: InstallState, update: PackUpdate | null | "pending"):
   if (!state.installRoot || !state.installedRelease) return "not_installed";
   if (state.inProgress) return "needs_update";
   if (update === "pending") return "checking";
+  // Known from the install state too, so a failed update check still offers Repair.
+  const needsRepair = state.needsRepair === true || update?.needsRepair === true;
   // Behind a reachable channel: Update (sync_pack) also repairs.
-  if (update && !update.offline && !update.upToDate && update.channelOlder !== true && update.needsRepair !== true) return "needs_update";
-  if (update?.needsRepair === true) return "needs_repair";
+  if (update && !update.offline && !update.upToDate && update.channelOlder !== true && !needsRepair) return "needs_update";
+  // Repair (verify_pack) also works while the channel is rolled back: native repairs against
+  // the installed release without changing it.
+  if (needsRepair) return "needs_repair";
   // Offline keeps the last complete install playable; a failed check (update === null) is
   // reported as an error and Play stays the native decision.
   return "ready";
@@ -512,9 +518,15 @@ function App() {
     if (!from) return;
     const active = document.activeElement;
     if (from.isConnected && active === from) return;
-    focusRescueFrom.current = null;
     // Only when focus was lost with the control; a deliberate move elsewhere is kept.
-    if (!from.isConnected && (active === null || active === document.body || active === from)) mainButtonRef.current?.focus();
+    const lost = !from.isConnected && (active === null || active === document.body || active === from);
+    if (!lost) { focusRescueFrom.current = null; return; }
+    // A natively disabled main button cannot take focus (e.g. during the legacy restore):
+    // stay armed and retry on a later render, once it is enabled or busy.
+    const main = mainButtonRef.current;
+    if (!main || main.disabled) return;
+    focusRescueFrom.current = null;
+    main.focus();
   });
 
   const runPackTask = async (kind: PackOperation, task: () => Promise<void>) => {
@@ -579,7 +591,8 @@ function App() {
     logSync("Updated to", await invoke<SyncResult>("sync_pack"));
   });
 
-  const verifyUnavailable = packUpdate?.offline === true || packUpdate?.channelOlder === true;
+  // Only the server is needed: on a rolled-back channel native verifies against the installed release.
+  const verifyUnavailable = packUpdate?.offline === true;
   const handleVerify = () => runPackTask("verify", async () => {
     setStatus("updating");
     logSync("Verified", await invoke<SyncResult>("verify_pack"));
@@ -590,11 +603,15 @@ function App() {
     setStatus("updating");
     const imported = await invoke<ImportResult>("import_workshop");
     addLog("Imported " + imported.copiedFiles + " files (" + formatBytes(imported.copiedBytes) + ") from the Steam Workshop copy.");
-    if ((imported.skippedLinks ?? 0) > 0) addLog("Skipped " + imported.skippedLinks + " linked files or folders (symlinks or junctions) in the Workshop copy; they were not copied.");
+    const skipped = imported.skippedLinks ?? 0;
+    if (skipped > 0) addLog("Skipped " + skipped + " linked files or folders (symlinks or junctions) in the Workshop copy; they were not copied.");
     // A Cancel that landed as the import finished must not start a multi-GB download (I-3).
     if (cancelRequested.current) throw IMPORT_CANCELLED_BEFORE_SYNC;
     logSync("Installed", await invoke<SyncResult>("sync_pack"));
-    addLog("The modpack now runs from the install folder. You can unsubscribe from the Steam Workshop item.");
+    // The skipped count comes first: unsubscribing removes the Workshop copy, links included.
+    addLog(skipped > 0
+      ? "The modpack now runs from the install folder. " + skipped + " linked files or folders in the Workshop copy were not copied: copy anything you still need from them first, then you can unsubscribe from the Steam Workshop item."
+      : "The modpack now runs from the install folder. You can unsubscribe from the Steam Workshop item.");
   });
 
   const handleCancel = () => {
@@ -631,6 +648,9 @@ function App() {
     try {
       const result = await invoke<RestoreResult>("restore_optimizations", { workshopPath: legacy });
       addLog("Restored the original game files from the old Steam Workshop copy (" + result.files + " files)." + (thenImport ? " Importing again." : ""));
+      // The restore button unmounts with this update: keep focus on the main panel (N-5),
+      // independent of when the import starts.
+      armFocusRescue();
       setLegacyRestoreNeeded(false);
       restored = true;
     } catch (error) {
@@ -852,7 +872,7 @@ function App() {
           />
         ) : null}
         {showMainRefresh ? (
-          <ActionButton busy={operation === "refresh"} disabled={operation !== null} onClick={handleMainRefresh}>Refresh</ActionButton>
+          <ActionButton aria-label="Refresh modpack status" busy={operation === "refresh"} disabled={operation !== null} onClick={handleMainRefresh}>Refresh</ActionButton>
         ) : null}
       </section>
 

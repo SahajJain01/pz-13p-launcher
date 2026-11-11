@@ -40,7 +40,7 @@ type SettingsPanelProps = {
   /** The published release, or null when unknown (offline or the check failed). */
   readonly channelRelease: string | null;
   readonly offline: boolean;
-  /** Verify needs a reachable channel that is not older than the install (offline, rollback). */
+  /** Verify needs the update server (offline). On a rolled-back channel native verifies against the installed release. */
   readonly verifyUnavailable: boolean;
   readonly onVerify: () => void;
   /** The old Steam Workshop copy when it still has optimizations applied; null hides the restore. */
@@ -113,7 +113,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
           </ActionButton>
         </div>
         {props.verifyUnavailable && props.installedRelease !== null
-          ? <p className="setting-hint">{props.offline ? "Verify files needs the update server. Check your connection, then Refresh." : "The published release is older than the installed one, so files cannot be verified against it."}</p>
+          ? <p className="setting-hint">Verify files needs the update server. Check your connection, then Refresh.</p>
           : null}
       </SettingsSection>
 
@@ -142,7 +142,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
         </select>
         {props.archivePath ? <p className="setting-hint">Expected archive: <code>{props.archivePath}</code></p> : null}
         {props.optimizationError
-          ? <p className="setting-hint" role="alert">Optimization unavailable: {props.optimizationError}</p>
+          // Exactly one role="alert" in Settings at a time (M-6): the launcher error wins.
+          ? <p className="setting-hint" role={props.lastError ? undefined : "alert"}>Optimization unavailable: {props.optimizationError}</p>
           : !allocations.length && props.installRootConfigured
             ? <p className="setting-hint">No RAM presets found at the expected archive path. Install or update the modpack, then Refresh. Launcher.xml must be beside the Zomboid folder.</p>
             : null}
@@ -161,7 +162,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
           <ActionButton busy={props.operation === "apply"} disabled={disabled || !props.launcherSettings?.allocationGb || !allocations.includes(props.launcherSettings.allocationGb)} onClick={props.onApply}>
             {props.operation === "apply" ? "Applying…" : "Apply Optimization"}
           </ActionButton>
-          <ActionButton disabled={disabled} busy={props.operation === "refresh"} onClick={props.onRefresh}>Refresh</ActionButton>
+          {/* Distinct from the main panel's "Refresh modpack status" (M-13). */}
+          <ActionButton aria-label="Refresh settings and status" disabled={disabled} busy={props.operation === "refresh"} onClick={props.onRefresh}>Refresh</ActionButton>
         </div>
       </SettingsSection>
 
