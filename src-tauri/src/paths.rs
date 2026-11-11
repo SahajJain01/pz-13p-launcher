@@ -338,6 +338,12 @@ pub(crate) fn verbatim_path_string(path: &str) -> String {
 }
 
 /// [`verbatim_path_string`] applied on Windows; other platforms have no `MAX_PATH`.
+///
+/// Known residual (FR-13): the conversion goes through `to_string_lossy`, so a path holding
+/// unpaired UTF-16 surrogates (not valid Unicode) would be rewritten with U+FFFD and name a
+/// different, normally missing, path; operations on it then fail (not found) rather than
+/// touch the player's folder. Not reachable in practice: install roots are validated and
+/// canonicalized before use, and the pack's own paths are printable ASCII.
 pub(crate) fn long_path(path: &Path) -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(verbatim_path_string(&path.to_string_lossy()))

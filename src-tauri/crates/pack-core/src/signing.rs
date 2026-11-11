@@ -131,7 +131,7 @@ pub fn generate_signing_key() -> SigningKey {
     SigningKey::generate(&mut rand_core::OsRng)
 }
 
-/// Base64 of the 32-byte public key (the `pack_public_key` value in `distribution.json`).
+/// Base64 of the 32-byte public key (an entry of `pack_public_keys` in `distribution.json`).
 pub fn encode_public_key(key: &VerifyingKey) -> String {
     STANDARD.encode(key.as_bytes())
 }
