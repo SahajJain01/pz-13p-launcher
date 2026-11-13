@@ -1281,9 +1281,17 @@ fn failure_after_channel_swap_reports_the_release_as_live() {
     assert_eq!(files, source_files(&fx.pack));
     assert_eq!(history_releases(&fx.site), ["r1"]);
     // The lock was released; the next run (here a no-change publish) reconciles the history.
+    // A dry run reports the gap but repairs nothing.
+    let mut dry = options(&fx, "r3");
+    dry.dry_run = true;
+    assert!(!publish(&dry).unwrap().history_repaired);
+    assert_eq!(history_releases(&fx.site), ["r1"]);
     let again = publish(&options(&fx, "r3")).unwrap();
     assert!(!again.published);
+    assert!(again.unchanged && again.history_repaired);
     assert_eq!(history_releases(&fx.site), ["r1", "r2"]);
+    // Once recorded, a further no-change publish has nothing to repair.
+    assert!(!publish(&options(&fx, "r3")).unwrap().history_repaired);
     // An ordinary failure is not the typed error.
     let mut before = options(&fx, "r4");
     before.force = true;

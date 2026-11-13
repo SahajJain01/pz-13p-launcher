@@ -98,6 +98,10 @@ pub struct PublishSummary {
     /// Nothing changed since the live release (same paths, hashes and modes, no new blobs):
     /// a real run publishes only with `force`.
     pub unchanged: bool,
+    /// This run wrote a reconciled publish history (the live release was missing from it,
+    /// e.g. after a LIVE BUT INCOMPLETE publish, or the history was lost). Never set by a
+    /// dry run.
+    pub history_repaired: bool,
     pub previous_release: Option<String>,
     pub files: usize,
     pub seed_files: usize,
@@ -268,7 +272,8 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     } else {
         Vec::new()
     };
-    if reconciled != Reconciled::Unchanged && !options.dry_run {
+    let history_repaired = reconciled != Reconciled::Unchanged && !options.dry_run;
+    if history_repaired {
         if let Some(HistoryLoss::Unreadable { bytes, .. }) = &loss {
             let kept = site::keep_unreadable_history(site_dir, bytes)?;
             report.warn(format!(
@@ -433,6 +438,7 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         pack_dir: source.pack_dir.clone(),
         layout: Some(source.layout),
         skipped_launcher_state: scanned.skipped_launcher_state,
+        history_repaired,
         ..PublishSummary::default()
     };
     count_blobs(&hashed, &known, &new_blobs, &mut summary);

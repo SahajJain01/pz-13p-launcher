@@ -222,10 +222,19 @@ impl Progress {
         self.files.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Runs `work` while a reporter thread prints a progress line every ~2 s.
+    /// Runs `work` while a reporter thread prints a progress line every ~2 s. A panic in
+    /// `work` still stops the reporter (drop guard), so the scope joins and the panic
+    /// propagates instead of hanging forever.
     pub fn run<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let start = Instant::now();
         let result = std::thread::scope(|scope| {
+            let _done = Done(&self.done);
             scope.spawn(|| {
                 let mut last = Instant::now();
                 while !self.done.load(Ordering::Relaxed) {
@@ -237,9 +246,7 @@ impl Progress {
                     }
                 }
             });
-            let result = work();
-            self.done.store(true, Ordering::Relaxed);
-            result
+            work()
         });
         self.print(start);
         self.notify(start);
@@ -385,6 +392,22 @@ mod tests {
             invalid,
             ["mods/13thPandemic/NUL.txt", "mods/13thPandemic/bad name."]
         );
+    }
+
+    #[test]
+    fn a_panic_in_progress_work_propagates_instead_of_hanging() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let progress = Progress::new("Hashing", 1, 1, true);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                progress.run(|| panic!("work failed"))
+            }));
+            let _ = sender.send(outcome.is_err());
+        });
+        let panicked = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Progress::run hung after a panic in work");
+        assert!(panicked);
     }
 
     #[test]
