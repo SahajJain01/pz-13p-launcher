@@ -149,31 +149,21 @@ release build refuses, so staging installers are built with `bun run tauri build
       Delete Everything still work. Verify files (or Install) rebuilds the state
       (`installed.json.corrupt` kept beside it) and Play works again.
 
-## 4. Import from a real Workshop copy
+## 4. Moving from a real Workshop copy (no import)
 
 - [ ] On a machine subscribed to the real Workshop item (or a full copy of it in a throwaway
-      Steam library), the first-run panel offers **Import from Steam Workshop copy**. Import
-      copies the modpack and the saves, then the sync downloads (almost) nothing. Record the
-      import time and the first sync time (Linux: 208 s and 41 s for 11.7 GB).
-- [ ] The imported files keep the Workshop copy's modification times (compare a few files'
-      "Date modified" in Explorer). Cancel an import, start it again: already copied files are
-      not copied again.
-- [ ] skippedLinks UI: put a junction inside the Workshop copy's `mods\13thPandemic` (scratch
-      copy). The import skips it, the launcher shows the skipped count before the "you can
-      unsubscribe" text, and nothing is copied through the junction.
-- [ ] After a successful import, the main panel shows the notice that unsubscribing deletes the
-      Workshop copy, including its saves (copied) and anything played there afterwards.
-- [ ] Power-loss durability of the import (optional, VM only): hard-reset the VM during an
-      import, then import again; every copied file matches the source (imports flush copies
-      before renaming them into place).
-- [ ] Workshop copy with optimizations applied (scratch Game copy): Import and Apply are refused
-      with "still has optimizations applied"; **Restore original game files on the old Workshop
-      copy** shows the native confirm dialog, restores, and the import runs again.
-- [ ] Workshop copy in a Steam library reached through a junction: Import and Apply are
-      refused with the linked-folder message, which warns that unsubscribing deletes the saves
-      in the Workshop copy.
-- [ ] After the import, the old Workshop copy has a new
-      `mods\13thPandemic\Launcher\maintenance.lock` (expected) and nothing else changed.
+      Steam library), the first-run panel shows only the install folder (Change folder), the
+      download size and **Install**: no Import control and no Workshop wording. Install
+      downloads the full pack; the old Workshop copy is not read or changed (it may gain a
+      `mods\13thPandemic\Launcher\maintenance.lock` from the status check, expected).
+- [ ] Workshop copy with optimizations applied (scratch Game copy): the first-run panel does
+      not offer the restore; the main panel shows the notice "Your old Workshop copy still has
+      optimizations applied …" (not an alert) whose **Open Settings** opens Settings with focus
+      on Close, and the notice disappears after the restore; Settings → Optimization shows **Restore original game files on
+      the old Workshop copy**, Apply is refused with "still has optimizations applied", and the
+      restore shows the native confirm dialog and restores. No import or install runs after it.
+- [ ] Workshop copy in a Steam library reached through a junction: Apply is refused with the
+      linked-folder message.
 
 ## 5. WebView2, CSP and IPC
 
@@ -231,8 +221,7 @@ release build refuses, so staging installers are built with `bun run tauri build
       (main panel and Settings) have distinct accessible names.
 - [ ] Browser preview via `bun run dev` and `http://localhost:1420/qa/preview.html` at
       **375, 768 and 1280 px**: no overflow or clipped controls, Settings usable at each width,
-      alerts visible (one at a time). Check each `?state=`: `first-run` (and `&legacy`),
-      `legacy-applied`, `installed`, `update`, `updating` (progress and Cancel),
+      alerts visible (one at a time). Check each `?state=`: `first-run`, `installed`, `update`, `updating` (progress and Cancel),
       `interrupted`, `offline`, `rollback`, `offline-first`, `apply-refused`, `repair`,
       `ready` (then Play for playing/waiting), and `&launcher-update` (offer, download
       progress, installing). See the top of `qa/preview.tsx` for the parameters.

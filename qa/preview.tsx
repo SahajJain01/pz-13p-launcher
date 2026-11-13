@@ -1,7 +1,6 @@
 // Development-only visual fixture. Never opens Steam, touches native files or the network.
 // Query parameters pick the starting state so every launcher state can be shown in a browser:
-//   ?state=first-run         no install folder yet (default); add &legacy for a Workshop copy
-//   ?state=legacy-applied    first run whose import is refused until the old copy is restored
+//   ?state=first-run         no install folder yet (default)
 //   ?state=installed         configured folder, nothing installed yet
 //   ?state=update            an update is available
 //   ?state=updating          an update starts by itself and runs slowly (Cancel works)
@@ -34,19 +33,19 @@ const DEFAULT_ROOT = "C:\\Users\\Player\\AppData\\Local\\13thPandemic";
 const LEGACY = "D:\\SteamLibrary\\steamapps\\workshop\\content\\108600\\3487726294";
 const GAME = "D:\\SteamLibrary\\steamapps\\common\\ProjectZomboid";
 const CHANNEL = state === "rollback" ? "r41" : "r43";
-const firstRun = state === "first-run" || state === "legacy-applied" || state === "offline-first";
+const firstRun = state === "first-run" || state === "offline-first";
 const unreachable = state === "offline" || state === "offline-first";
 
 let settings = { useAgent: false, allocationGb: null as number | null };
 let applied = false;
-let legacyApplied = state === "legacy-applied" || state === "apply-refused";
+let legacyApplied = state === "apply-refused";
 let needsRepair = state === "repair";
 let installRoot: string | null = firstRun ? null : DEFAULT_ROOT;
 let installed: string | null = firstRun || state === "installed" ? null
   : ["update", "updating", "interrupted", "rollback"].includes(state) ? "r42" : CHANNEL;
 let inProgress = state === "interrupted";
 let cancelled = false;
-const legacy = params.has("legacy") || state === "legacy-applied" || state === "apply-refused" ? LEGACY : null;
+const legacy = state === "apply-refused" ? LEGACY : null;
 const available = params.has("missing") ? [] : [8, 12, 16, 20, 24, 28, 32, 36, 40];
 const launcherUpdate = params.has("launcher-update");
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -91,14 +90,6 @@ mockIPC(async (command, args) => {
     case "sync_pack": return simulateSync(installed ? 48_300_000 : 2_430_000_000, installed ? 37 : 18_204, state === "updating" ? 900 : 150);
     case "verify_pack": return simulateSync(1_200_000, 2, 120);
     case "cancel_sync": cancelled = true; return undefined;
-    case "import_workshop": {
-      if (legacyApplied) throw nativeError("E_WORKSHOP_OPTIMIZED", "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then import again.");
-      for (let step = 0; step <= 10; step += 1) {
-        await progress("import", step * 210_000_000, 2_100_000_000, step * 1_800, 18_000);
-        await sleep(150);
-      }
-      return { copiedFiles: 18_000, copiedBytes: 2_100_000_000, skippedLinks: 2 };
-    }
     case "resolve_game_root": return GAME;
     case "get_launcher_settings": return settings;
     case "set_launcher_settings": {
