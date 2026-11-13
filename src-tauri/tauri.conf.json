@@ -56,9 +56,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk4MkRGMTcyMjEyQTA0MkYKUldRdkJDb2hjdkV0bURvNTk0STNNMm8yLy94TkR3OE83RUUyWk96b25paWZrTVEvcnFnZkErRW8K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEwQ0Y2MTAxNjI1NzA5QzQKUldURUNWZGlBV0hQRUJKcXA3QUJSaEc5ZDlIUERWN2RkbW9RWjc3SzAwYmpobXBKVGFzdE5QQloK",
       "endpoints": [
-        "http://127.0.0.1:8787/launcher/latest.json"
+        "https://13thpandemic.mywire.org/launcher/latest.json"
       ],
       "windows": {
         "installMode": "passive"
