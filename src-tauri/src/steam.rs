@@ -7,7 +7,7 @@ use std::{path::Path, process::Command, thread, time::Duration};
 
 use sysinfo::System;
 
-const SERVER_IP: &str = "pz.13thpandemic.net";
+const SERVER_IP: &str = "13thpandemic.mywire.org";
 const SERVER_PORT: u16 = 16261;
 // Give a freshly started Steam client time to accept `-applaunch`.
 const BOOTSTRAP_WAIT: Duration = Duration::from_secs(3);

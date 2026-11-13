@@ -23,7 +23,7 @@ fn launch_arguments_preserve_required_order_without_agent() {
             "-applaunch",
             "108600",
             r"-cachedir=D:\Steam\workshop\3487726294\mods\13thPandemic\Zomboid",
-            "-connect=pz.13thpandemic.net",
+            "-connect=13thpandemic.mywire.org",
             "-port=16261",
         ]
     );

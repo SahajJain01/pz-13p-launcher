@@ -415,7 +415,7 @@ fn both_launch_modes_have_exact_order_and_windows_cachedir() {
     let path = Path::new("D:/Steam/workshop/3487726294");
     let suffix = [
         r"-cachedir=D:\Steam\workshop\3487726294\mods\13thPandemic\Zomboid",
-        "-connect=pz.13thpandemic.net",
+        "-connect=13thpandemic.mywire.org",
         "-port=16261",
     ];
     for agent in [false, true] {
