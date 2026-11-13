@@ -399,7 +399,7 @@ pub(crate) const SELF_UPDATE_DURING_PLAY: &str = "A game session started by this
 /// Steam library behind a link), so its optimization state cannot be checked safely.
 pub(crate) fn workshop_linked_message(workshop: &Path) -> String {
     format!(
-        "The Steam Workshop copy of the modpack ({}) is in a Steam library reached through a linked folder (a symbolic link or junction), so the launcher cannot check it for optimizations still applied to the game folder. To continue, add that Steam library in Steam under its real folder instead of the link, or, if you no longer need the Workshop copy, unsubscribe from the 13th Pandemic Workshop item in Steam (Steam then removes that copy, which deletes the saves and settings kept in its Zomboid folder, so import or back them up first); then try again.",
+        "The Steam Workshop copy of the modpack ({}) is in a Steam library reached through a linked folder (a symbolic link or junction), so the launcher cannot check it for optimizations still applied to the game folder. To continue, add that Steam library in Steam under its real folder instead of the link, or, if you no longer need the Workshop copy, unsubscribe from the 13th Pandemic Workshop item in Steam (Steam then removes that copy, which deletes the saves and settings kept in its Zomboid folder, so back them up first); then try again.",
         display_path(workshop)
     )
 }

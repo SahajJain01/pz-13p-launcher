@@ -1354,7 +1354,7 @@ describe("App", () => {
     expect(screen.queryByText(LEGACY)).not.toBeInTheDocument();
   });
 
-  it("first run with an optimized old Workshop copy: the restore is offered in Settings only, never in the first-run panel", async () => {
+  it("first run with an optimized old Workshop copy: the restore is offered in Settings only, never in the first-run panel; the main panel shows only the notice", async () => {
     let legacyApplied = true;
     mockPack({
       state: { ...firstRunState, legacyWorkshopPath: LEGACY },
@@ -1370,7 +1370,12 @@ describe("App", () => {
     const main = within(screen.getByRole("region", { name: "PZ 13th Pandemic" }));
     expect(main.queryByRole("button", { name: RESTORE_LEGACY })).not.toBeInTheDocument();
     expect(main.queryByRole("button", { name: /Import/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "PZ 13th Pandemic" }).textContent).not.toMatch(/Workshop|Import/i);
+    // The first-run panel itself has no Workshop wording; the only Workshop text in the main
+    // panel is the legacy notice (owner exception), a status rather than an alert.
+    expect(document.querySelector(".first-run")?.textContent).not.toMatch(/Workshop|Import/i);
+    expect(main.getByRole("status")).toHaveTextContent(LEGACY_NOTICE);
+    expect(main.getAllByRole("button").map(button => button.textContent)).toStrictEqual(["Open Settings", "Install", "Change folder", "Refresh"]);
+    expect(screen.queryByText(LEGACY)).not.toBeInTheDocument();
     fireEvent.click(screen.getByTitle("Show Settings & Console"));
     const settings = within(screen.getByRole("complementary"));
     const restore = settings.getByRole("button", { name: RESTORE_LEGACY });
@@ -1391,6 +1396,59 @@ describe("App", () => {
     }
     expect(logText()).toContain("Restored the original game files from the old Steam Workshop copy (7 files).");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // The restore is done: the main-panel notice is gone.
+    expect(screen.queryByText(LEGACY_NOTICE)).not.toBeInTheDocument();
+  });
+
+  const LEGACY_NOTICE = "Your old Workshop copy still has optimizations applied to the game. Restore them in Settings > Optimization before unsubscribing from the Workshop item.";
+
+  it("legacy notice: shown for an applied or changed (pending) old copy, opens Settings with focus inside, gone after the restore", async () => {
+    for (const legacyState of ["applied", "source_changed", "destination_changed"] as const) {
+      let legacyApplied = true;
+      mockPack({
+        state: { ...installedState, legacyWorkshopPath: LEGACY },
+        update: upToDate,
+        overrides: {
+          get_optimization_status: payload => Promise.resolve((payload as { workshopPath: string }).workshopPath === LEGACY
+            ? { ...optimizationStatus, state: legacyApplied ? legacyState : "not_applied", files: legacyApplied ? 7 : 0 }
+            : { ...optimizationStatus, state: "not_applied", files: 0 }),
+          restore_optimizations: () => { legacyApplied = false; return Promise.resolve({ restored: true, files: 7 }); },
+        },
+      });
+      const { unmount } = render(<App />);
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+      const main = within(screen.getByRole("region", { name: "PZ 13th Pandemic" }));
+      const notice = await main.findByRole("status");
+      expect(notice).toHaveTextContent(LEGACY_NOTICE);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      const open = within(notice).getByRole("button", { name: "Open Settings" });
+      open.focus();
+      fireEvent.click(open);
+      const settings = within(screen.getByRole("complementary"));
+      await waitFor(() => expect(document.activeElement).toBe(settings.getByRole("button", { name: /Close/ })));
+      const restore = settings.getByRole("button", { name: RESTORE_LEGACY });
+      await waitFor(() => expectActionable(restore));
+      fireEvent.click(restore);
+      await waitFor(() => expect(screen.queryByText(LEGACY_NOTICE)).not.toBeInTheDocument());
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      unmount();
+      invokeMock.mockReset();
+    }
+  });
+
+  it("legacy notice: absent for a clean old copy and with no old copy", async () => {
+    mockPack({ state: { ...installedState, legacyWorkshopPath: LEGACY }, update: upToDate });
+    const { unmount } = render(<App />);
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+    expect(callsOf("get_optimization_status")).toContainEqual(["get_optimization_status", { workshopPath: LEGACY }]);
+    expect(screen.queryByText(LEGACY_NOTICE)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Settings" })).not.toBeInTheDocument();
+    unmount();
+    mockPack({ state: installedState, update: upToDate });
+    render(<App />);
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+    expect(screen.queryByText(LEGACY_NOTICE)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Settings" })).not.toBeInTheDocument();
   });
 
   it("a cancelled restore on the old Workshop copy is logged and keeps the restore offered", async () => {
@@ -1556,7 +1614,7 @@ describe("App", () => {
     await openSettings();
     expect(callsOf("get_optimization_status")).toContainEqual(["get_optimization_status", { workshopPath: LEGACY }]);
     const restore = screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" });
-    expect(screen.getByText(/still has optimizations applied/)).toBeInTheDocument();
+    expect(within(screen.getByRole("complementary")).getByText(/still has optimizations applied/)).toBeInTheDocument();
     fireEvent.click(restore);
     await waitFor(() => expect(screen.queryByRole("button", { name: "Restore original game files on the old Workshop copy" })).not.toBeInTheDocument());
     expect(callsOf("restore_optimizations")).toStrictEqual([["restore_optimizations", { workshopPath: LEGACY }]]);

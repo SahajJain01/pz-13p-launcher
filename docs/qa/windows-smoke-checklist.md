@@ -157,7 +157,9 @@ release build refuses, so staging installers are built with `bun run tauri build
       downloads the full pack; the old Workshop copy is not read or changed (it may gain a
       `mods\13thPandemic\Launcher\maintenance.lock` from the status check, expected).
 - [ ] Workshop copy with optimizations applied (scratch Game copy): the first-run panel does
-      not offer the restore; Settings → Optimization shows **Restore original game files on
+      not offer the restore; the main panel shows the notice "Your old Workshop copy still has
+      optimizations applied …" (not an alert) whose **Open Settings** opens Settings with focus
+      on Close, and the notice disappears after the restore; Settings → Optimization shows **Restore original game files on
       the old Workshop copy**, Apply is refused with "still has optimizations applied", and the
       restore shows the native confirm dialog and restores. No import or install runs after it.
 - [ ] Workshop copy in a Steam library reached through a junction: Apply is refused with the

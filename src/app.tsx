@@ -118,6 +118,9 @@ const PACK_OPERATION_TITLES: Record<PackOperation, string> = {
   update: "Updating the modpack",
   verify: "Verifying files",
 };
+// Shown in the main panel only while the old Workshop copy still has applied or pending
+// optimizations (owner-approved exception to the no-Workshop-wording rule).
+const LEGACY_NOTICE = "Your old Workshop copy still has optimizations applied to the game. Restore them in Settings > Optimization before unsubscribing from the Workshop item.";
 const OFFLINE_WARNING = "Couldn't reach the update server; you can still play the last installed version.";
 const APPID = "108600";
 const WORKSHOP_ID = "3487726294";
@@ -297,7 +300,7 @@ function App() {
       setLegacyOptimized(result.state !== "not_applied");
     } catch (error) {
       setLegacyOptimized(false);
-      addLog("Steam Workshop copy optimization status failed: " + errorMessage(error));
+      addLog("Old game copy optimization status failed: " + errorMessage(error));
     }
   }, [addLog]);
 
@@ -526,7 +529,7 @@ function App() {
     const active = document.activeElement;
     if (!active || active === document.body) return;
     if (active.closest(".settings-panel")) focusRescueFrom.current = { from: active, target: "settings" };
-    else if (active.closest(".first-run, .sync-progress, .launcher-update")) focusRescueFrom.current = { from: active, target: "main" };
+    else if (active.closest(".first-run, .sync-progress, .launcher-update, .legacy-notice")) focusRescueFrom.current = { from: active, target: "main" };
   };
   useEffect(() => {
     const rescue = focusRescueFrom.current;
@@ -832,6 +835,9 @@ function App() {
   const legacyRestoreOffered = installState?.legacyWorkshopPath ? legacyRestoreNeeded || legacyOptimized : false;
   const showDownloadSize = (status === "not_installed" || status === "needs_update") && packUpdate !== null && !offline && packUpdate.downloadBytes > 0;
   const closeSettings = () => { setShowSettings(false); settingsToggleRef.current?.focus(); };
+  // The legacy notice's button opens Settings; Settings' Close button takes focus (autoFocus),
+  // since at <=1200px the main panel, and with it the notice, is hidden while Settings is open.
+  const openSettingsForLegacy = () => { setShowSettings(true); };
   // Before the install state is known (or while it is re-read) the presentation is "checking".
   const stateLoading = installState === null && (!stateFailed || operation === "refresh");
   const mainLabel = installState === null && !sessionActive
@@ -851,6 +857,14 @@ function App() {
         {/* At <=1200px the main panel is hidden while Settings is open, so Settings renders
             the alert instead: exactly one alert at a time. */}
         {lastError && !showSettings ? <p className="main-alert" role="alert">{lastError}</p> : null}
+        {/* The one Workshop element in the main panel (owner exception): the old copy's
+            backups are deleted on unsubscribe, so nudge the restore first. Status, not alert. */}
+        {legacyRestoreOffered ? (
+          <div className="legacy-notice" role="status">
+            <p className="main-warning">{LEGACY_NOTICE}</p>
+            <ActionButton onClick={openSettingsForLegacy}>Open Settings</ActionButton>
+          </div>
+        ) : null}
         {launcherUpdate ? (
           <LauncherUpdateBanner version={launcherUpdate.version} phase={launcherUpdatePhase}
             blockedReason={sessionActive ? LAUNCHER_UPDATE_BLOCKED_SESSION : isPackOperation(operation) || status === "updating" ? LAUNCHER_UPDATE_BLOCKED_PACK : null}

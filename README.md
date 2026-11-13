@@ -56,12 +56,21 @@ the launcher (only while it is still empty or missing).
 
 ### Moving from the Steam Workshop version
 
-Moving from the Steam Workshop version: install, click Install; your personal game settings
-start from the modpack defaults; you can unsubscribe from the Workshop item afterwards.
+Install the launcher and click **Install**; the modpack downloads from the server. Your personal
+game settings start from the modpack defaults. Nothing is copied from the Workshop copy.
 
-If the old Workshop copy still has **optimizations applied** to the game folder, Settings →
-Optimization shows **Restore original game files on the old Workshop copy** (and Apply refuses
-until then). Click it and confirm; it only restores the game files that copy changed.
+Before you unsubscribe from the Workshop item:
+
+1. Open Settings → Optimization. If it shows **Restore original game files on the old Workshop
+   copy** (the main panel then also shows a notice with an **Open Settings** button), click it and
+   confirm. (Apply also refuses until this is done.) Unsubscribing first deletes the backups that
+   restore needs; Steam → Project Zomboid → Properties → Installed Files → **Verify integrity of
+   game files** is then the only way back.
+2. Unsubscribing deletes the Workshop copy, including anything in its `Zomboid` folder (saves,
+   personal settings). Copy anything you want to keep from
+   `<Steam library>\steamapps\workshop\content\108600\3487726294\mods\13thPandemic\Zomboid` first.
+
+Then you can unsubscribe from the Workshop item in Steam.
 
 ### Updates
 
@@ -431,7 +440,7 @@ Before publishing, run the commands above plus `bun run tauri build` (produces t
 - **Play refused because the install state is damaged (`installed.json`)**: the file `<install folder>\.pack\installed.json` could not be read (disk damage or a manual edit). Click **Install** (or Settings → Verify files): every file is checked against the published release and the file is rebuilt; your own files are kept. If that does not work, rename or delete that file and try again.
 - **Install folder refused**: pick an empty folder on a local drive, outside Program Files, Windows, OneDrive/Dropbox/Google Drive/iCloud, Steam libraries and the game folder. The message says which rule failed.
 - **"The Steam Workshop copy still has optimizations applied"**: click **Restore original game files on the old Workshop copy** (Settings → Optimization), then Apply again.
-- **"The Steam Workshop copy ... is in a Steam library reached through a linked folder"**: add that Steam library in Steam under its real folder, then Refresh.
+- **"The Steam Workshop copy ... is in a Steam library reached through a linked folder"**: add that Steam library in Steam under its real folder, then Refresh. Or, if you no longer need the Workshop copy, back up its `Zomboid` folder and unsubscribe from the Workshop item.
 - **"... unfinished Delete Everything ..." on the Workshop copy**: a v0.4.x Delete Everything on the old Workshop copy did not finish. Finish it with launcher v0.4.x, or delete the marker file the message names (`<workshop>\mods\13thPandemic\Launcher\delete-everything.json`); the launcher then reports any optimizations still applied so you can restore them.
 - **Main button says Repair**: Delete Data or Delete Everything removed modpack files. Click Repair (needs a connection).
 - **Play refused with "A modpack update is available"**: click Update. The server has a newer release than yours.
