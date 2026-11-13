@@ -175,7 +175,7 @@ Afterwards click **Repair** to restore the modpack files.
 -applaunch
 108600
 -cachedir=<installRoot>\mods\13thPandemic\Zomboid
--connect=pz.13thpandemic.net
+-connect=13thpandemic.mywire.org
 -port=16261
 ```
 
