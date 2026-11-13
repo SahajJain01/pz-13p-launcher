@@ -3,7 +3,9 @@
 # members. `default-members` lists every member so the plain `cargo test/clippy --manifest-path
 # src-tauri/Cargo.toml` gates also run pack-core, the publisher (`crates/pz13p-publish`,
 # the server-side CLI) and the Distributor (`crates/pz13p-distributor`, the owner's GUI over
-# the publisher library).
+# the publisher library). The launcher release build therefore selects its package explicitly
+# (`bun run release:launcher` = `tauri build -- -p tauri-app`): the Distributor's build.rs
+# refuses a release build without `distributor/dist`.
 [workspace]
 members = [".", "crates/pack-core", "crates/pz13p-publish", "crates/pz13p-distributor"]
 default-members = [".", "crates/pack-core", "crates/pz13p-publish", "crates/pz13p-distributor"]

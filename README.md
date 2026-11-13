@@ -367,7 +367,7 @@ bun run tauri dev    # or npm run tauri dev
 
 ```bash
 bun run build        # or npm run build
-bun run tauri build  # or npm run tauri build
+bun run release:launcher  # = tauri build -- -p tauri-app (launcher package only)
 ```
 
 ### Lint & Test
@@ -430,9 +430,9 @@ native files. It is not included in the production entry point.
 
 ## Release verification
 
-Commit both `bun.lock` and `src-tauri/Cargo.lock`. Keep the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json` the same. A launcher release needs the production `distribution.json` and updater endpoint/public key (a release build refuses plain `http://` on purpose; staging builds against a local test server use `bun run tauri build --debug`), and every `bun run tauri build` needs `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) because it signs the updater artifact. The step-by-step flow is in [docs/publishing.md](docs/publishing.md#6-publish-a-launcher-update).
+Commit both `bun.lock` and `src-tauri/Cargo.lock`. Keep the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json` the same. A launcher release needs the production `distribution.json` and updater endpoint/public key (a release build refuses plain `http://` on purpose; staging builds against a local test server use `bun run tauri build --debug -- -p tauri-app`), and every launcher build (`bun run release:launcher`) needs `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) because it signs the updater artifact. The step-by-step flow is in [docs/publishing.md](docs/publishing.md#6-publish-a-launcher-update).
 
-Before publishing, run the commands above plus `bun run tauri build` (produces the signed NSIS installer), and work through `docs/qa/windows-smoke-checklist.md` (browser layout/keyboard QA at 375/768/1280px, WebView2/CSP, native dialogs, native Windows tests, install/sync on NTFS, hosting and self-update) using temporary fixtures only. Run four independent read-only reviews (native safety, frontend integration, requirements/tests, release readiness) against the same source; reconcile findings and rebuild artifacts after fixes. Record commit, tag, artifact SHA-256 hashes, executed checks, and limitations. Do not claim browser or native-dialog QA from jsdom tests alone.
+Before publishing, run the commands above plus `bun run release:launcher` (`tauri build -- -p tauri-app`; produces the signed NSIS installer; a plain `tauri build` also builds the Distributor, whose release build needs `distributor/dist`), and work through `docs/qa/windows-smoke-checklist.md` (browser layout/keyboard QA at 375/768/1280px, WebView2/CSP, native dialogs, native Windows tests, install/sync on NTFS, hosting and self-update) using temporary fixtures only. Run four independent read-only reviews (native safety, frontend integration, requirements/tests, release readiness) against the same source; reconcile findings and rebuild artifacts after fixes. Record commit, tag, artifact SHA-256 hashes, executed checks, and limitations. Do not claim browser or native-dialog QA from jsdom tests alone.
 
 ## Troubleshooting
 

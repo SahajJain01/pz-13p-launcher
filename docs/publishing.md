@@ -300,15 +300,15 @@ section 7b).
 To build it yourself you need a Windows build machine with a clone of the repository and the
 tools in the README's [Development → Prerequisites](../README.md#prerequisites): Rust (MSVC
 toolchain) with the Visual Studio C++ build tools, WebView2 (part of Windows 10/11), and Bun.
-The NSIS installer tooling is downloaded by `bun run tauri build` itself. Run `bun install`
+The NSIS installer tooling is downloaded by the launcher build (`bun run release:launcher`) itself. Run `bun install`
 once in the repository.
 
 **Production values (handover).** The committed files hold staging values for a local test
 server. Every value below changes from staging to production once, before the first production
-build. A release build (`bun run tauri build`, no `--debug`) **refuses** the staging values: a
+build. A release build (`bun run release:launcher`, no `--debug`) **refuses** the staging values: a
 plain `http://` or loopback `base_url`/endpoint, the committed staging pack public key, and the
-committed staging updater public key. Staging test builds use `bun run tauri build --debug`,
-which accepts them.
+committed staging updater public key. Staging test builds use
+`bun run tauri build --debug -- -p tauri-app`, which accepts them.
 
 | File | Setting | Staging (committed) | Production | How to get the production value |
 | --- | --- | --- | --- | --- |
@@ -335,10 +335,16 @@ Then:
    ```powershell
    $env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw C:\keys\updater.key
    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = '<the key password>'
-   bun run tauri build
+   bun run release:launcher
    ```
 
-   Every `tauri build` needs these two variables, because each build also signs the installer
+   `release:launcher` is `tauri build -- -p tauri-app`: it builds only the launcher package.
+   A plain `bun run tauri build` would also build every other workspace member, and the
+   Distributor's release build refuses to build without its embedded frontend
+   (`distributor/dist`), so it fails. Cross-building from Linux uses
+   `bun run release:launcher:xwin` (`--runner cargo-xwin --target x86_64-pc-windows-msvc`;
+   the installer then lands in `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`).
+   Every launcher build needs these two variables, because each build also signs the installer
    for self-update. Without them the build fails at the signing step.
 3. The signed installer is in `src-tauri\target\release\bundle\nsis\`. It is not
    Authenticode-signed, so Windows SmartScreen warns on the first manual install.

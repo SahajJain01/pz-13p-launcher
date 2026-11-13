@@ -11,6 +11,8 @@
     "test": "vitest",
     "lint": "eslint .",
     "test:run": "vitest run",
+    "release:launcher": "tauri build -- -p tauri-app",
+    "release:launcher:xwin": "tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc -- -p tauri-app",
     "distributor:dev": "vite --config distributor/vite.config.ts",
     "distributor:build": "tsc -p distributor && vite build --config distributor/vite.config.ts",
     "distributor:exe": "bun run distributor:build && cargo xwin build --release --manifest-path src-tauri/Cargo.toml -p pz13p-distributor --features custom-protocol --target x86_64-pc-windows-msvc"

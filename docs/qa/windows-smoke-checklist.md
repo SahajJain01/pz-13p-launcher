@@ -15,7 +15,7 @@ for sync and self-update tests unless a step says "production".
 
 Staging builds: the committed `distribution.json` / updater endpoint point at
 `http://127.0.0.1:8787` and carry the staging pack and updater public keys, all of which a
-release build refuses, so staging installers are built with `bun run tauri build --debug`. Every `tauri build` needs `TAURI_SIGNING_PRIVATE_KEY` (and
+release build refuses, so staging installers are built with `bun run tauri build --debug -- -p tauri-app`. Every launcher build needs `TAURI_SIGNING_PRIVATE_KEY` (and
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) set.
 
 ## 1. Native tests on Windows
@@ -50,7 +50,7 @@ release build refuses, so staging installers are built with `bun run tauri build
 
 ## 2. Installer and launcher self-update
 
-- [ ] `bun run tauri build` (with the signing key in the environment) produces only the NSIS
+- [ ] `bun run release:launcher` (`tauri build -- -p tauri-app`, with the signing key in the environment) produces only the NSIS
       `*-setup.exe` and its `.sig`. Without `TAURI_SIGNING_PRIVATE_KEY` the build fails at
       the signing step. A release build with the staging `http://` values fails in `build.rs`;
       so does one with an `https://` URL but the committed staging pack key or staging
