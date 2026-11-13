@@ -7,6 +7,9 @@
 //! blocking pool; progress is the event `distributor-progress` (about 10 per second, from
 //! the library's reporter) and publisher notes are `distributor-note`.
 
+// Enforced by build.rs; compiled here only for its tests.
+#[cfg(test)]
+mod build_check;
 mod config;
 mod ops;
 #[cfg(test)]
@@ -23,6 +26,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 const PROGRESS_EVENT: &str = "distributor-progress";
 const NOTE_EVENT: &str = "distributor-note";
+/// Running-operation names (shown in `E_BUSY` messages and used by the close guard).
+const PUBLISH: &str = "A publish";
+const PRUNE: &str = "A clean-up";
 
 type CommandResult<T> = Result<T, String>;
 
@@ -200,6 +206,11 @@ async fn set_path(
     field: String,
     path: String,
 ) -> CommandResult<ops::Status> {
+    // Not serialized: this only peeks at the running operation and takes no Slot, and the
+    // check-probe name (`.publish.toml.check.tmp`) is fixed, so two concurrent saves over raw
+    // IPC could race on the probe or lose one update. The UI's busy guard serializes its
+    // saves; raw concurrent IPC is not guarded. Take a Slot or config mutex before allowing
+    // concurrent config edits.
     if let Some(current) = state.running() {
         return Err(error(
             "E_BUSY",
@@ -236,7 +247,7 @@ async fn publish(
     state: tauri::State<'_, Arc<AppState>>,
     force: bool,
 ) -> CommandResult<ops::PublishOutcome> {
-    let slot = Slot::take(state.inner(), "A publish")?;
+    let slot = Slot::take(state.inner(), PUBLISH)?;
     if force {
         confirm(
             &app,
@@ -279,7 +290,7 @@ async fn prune(
     dry_run: bool,
     accept_history: bool,
 ) -> CommandResult<ops::PruneReport> {
-    let slot = Slot::take(state.inner(), "A clean-up")?;
+    let slot = Slot::take(state.inner(), PRUNE)?;
     if !dry_run {
         let message = if accept_history {
             format!(
@@ -298,6 +309,15 @@ async fn prune(
         ops::prune_site(&config, keep, dry_run, accept_history).map_err(failed)
     })
     .await
+}
+
+/// The close confirmation for the running operation, in its own terms.
+fn close_warning(current: &str) -> String {
+    match current {
+        PUBLISH => "A publish is running. Closing now stops it. Players keep the release that is live now (the channel is switched last); publish again later. Close anyway?".to_owned(),
+        PRUNE => "A clean-up is running. Closing now stops it part-way: some old releases or packs may stay on the site. The live release is never deleted, so players are not affected; run Clean up again later to finish. Close anyway?".to_owned(),
+        other => format!("{other} is running. Closing now stops it. Close anyway?"),
+    }
 }
 
 /// Closing during a publish or clean-up asks first; during the channel switch it refuses
@@ -324,9 +344,7 @@ fn on_close_requested(window: &tauri::Window, api: &tauri::CloseRequestApi) {
         }
         let close = app
             .dialog()
-            .message(format!(
-                "{current} is running. Closing now stops it. Players keep the release that is live now (the channel is switched last); run it again later to finish. Close anyway?"
-            ))
+            .message(close_warning(current))
             .title("Close the Distributor?")
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom(

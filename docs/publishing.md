@@ -163,8 +163,10 @@ example (comments included); the app only changes `pack`, `site` and `signing_ke
 4. Press **Publish**. It cannot be started twice. The ending is shown in the window and matches
    the three `publish.bat` endings in section 3: **Release … is live**; **LIVE BUT
    INCOMPLETE** (players already get the release; fix the error shown and press **Publish**
-   again to finish the bookkeeping); or **Publish failed** (nothing changed for players; the
-   error says why, for example another publish holding the site lock). If the scan found no
+   again to finish the bookkeeping; a no-change retry then says **Bookkeeping finished**
+   when it has recorded the live release in the publish history); or **Publish failed**
+   (nothing changed for players; the error says why, for example another publish holding
+   the site lock). If the scan found no
    changes, **Publish** stays off and **Publish anyway…** (the CLI's `--force`) asks first.
 5. **Verify live release** runs the same check as section 4 and shows its result line.
 
@@ -177,6 +179,13 @@ Closing the window during a publish or clean-up asks first; closing then is safe
 the release that is live, and you can run it again), except during the few seconds the
 channel is switched, when the app asks you to wait. The **Publisher log** at the bottom shows
 the publisher's own notes and warnings.
+
+**Building the app (maintainers).** Run `bun run distributor:exe` to build the frontend and
+cross-build the portable Windows exe with embedded assets. Release builds without Tauri's
+`custom-protocol` feature are refused rather than shipping a blank window that tries the
+localhost dev server. For development, run `bun run distributor:dev` (Vite) and, separately,
+`PZ13P_DISTRIBUTOR_CONFIG=<publish.toml> cargo run --manifest-path src-tauri/Cargo.toml -p pz13p-distributor`.
+Debug builds still use the dev server; no `custom-protocol` feature is needed.
 
 The rest of this guide describes the command-line publisher, which stays available for scripts
 and for anything the app does not do (keygen, launcher updates, key rotation).

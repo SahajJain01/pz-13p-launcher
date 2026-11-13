@@ -73,7 +73,9 @@ export type ScanReport = {
 
 export type PublishOutcome =
   | { readonly kind: "published"; readonly release: string; readonly previousRelease: string | null; readonly newPacks: number; readonly newPackBytes: number; readonly lines: readonly string[] }
-  | { readonly kind: "nothingChanged"; readonly previousRelease: string | null }
+  /** `historyRepaired`: this run recorded the live release in the publish history (the
+   *  bookkeeping a LIVE BUT INCOMPLETE publish left undone). */
+  | { readonly kind: "nothingChanged"; readonly previousRelease: string | null; readonly historyRepaired: boolean }
   | { readonly kind: "liveIncomplete"; readonly release: string; readonly error: string }
   | { readonly kind: "failed"; readonly error: string };
 

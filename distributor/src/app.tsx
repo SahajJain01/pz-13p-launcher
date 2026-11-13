@@ -6,6 +6,7 @@ import { ActionButton } from "./components/ActionButton";
 import { PathListView } from "./components/PathListView";
 import { ProgressPanel } from "./components/ProgressPanel";
 import { SettingRow } from "./components/SettingRow";
+import { DEFAULT_KEEP, MAX_KEEP, parseKeep, settleKeep } from "./keep";
 import {
   NOTE_EVENT,
   PROGRESS_EVENT,
@@ -38,7 +39,6 @@ const BUSY_TITLES: Record<Operation, string> = {
 };
 
 const LOG_LIMIT = 400;
-const DEFAULT_KEEP = 3;
 
 function formatPublishedAt(value: string): string {
   const date = new Date(value);
@@ -54,7 +54,9 @@ export default function App() {
   const [outcome, setOutcome] = useState<PublishOutcome | null>(null);
   const [verifyReport, setVerifyReport] = useState<VerifyReport | null>(null);
   const [prune, setPrune] = useState<PruneReport | null>(null);
-  const [keep, setKeep] = useState(DEFAULT_KEEP);
+  // Raw text, so clearing the field and typing never jumps (validated, settled on blur).
+  const [keepText, setKeepText] = useState(String(DEFAULT_KEEP));
+  const keep = parseKeep(keepText);
   const [log, setLog] = useState<string[]>([]);
   // The operation lock is a ref so a second click in the same render never starts twice.
   const busyRef = useRef<Busy>("status");
@@ -68,6 +70,7 @@ export default function App() {
     busyRef.current = next;
     setBusy(next);
     setAlert(null);
+    setProgress(null);
     return true;
   };
   const end = () => {
@@ -94,7 +97,9 @@ export default function App() {
     let active = true;
     const unlisten: (() => void)[] = [];
     void listen<ProgressEvent>(PROGRESS_EVENT, event => {
-      if (active) setProgress(event.payload);
+      // A sample that arrives after its run ended (or from another operation) is dropped,
+      // so it never shows at the start of the next run.
+      if (active && busyRef.current === event.payload.operation) setProgress(event.payload);
     }).then(stop => (active ? unlisten.push(stop) : stop()));
     void listen<string>(NOTE_EVENT, event => {
       if (active) setLog(lines => [...lines, event.payload].slice(-LOG_LIMIT));
@@ -176,7 +181,9 @@ export default function App() {
       if (result.kind === "liveIncomplete") setAlert(result.error);
       if (result.kind === "published" || result.kind === "liveIncomplete") {
         // What was scanned is now live (or the pack changed): scan again before the next one.
+        // A clean-up preview no longer matches the site either.
         setScan(null);
+        setPrune(null);
         await loadStatus();
       }
     } catch (error) {
@@ -198,7 +205,7 @@ export default function App() {
   };
 
   const runPrune = async (dryRun: boolean, acceptHistory: boolean) => {
-    if (!begin("prune")) return;
+    if (keep === null || !begin("prune")) return;
     try {
       const report = await invoke<PruneReport>("prune", { keep, dryRun, acceptHistory });
       setPrune(report);
@@ -326,15 +333,18 @@ export default function App() {
         </div>
         <div className="settings-actions">
           <label className="distributor__keep" htmlFor="keep">Keep newest
-            <input id="keep" type="number" min={1} max={100} value={keep}
-              onChange={event => { const value = Number(event.target.value); setKeep(Number.isFinite(value) && value >= 1 ? Math.floor(value) : 1); setPrune(null); }} />
+            <input id="keep" type="number" min={1} max={MAX_KEEP} value={keepText} aria-invalid={keep === null}
+              aria-describedby={keep === null ? "keep-hint" : undefined}
+              onChange={event => { setKeepText(event.target.value); setPrune(null); }}
+              onBlur={() => setKeepText(String(settleKeep(keepText)))} />
           </label>
-          <ActionButton busy={working} disabled={!status?.config.site} onClick={() => void runPrune(true, false)}>Preview</ActionButton>
+          <ActionButton busy={working} disabled={!status?.config.site || keep === null} onClick={() => void runPrune(true, false)}>Preview</ActionButton>
           <ActionButton variant="danger" busy={working} disabled={prune === null || !prune.dryRun || (prune.deletedReleases.length === 0 && prune.deletedPacks === 0 && prune.historyIncomplete === null)} onClick={() => void runPrune(false, false)}>Delete…</ActionButton>
           {prune?.historyIncomplete && !prune.dryRun ? (
             <ActionButton variant="danger" busy={working} onClick={() => void runPrune(false, true)}>Accept history and delete…</ActionButton>
           ) : null}
         </div>
+        {keep === null ? <p id="keep-hint" className="setting-hint">Keep a whole number of releases from 1 to {MAX_KEEP}.</p> : null}
         {prune && busy !== "prune" ? (
           <div className="distributor__result">
             <h3 ref={pruneRef} tabIndex={-1}>{prune.dryRun ? "Preview (nothing deleted)" : "Clean-up result"}</h3>
@@ -370,6 +380,14 @@ function OutcomeView({ outcome, headingRef, liveRelease }: OutcomeViewProps) {
         </div>
       );
     case "nothingChanged":
+      if (outcome.historyRepaired) {
+        return (
+          <div className="distributor__result distributor__result--ok">
+            <h3 ref={headingRef} tabIndex={-1}>Bookkeeping finished</h3>
+            <p role="status">Release {outcome.previousRelease ?? ""} is live and now recorded in the publish history. No files changed, so nothing new was published.</p>
+          </div>
+        );
+      }
       return (
         <div className="distributor__result">
           <h3 ref={headingRef} tabIndex={-1}>Nothing published</h3>

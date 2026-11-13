@@ -159,6 +159,12 @@ pub fn status(config_path: &Path) -> Status {
         ..Status::default()
     };
     let Some(config) = config else {
+        // A publish.toml that cannot be used makes every path unusable: say so per row
+        // (never an empty state).
+        let unusable = Check::new("invalid", "publish.toml cannot be used".to_owned());
+        status.pack = unusable.clone();
+        status.site = unusable.clone();
+        status.key = unusable;
         return status;
     };
     status.pack = path_check(config.pack.as_ref(), true);
@@ -361,8 +367,13 @@ pub enum PublishOutcome {
         new_pack_bytes: u64,
         lines: Vec<String>,
     },
+    /// `history_repaired`: this run recorded a live release that was missing from the
+    /// publish history (the bookkeeping a LIVE BUT INCOMPLETE publish left undone).
     #[serde(rename_all = "camelCase")]
-    NothingChanged { previous_release: Option<String> },
+    NothingChanged {
+        previous_release: Option<String>,
+        history_repaired: bool,
+    },
     /// Exit 2: the channel was switched (players get the release) but bookkeeping failed.
     #[serde(rename_all = "camelCase")]
     LiveIncomplete { release: String, error: String },
@@ -382,6 +393,7 @@ pub fn classify(result: Result<PublishSummary>) -> PublishOutcome {
         },
         Ok(summary) => PublishOutcome::NothingChanged {
             previous_release: summary.previous_release,
+            history_repaired: summary.history_repaired,
         },
         Err(error) => match error.downcast_ref::<LiveButIncomplete>() {
             Some(live) => PublishOutcome::LiveIncomplete {
@@ -626,11 +638,8 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
             total_free: *mut u64,
         ) -> i32;
     }
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let mut wide = with_trailing_backslash(path.as_os_str().encode_wide().collect());
+    wide.push(0);
     let mut free = 0u64;
     // SAFETY: `wide` is NUL-terminated and outlives the call; the out pointers are valid or
     // null, as the API allows.
@@ -643,6 +652,17 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
         )
     };
     (ok != 0).then_some(free)
+}
+
+/// `GetDiskFreeSpaceExW` wants a trailing backslash on a UNC share root
+/// (`\\server\share\`); a trailing separator is harmless for any other folder.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn with_trailing_backslash(mut wide: Vec<u16>) -> Vec<u16> {
+    let (slash, backslash) = (u16::from(b'/'), u16::from(b'\\'));
+    if !matches!(wide.last(), Some(&c) if c == slash || c == backslash) {
+        wide.push(backslash);
+    }
+    wide
 }
 
 #[cfg(not(windows))]

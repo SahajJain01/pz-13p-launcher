@@ -247,7 +247,7 @@ fn publish_produces_a_site_that_verify_accepts_and_no_change_needs_force() {
     let again = ops::publish_release(&fx.config, false, None).unwrap();
     assert!(matches!(
         again,
-        PublishOutcome::NothingChanged { previous_release: Some(ref p) } if *p == release
+        PublishOutcome::NothingChanged { previous_release: Some(ref p), history_repaired: false } if *p == release
     ));
     assert!(!ops::scan(&fx.config, None).unwrap().has_changes);
     let forced = ops::publish_release(&fx.config, true, None).unwrap();
@@ -351,12 +351,66 @@ fn a_bookkeeping_failure_after_the_channel_swap_is_live_but_incomplete() {
         panic!("{outcome:?}");
     };
     assert!(error.contains("IS LIVE"), "{error}");
-    // The release really is live, and the next publish reconciles the history.
+    // The release really is live, and the next publish reconciles the history and says so
+    // (the UI's "bookkeeping finished"); a further one has nothing left to repair.
     assert_eq!(ops::status(&fx.config).live.unwrap().release, release);
     assert!(matches!(
         ops::publish_release(&fx.config, false, None).unwrap(),
-        PublishOutcome::NothingChanged { .. }
+        PublishOutcome::NothingChanged { history_repaired: true, previous_release: Some(ref p) } if *p == release
     ));
+    assert!(matches!(
+        ops::publish_release(&fx.config, false, None).unwrap(),
+        PublishOutcome::NothingChanged {
+            history_repaired: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_broken_publish_toml_marks_every_path_row_unusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(config::CONFIG_FILE);
+    fs::write(&path, "pack = [").unwrap();
+    let status = ops::status(&path);
+    assert!(status.config.error.is_some());
+    for check in [&status.pack, &status.site, &status.key] {
+        assert_eq!(check.state, "invalid");
+        assert_eq!(
+            check.message.as_deref(),
+            Some("publish.toml cannot be used")
+        );
+    }
+}
+
+#[test]
+fn free_space_queries_a_unc_share_root_with_a_trailing_backslash() {
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    for (input, expected) in [
+        (r"\\server\pz13p-site", r"\\server\pz13p-site\"),
+        (r"\\server\pz13p-site\", r"\\server\pz13p-site\"),
+        (r"D:\site", r"D:\site\"),
+        (r"C:\", r"C:\"),
+        ("/srv/site/", "/srv/site/"),
+    ] {
+        assert_eq!(
+            ops::with_trailing_backslash(wide(input)),
+            wide(expected),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn the_close_warning_speaks_about_the_running_operation() {
+    let publish = crate::close_warning(crate::PUBLISH);
+    assert!(publish.contains("channel is switched last"), "{publish}");
+    let prune = crate::close_warning(crate::PRUNE);
+    assert!(
+        prune.contains("clean-up") && prune.contains("live release is never deleted"),
+        "{prune}"
+    );
+    assert!(!prune.contains("channel"), "{prune}");
 }
 
 #[test]

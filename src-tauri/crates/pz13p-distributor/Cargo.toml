@@ -30,7 +30,8 @@ sysinfo = "0.30"
 [features]
 # Production builds embed distributor/dist and serve it over Tauri's custom protocol; without
 # it the exe loads the Vite dev server (http://localhost:1430). `bun run distributor:exe`
-# turns it on (the tauri CLI does the same for the launcher).
+# turns it on (the tauri CLI does the same for the launcher). build.rs refuses release
+# builds without it; debug runs keep using the dev server.
 custom-protocol = ["tauri/custom-protocol"]
 
 [dev-dependencies]
