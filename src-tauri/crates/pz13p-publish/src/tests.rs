@@ -312,6 +312,7 @@ fn second_publish_writes_only_new_blobs_and_reuses_old_refs() {
     // Unchanged pack folder: nothing published.
     let again = publish(&options(&fx, "r3")).unwrap();
     assert!(!again.published);
+    assert!(again.unchanged);
     assert!(!site::manifest_path(&fx.site, "r3").exists());
     // Reusing a published release id is refused.
     let error = publish(&{
@@ -1765,6 +1766,7 @@ fn an_observer_gets_progress_notes_stages_and_the_changed_paths() {
     let mut dry = options(&fx, "r2");
     dry.dry_run = true;
     let summary = publish(&dry).unwrap();
+    assert!(!summary.unchanged);
     assert_eq!(summary.added_paths, ["mods/13thPandemic/new.txt"]);
     assert_eq!(summary.changed_paths, ["mods/13thPandemic/mod.info"]);
     assert_eq!(

@@ -95,6 +95,9 @@ pub struct PublishSummary {
     pub release: String,
     /// False for dry runs and "nothing changed".
     pub published: bool,
+    /// Nothing changed since the live release (same paths, hashes and modes, no new blobs):
+    /// a real run publishes only with `force`.
+    pub unchanged: bool,
     pub previous_release: Option<String>,
     pub files: usize,
     pub seed_files: usize,
@@ -441,6 +444,7 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
                 old.path == new.file.path && old.sha256 == new.sha256 && old.mode == new.mode
             })
     }) && new_blobs.is_empty();
+    summary.unchanged = unchanged;
     if unchanged && !options.force {
         report.say(format!(
             "No changes since release {}; nothing published (use --force to publish anyway).",
