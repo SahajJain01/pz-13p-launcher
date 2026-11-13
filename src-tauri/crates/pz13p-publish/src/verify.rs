@@ -10,6 +10,8 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use pack_core::{decode_public_key, parse_channel, read_blob, sha256_hex};
 
+use crate::observe::ObserverHandle;
+use crate::scan::Progress;
 use crate::site;
 
 #[derive(Debug, Default)]
@@ -23,6 +25,15 @@ pub struct VerifySummary {
 
 /// `public_key` is the base64 key or a path to `pack-signing.pub`.
 pub fn verify(site_dir: &Path, public_key: &str) -> Result<VerifySummary> {
+    verify_observed(site_dir, public_key, None)
+}
+
+/// [`verify`] that reports progress (label "verifying", per pack) to `observer`.
+pub fn verify_observed(
+    site_dir: &Path,
+    public_key: &str,
+    observer: Option<ObserverHandle>,
+) -> Result<VerifySummary> {
     let text = match fs::read_to_string(public_key) {
         Ok(text) => text,
         Err(_) => public_key.to_owned(),
@@ -46,17 +57,25 @@ pub fn verify(site_dir: &Path, public_key: &str) -> Result<VerifySummary> {
         packs: manifest.packs.len(),
         ..VerifySummary::default()
     };
-    for pack in &manifest.packs {
-        let path = site::pack_path(site_dir, &pack.id);
-        let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        if data.len() as u64 != pack.size || sha256_hex(&data) != pack.id {
-            bail!("{} is damaged (size or hash differs)", path.display());
+    let total: u64 = manifest.packs.iter().map(|p| p.size).sum();
+    let progress =
+        Progress::new("verifying", manifest.packs.len() as u64, total, true).observed(observer);
+    progress.run(|| -> Result<()> {
+        for pack in &manifest.packs {
+            let path = site::pack_path(site_dir, &pack.id);
+            let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            if data.len() as u64 != pack.size || sha256_hex(&data) != pack.id {
+                bail!("{} is damaged (size or hash differs)", path.display());
+            }
+            summary.pack_bytes += pack.size;
+            for file in by_pack.get(pack.id.as_str()).into_iter().flatten() {
+                read_blob(&data, 0, &file.blob, file.size, &file.sha256)
+                    .with_context(|| format!("{} in {}", file.path, path.display()))?;
+            }
+            progress.add_file();
+            progress.add_bytes(pack.size);
         }
-        summary.pack_bytes += pack.size;
-        for file in by_pack.get(pack.id.as_str()).into_iter().flatten() {
-            read_blob(&data, 0, &file.blob, file.size, &file.sha256)
-                .with_context(|| format!("{} in {}", file.path, path.display()))?;
-        }
-    }
+        Ok(())
+    })?;
     Ok(summary)
 }

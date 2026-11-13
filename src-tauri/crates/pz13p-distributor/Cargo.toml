@@ -1,0 +1,38 @@
+[package]
+name = "pz13p-distributor"
+version = "0.1.0"
+description = "Server Distributor: portable GUI over the pz13p-publish library (scan, publish, verify, prune)"
+authors = ["Sahaj Jain <jainsahaj@gmail.com>"]
+edition = "2021"
+publish = false
+
+[build-dependencies]
+# Same minor as the launcher's tauri-build (Cargo.lock).
+tauri-build = { version = "~2.7", features = [] }
+
+[dependencies]
+# Pinned to the launcher's tauri minor (2.12) and dialog plugin minor (2.8, matching the JS
+# @tauri-apps/plugin-dialog 2.8.x). No updater, no process plugin: the app has no network.
+tauri = { version = "~2.12", features = [] }
+tauri-plugin-dialog = "~2.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1.0"
+pack-core = { path = "../pack-core" }
+pz13p-publish = { path = "../pz13p-publish" }
+# Comment-preserving edits of publish.toml; the same toml_edit the publisher's `toml` 0.8 uses.
+toml_edit = "0.20"
+
+[target.'cfg(not(windows))'.dependencies]
+# Free space on the site drive on the Linux dev host (Windows uses GetDiskFreeSpaceExW).
+sysinfo = "0.30"
+
+[features]
+# Production builds embed distributor/dist and serve it over Tauri's custom protocol; without
+# it the exe loads the Vite dev server (http://localhost:1430). `bun run distributor:exe`
+# turns it on (the tauri CLI does the same for the launcher). build.rs refuses release
+# builds without it; debug runs keep using the dev server.
+custom-protocol = ["tauri/custom-protocol"]
+
+[dev-dependencies]
+tempfile = "3.27"

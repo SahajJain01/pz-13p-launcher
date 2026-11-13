@@ -12,6 +12,7 @@ use pack_core::{check_path_set, validate_manifest_path, PackError, Sha256Stream}
 use rayon::prelude::*;
 
 use crate::fsutil::{human_bytes, is_link_or_reparse};
+use crate::observe::{ObserverHandle, ProgressUpdate};
 
 /// How the `--pack` argument was laid out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,7 +181,8 @@ fn reason(error: &PackError) -> String {
     }
 }
 
-/// Live progress counters printed every ~2 s by [`Progress::run`].
+/// Live progress counters printed every ~2 s by [`Progress::run`] (and handed to the
+/// observer, if any, every ~100 ms).
 pub struct Progress {
     label: &'static str,
     total_files: u64,
@@ -189,6 +191,7 @@ pub struct Progress {
     bytes: AtomicU64,
     done: AtomicBool,
     quiet: bool,
+    observer: Option<ObserverHandle>,
 }
 
 impl Progress {
@@ -201,7 +204,14 @@ impl Progress {
             bytes: AtomicU64::new(0),
             done: AtomicBool::new(false),
             quiet,
+            observer: None,
         }
+    }
+
+    /// Also reports to `observer` about every 100 ms and once at the end.
+    pub fn observed(mut self, observer: Option<ObserverHandle>) -> Self {
+        self.observer = observer;
+        self
     }
 
     pub fn add_bytes(&self, bytes: u64) {
@@ -212,26 +222,48 @@ impl Progress {
         self.files.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Runs `work` while a reporter thread prints a progress line every ~2 s.
+    /// Runs `work` while a reporter thread prints a progress line every ~2 s. A panic in
+    /// `work` still stops the reporter (drop guard), so the scope joins and the panic
+    /// propagates instead of hanging forever.
     pub fn run<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let start = Instant::now();
         let result = std::thread::scope(|scope| {
+            let _done = Done(&self.done);
             scope.spawn(|| {
                 let mut last = Instant::now();
                 while !self.done.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
+                    self.notify(start);
                     if last.elapsed() >= Duration::from_secs(2) {
                         last = Instant::now();
                         self.print(start);
                     }
                 }
             });
-            let result = work();
-            self.done.store(true, Ordering::Relaxed);
-            result
+            work()
         });
         self.print(start);
+        self.notify(start);
         result
+    }
+
+    fn notify(&self, start: Instant) {
+        if let Some(observer) = &self.observer {
+            observer.0.progress(&ProgressUpdate {
+                label: self.label,
+                files: self.files.load(Ordering::Relaxed),
+                total_files: self.total_files,
+                bytes: self.bytes.load(Ordering::Relaxed),
+                total_bytes: self.total_bytes,
+                elapsed: start.elapsed(),
+            });
+        }
     }
 
     fn print(&self, start: Instant) {
@@ -254,12 +286,22 @@ impl Progress {
 
 /// Streaming SHA-256 of every file in parallel; returns `(size, sha256)` per file in order.
 pub fn hash_files(files: &[ScannedFile], quiet: bool) -> Result<Vec<(u64, String)>> {
+    hash_files_observed(files, quiet, None)
+}
+
+/// [`hash_files`] that also reports progress to `observer`.
+pub fn hash_files_observed(
+    files: &[ScannedFile],
+    quiet: bool,
+    observer: Option<ObserverHandle>,
+) -> Result<Vec<(u64, String)>> {
     let total_bytes = files
         .iter()
         .filter_map(|f| fs::metadata(&f.abs).ok())
         .map(|m| m.len())
         .sum();
-    let progress = Progress::new("hashing", files.len() as u64, total_bytes, quiet);
+    let progress =
+        Progress::new("hashing", files.len() as u64, total_bytes, quiet).observed(observer);
     progress.run(|| {
         files
             .par_iter()
@@ -350,6 +392,22 @@ mod tests {
             invalid,
             ["mods/13thPandemic/NUL.txt", "mods/13thPandemic/bad name."]
         );
+    }
+
+    #[test]
+    fn a_panic_in_progress_work_propagates_instead_of_hanging() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let progress = Progress::new("Hashing", 1, 1, true);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                progress.run(|| panic!("work failed"))
+            }));
+            let _ = sender.send(outcome.is_err());
+        });
+        let panicked = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Progress::run hung after a panic in work");
+        assert!(panicked);
     }
 
     #[test]
