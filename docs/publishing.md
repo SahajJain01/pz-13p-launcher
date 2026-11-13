@@ -12,7 +12,7 @@ Do the setup first. This guide assumes the same folder layout:
 ```text
 C:\pz13p\caddy\       caddy.exe, the Caddyfile and data\ (Caddy's certificates)
 C:\pz13p\site\        the web root (players download from here)
-C:\pz13p\publisher\   pz13p-publish.exe, publish.bat, publish.toml
+C:\pz13p\publisher\   pz13p-distributor.exe (the Distributor app), pz13p-publish.exe, publish.bat, publish.toml
 C:\pz13p\keys\        pack-signing.key and pack-signing.pub (never inside site\ or the pack folder)
 C:\pz13p\pack\        your pack folder: the master copy of the modpack (section 0)
 ```
@@ -133,6 +133,53 @@ Then **back up `pack-signing.key` now** (see [Key custody](#7-key-custody-and-ba
    (section 7a).
 
 Keep the single quotes around Windows paths, as in the example file.
+
+## Publishing with the Distributor app
+
+The **Distributor** (`pz13p-distributor.exe`) is the normal way to publish. It is a window in
+the launcher's style that runs the same publisher as `publish.bat` (same format, same checks,
+same site lock and history), and reads and writes the same `publish.toml` next to it. Publish
+on the server itself (over Remote Desktop when you are away).
+
+**Setup.** Put `pz13p-distributor.exe` in `C:\pz13p\publisher\`, next to `publish.toml`.
+Nothing is installed: copying the whole `C:\pz13p\publisher\` folder to another PC keeps it
+working (Windows 10 already has the WebView2 runtime it needs). Start it by double-clicking.
+If there is no `publish.toml` yet, pressing **Change…** next to a path creates one from the
+example (comments included); the app only changes `pack`, `site` and `signing_key`, and keeps
+`seed_globs`, `previous_public_key` and your comments.
+
+**Publish.**
+
+1. Check the **Live release** card: the release players get now (its signature is checked with
+   your key), and the free space on the site drive.
+2. Check the three paths under **Settings** (pack folder, site folder, signing key). Each says
+   **OK** or what is wrong.
+3. Press **Scan**. It reads and hashes the whole pack folder (a progress bar shows files, bytes
+   and speed) and writes nothing. It then shows how many files were added, changed and removed
+   (with the lists), how much new data would be stored, and the pack-folder layout line. A
+   yellow warning appears when `mods\13thPandemic\Launcher.xml` is missing (players cannot
+   use Optimize) or older than files in a `mods\13thPandemic\Launcher\` folder next to it
+   (that folder is never published; rebuild `Launcher.xml` first). Warnings do not block.
+4. Press **Publish**. It cannot be started twice. The ending is shown in the window and matches
+   the three `publish.bat` endings in section 3: **Release … is live**; **LIVE BUT
+   INCOMPLETE** (players already get the release; fix the error shown and press **Publish**
+   again to finish the bookkeeping); or **Publish failed** (nothing changed for players; the
+   error says why, for example another publish holding the site lock). If the scan found no
+   changes, **Publish** stays off and **Publish anyway…** (the CLI's `--force`) asks first.
+5. **Verify live release** runs the same check as section 4 and shows its result line.
+
+**Clean up old releases** does section 5: set how many releases to keep (default 3), press
+**Preview** (deletes nothing), then **Delete…** (asks first). When the publish history is
+incomplete it deletes nothing and shows the list; after checking it, use **Accept history and
+delete…**, exactly like `prune --accept-history`.
+
+Closing the window during a publish or clean-up asks first; closing then is safe (players keep
+the release that is live, and you can run it again), except during the few seconds the
+channel is switched, when the app asks you to wait. The **Publisher log** at the bottom shows
+the publisher's own notes and warnings.
+
+The rest of this guide describes the command-line publisher, which stays available for scripts
+and for anything the app does not do (keygen, launcher updates, key rotation).
 
 ## 3. Publish a modpack release
 
@@ -396,7 +443,7 @@ key, installed by hand by every player.
 
 | Task | Command |
 | --- | --- |
-| Publish the modpack | double-click `publish.bat` |
+| Publish the modpack | open `pz13p-distributor.exe`: **Scan**, then **Publish** (or double-click `publish.bat`) |
 | See what would be published | `pz13p-publish.exe publish --config publish.toml --dry-run` |
 | Check the live release | `pz13p-publish.exe verify --site C:\pz13p\site --public-key C:\pz13p\keys\pack-signing.pub` |
 | Free disk space | `pz13p-publish.exe prune --site C:\pz13p\site --keep 3` (try `--dry-run` first) |
