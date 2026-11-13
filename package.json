@@ -10,7 +10,10 @@
     "tauri": "tauri",
     "test": "vitest",
     "lint": "eslint .",
-    "test:run": "vitest run"
+    "test:run": "vitest run",
+    "distributor:dev": "vite --config distributor/vite.config.ts",
+    "distributor:build": "tsc -p distributor && vite build --config distributor/vite.config.ts",
+    "distributor:exe": "bun run distributor:build && cargo xwin build --release --manifest-path src-tauri/Cargo.toml -p pz13p-distributor --features custom-protocol --target x86_64-pc-windows-msvc"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.4",
