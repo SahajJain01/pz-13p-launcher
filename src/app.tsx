@@ -15,16 +15,16 @@ import {
   type LauncherSettings,
 } from "./components/SettingsPanel";
 import { SyncProgressPanel, formatBytes, type SyncProgress } from "./components/SyncProgressPanel";
-import { nativeError, parseNativeError } from "./native-errors";
+import { parseNativeError } from "./native-errors";
 import "./app.css";
 
 // "waiting": native emitted pz-session-ended {found:false} but keeps the session lease
 // (a late game start stays protected), so nothing may run until the real found:true end.
-// "updating": an install, import, update or verify is running in this window.
+// "updating": an install, update or verify is running in this window.
 // "checking": installed, and the first update check has not settled yet (no Install/Play flash).
 // "needs_repair": Delete Data / Delete Everything removed modpack files; Repair runs verify_pack.
 type Status = "not_installed" | "checking" | "needs_update" | "needs_repair" | "updating" | "ready" | "playing" | "waiting";
-// Mirrors native `InstallState` / `PackUpdate` / `SyncResult` / `ImportResult` (src-tauri/src/install/).
+// Mirrors native `InstallState` / `PackUpdate` / `SyncResult` (src-tauri/src/install/).
 type InstallState = {
   readonly installRoot: string | null;
   readonly defaultInstallRoot: string;
@@ -47,8 +47,6 @@ type PackUpdate = {
   readonly needsRepair?: boolean;
 };
 type SyncResult = { readonly release: string; readonly downloadedBytes: number; readonly files: number };
-// `skippedLinks` (symlinks/reparse points not copied) is optional until the native fix lands.
-type ImportResult = { readonly copiedFiles: number; readonly copiedBytes: number; readonly skippedLinks?: number };
 type RestoreResult = { readonly restored: boolean; readonly files: number };
 // Mirrors native `ApplyResult`: `already`/`applied` are always serialized; the counts are
 // omitted (`skip_serializing_if`) when there are none to report.
@@ -62,7 +60,7 @@ type ApplyResult = {
 };
 type DeleteResult = { readonly removed: number };
 type SessionEndedPayload = { readonly cachedir?: string; readonly found?: boolean };
-type PackOperation = "install" | "import" | "update" | "verify";
+type PackOperation = "install" | "update" | "verify";
 type MessageKey =
   | Exclude<Status, "not_installed" | "needs_update" | "needs_repair">
   | "state_unavailable"
@@ -112,13 +110,11 @@ const MAIN_LABELS: Record<Status, string> = {
 const STATE_UNAVAILABLE_LABEL = "Unavailable";
 const PACK_OPERATION_LABELS: Record<PackOperation, string> = {
   install: "Install",
-  import: "Import",
   update: "Update",
   verify: "Verify files",
 };
 const PACK_OPERATION_TITLES: Record<PackOperation, string> = {
   install: "Installing the modpack",
-  import: "Importing the modpack",
   update: "Updating the modpack",
   verify: "Verifying files",
 };
@@ -151,14 +147,9 @@ function launcherCheckFailureLog(error: unknown): string {
 // Launcher-owned wording for a cancelled pack task (the outcome is decided by E_CANCELLED only).
 const PACK_CANCELLED_LOGS: Record<PackOperation, string> = {
   install: "Install cancelled. Files downloaded so far are kept and reused by the next Install.",
-  import: "Import cancelled. Files copied so far stay in the install folder and are reused by the next import or install.",
   update: "Update cancelled. Files downloaded so far are kept; Update again to finish before playing.",
   verify: "Verify files cancelled. Files repaired so far are kept.",
 };
-// After an import (FR-12): what unsubscribing from the Workshop item deletes.
-const UNSUBSCRIBE_WARNING = "You can then unsubscribe from the Steam Workshop item, but unsubscribing deletes the Workshop copy, including its saves (they were copied into the install folder) and anything you play there after this import.";
-// Cancel pressed while import_workshop was finishing: the sync is never started (I-3).
-const IMPORT_CANCELLED_BEFORE_SYNC = nativeError("E_CANCELLED", "Import cancelled before the download started.");
 
 /** The display text of a rejected IPC value, without the native code prefix. */
 function errorMessage(error: unknown): string {
@@ -166,7 +157,7 @@ function errorMessage(error: unknown): string {
 }
 
 function isPackOperation(operation: NativeOperation): operation is PackOperation {
-  return operation === "install" || operation === "import" || operation === "update" || operation === "verify";
+  return operation === "install" || operation === "update" || operation === "verify";
 }
 
 function packPath(root: string, suffix: string): string {
@@ -228,7 +219,7 @@ function App() {
   const [pendingRoot, setPendingRoot] = useState<string | null>(null);
   const [packUpdate, setPackUpdate] = useState<PackUpdate | null>(null);
   // The old Workshop copy still owns applied optimizations: known from its status probe, or
-  // from a native E_WORKSHOP_OPTIMIZED refusal (import or Apply). Restore-only (I-4).
+  // from a native E_WORKSHOP_OPTIMIZED refusal (Apply). Restore-only (I-4).
   const [legacyRestoreNeeded, setLegacyRestoreNeeded] = useState(false);
   const [legacyOptimized, setLegacyOptimized] = useState(false);
   const [progressView, setProgressView] = useState<ProgressView>(NO_PROGRESS);
@@ -244,8 +235,6 @@ function App() {
   const [status, setStatus] = useState<Status>("checking");
   // get_install_state failed on the last reload (the state_unavailable presentation).
   const [stateFailed, setStateFailed] = useState(false);
-  // A notice after a successful import (the unsubscribe warning, FR-12); cleared by the next pack task.
-  const [importNotice, setImportNotice] = useState<string | null>(null);
   const [operation, setOperation] = useState<NativeOperation>(null);
   const [optimizationStatus, setOptimizationStatus] = useState<OptimizationStatus | null>(null);
   const [optimizationError, setOptimizationError] = useState<string | null>(null);
@@ -497,7 +486,7 @@ function App() {
       const progress = event.payload;
       if (!progress || !progressAccepting.current || !isPackOperation(operationInFlight.current)) return;
       // A cancel_sync that reached native before the sync registered its operation (or
-      // between import_workshop and sync_pack) is a no-op there. Progress proves the task is
+      // between two pack commands) is a no-op there. Progress proves the task is
       // registered now: send the (idempotent) cancel again, once per phase (FF-5).
       if (cancelRequested.current && cancelResentPhase.current !== progress.phase) {
         cancelResentPhase.current = progress.phase;
@@ -531,7 +520,7 @@ function App() {
 
   const sessionActive = status === "playing" || status === "waiting";
 
-  // Install, import, update and verify: one lock, the progress panel, cancel, then a reload
+  // Install, update and verify: one lock, the progress panel, cancel, then a reload
   // inside the lock so the next state reflects what native now reports.
   const armFocusRescue = () => {
     const active = document.activeElement;
@@ -565,7 +554,6 @@ function App() {
     if (sessionActive || !beginOperation(kind)) return;
     cancelRequested.current = false;
     cancelResentPhase.current = null;
-    setImportNotice(null);
     progressAccepting.current = true;
     setPackRunning(true);
     etaBase.current = null;
@@ -632,25 +620,6 @@ function App() {
     logSync("Verified", await invoke<SyncResult>("verify_pack"));
   });
 
-  const handleImport = () => runPackTask("import", async () => {
-    await ensureInstallRoot();
-    setStatus("updating");
-    const imported = await invoke<ImportResult>("import_workshop");
-    addLog("Imported " + imported.copiedFiles + " files (" + formatBytes(imported.copiedBytes) + ") from the Steam Workshop copy.");
-    const skipped = imported.skippedLinks ?? 0;
-    if (skipped > 0) addLog("Skipped " + skipped + " linked files or folders (symlinks or junctions) in the Workshop copy; they were not copied.");
-    // A Cancel that landed as the import finished must not start a multi-GB download (I-3).
-    if (cancelRequested.current) throw IMPORT_CANCELLED_BEFORE_SYNC;
-    logSync("Installed", await invoke<SyncResult>("sync_pack"));
-    // The skipped count comes first: unsubscribing removes the Workshop copy, links included,
-    // and the saves in it (they were copied, so the install folder has them) (FR-12).
-    const notice = skipped > 0
-      ? "The modpack now runs from the install folder. " + skipped + " linked files or folders in the Workshop copy were not copied: copy anything you still need from them first. " + UNSUBSCRIBE_WARNING
-      : "The modpack now runs from the install folder. " + UNSUBSCRIBE_WARNING;
-    addLog(notice);
-    setImportNotice(notice);
-  });
-
   const handleCancel = () => {
     if (!isPackOperation(operationInFlight.current) || cancelRequested.current) return;
     cancelRequested.current = true;
@@ -675,22 +644,19 @@ function App() {
     }
   };
 
-  // Migration step 1: the existing full restore (native confirmation) on the old Workshop
-  // copy, then the import again. The Workshop copy is trusted natively only for status and
-  // restore, so no other maintenance action is ever offered on it.
-  // From the first-run panel the import runs again afterwards; from Settings it does not.
-  const handleRestoreLegacy = async (thenImport: boolean) => {
+  // The legacy safety net: the existing full restore (native confirmation) on the old
+  // Workshop copy, offered in Settings only while that copy still has applied or pending
+  // optimizations. The Workshop copy is trusted natively only for status and restore, so no
+  // other maintenance action is ever offered on it.
+  const handleRestoreLegacy = async () => {
     const legacy = installState?.legacyWorkshopPath;
     if (!legacy || sessionActive || !beginOperation("restoreLegacy")) return;
-    let restored = false;
     try {
       const result = await invoke<RestoreResult>("restore_optimizations", { workshopPath: legacy });
-      addLog("Restored the original game files from the old Steam Workshop copy (" + result.files + " files)." + (thenImport ? " Importing again." : ""));
-      // The restore button unmounts with this update: keep focus on the main panel (N-5),
-      // independent of when the import starts.
+      addLog("Restored the original game files from the old Steam Workshop copy (" + result.files + " files).");
+      // The restore button unmounts with this update: keep focus in Settings (FF-3).
       armFocusRescue();
       setLegacyRestoreNeeded(false);
-      restored = true;
     } catch (error) {
       const { code, message } = parseNativeError(error);
       if (code === "E_CANCELLED") addLog("Restore original game files cancelled; no files were changed.");
@@ -701,7 +667,6 @@ function App() {
     } finally {
       endOperation();
     }
-    if (restored && thenImport) await handleImport();
   };
 
   // Download, ask the native side (prepare_self_update), install (on Windows the installer
@@ -881,7 +846,6 @@ function App() {
       <section className="main-panel" aria-labelledby="launcher-title">
         <h1 className="title" id="launcher-title">PZ 13th Pandemic</h1>
         <p className="message" aria-live="polite">{USER_MESSAGES[messageKey(status, installState, stateLoading, packUpdate, launcherSettings, sessionTracking)]}</p>
-        {importNotice && !packRunning ? <p className="main-hint">{importNotice}</p> : null}
         {offline && status === "ready" ? <p className="main-warning">{OFFLINE_WARNING}</p> : null}
         {showDownloadSize ? <p className="main-hint">Download size: about {formatBytes(packUpdate.downloadBytes)}</p> : null}
         {/* At <=1200px the main panel is hidden while Settings is open, so Settings renders
@@ -909,15 +873,9 @@ function App() {
         {firstRun ? (
           <FirstRunPanel
             installFolder={canChangeFolder ? pendingRoot ?? installState.installRoot ?? installState.defaultInstallRoot : null}
-            legacyWorkshopPath={installState.legacyWorkshopPath}
-            legacyRestoreNeeded={legacyRestoreOffered}
             disabled={operation !== null || sessionActive}
             choosingFolder={operation === "chooseFolder"}
-            importing={operation === "import"}
-            restoring={operation === "restoreLegacy"}
             onChangeFolder={() => { void handleChangeFolder(); }}
-            onImport={() => { void handleImport(); }}
-            onRestoreLegacy={() => { void handleRestoreLegacy(true); }}
           />
         ) : null}
         {showMainRefresh ? (
@@ -954,7 +912,7 @@ function App() {
             verifyUnavailable={verifyUnavailable}
             onVerify={() => { void handleVerify(); }}
             legacyRestorePath={legacyRestoreOffered ? installState?.legacyWorkshopPath ?? null : null}
-            onRestoreLegacy={() => { void handleRestoreLegacy(false); }}
+            onRestoreLegacy={() => { void handleRestoreLegacy(); }}
             log={log}
             onApply={handleApply}
             onClose={closeSettings}

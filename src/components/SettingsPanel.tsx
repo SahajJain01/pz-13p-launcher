@@ -8,7 +8,6 @@ export type NativeOperation =
   | "refresh"
   | "chooseFolder"
   | "install"
-  | "import"
   | "update"
   | "verify"
   | "restoreLegacy"
