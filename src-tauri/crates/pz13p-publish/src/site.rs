@@ -77,6 +77,24 @@ pub fn read_live(
     key: &VerifyingKey,
     previous: Option<&VerifyingKey>,
 ) -> Result<Option<Live>> {
+    let Some((channel, signed_by_previous)) = read_live_channel(site, key, previous)? else {
+        return Ok(None);
+    };
+    let manifest = read_manifest(site, &channel.release, Some(&channel.manifest_sha256))?;
+    Ok(Some(Live {
+        channel,
+        manifest,
+        signed_by_previous,
+    }))
+}
+
+/// The verified live channel only (no manifest read), with whether only `previous`
+/// verified it. Same keys and messages as [`read_live`].
+pub fn read_live_channel(
+    site: &Path,
+    key: &VerifyingKey,
+    previous: Option<&VerifyingKey>,
+) -> Result<Option<(Channel, bool)>> {
     let path = channel_path(site);
     let Some(bytes) = read_optional(&path)? else {
         return Ok(None);
@@ -95,12 +113,7 @@ pub fn read_live(
             )
         }
     })?;
-    let manifest = read_manifest(site, &channel.release, Some(&channel.manifest_sha256))?;
-    Ok(Some(Live {
-        channel,
-        manifest,
-        signed_by_previous: index > 0,
-    }))
+    Ok(Some((channel, index > 0)))
 }
 
 /// Reads the channel without verifying its signature (prune does not need the private key).

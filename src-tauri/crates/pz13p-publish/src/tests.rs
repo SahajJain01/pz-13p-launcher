@@ -1691,3 +1691,100 @@ fn files_above_the_stream_threshold_are_encoded_from_the_file_and_round_trip() {
     };
     assert_eq!(choices(&manifest), choices(&in_memory));
 }
+
+/// `(label, files, total files, bytes, total bytes)`.
+type Sample = (&'static str, u64, u64, u64, u64);
+
+/// Collects everything a GUI observer receives.
+#[derive(Default)]
+struct Recorder {
+    labels: std::sync::Mutex<Vec<Sample>>,
+    notes: std::sync::Mutex<Vec<String>>,
+    stages: std::sync::Mutex<Vec<&'static str>>,
+}
+
+impl crate::observe::Observer for Recorder {
+    fn progress(&self, update: &crate::observe::ProgressUpdate) {
+        self.labels.lock().unwrap().push((
+            update.label,
+            update.files,
+            update.total_files,
+            update.bytes,
+            update.total_bytes,
+        ));
+    }
+    fn note(&self, text: &str) {
+        self.notes.lock().unwrap().push(text.to_owned());
+    }
+    fn stage(&self, stage: &'static str) {
+        self.stages.lock().unwrap().push(stage);
+    }
+}
+
+#[test]
+fn an_observer_gets_progress_notes_stages_and_the_changed_paths() {
+    use crate::observe::{stage, ObserverHandle};
+    let fx = fixture();
+    let recorder = std::sync::Arc::new(Recorder::default());
+    let handle = ObserverHandle(recorder.clone());
+    let mut first = options(&fx, "r1");
+    first.observer = Some(handle.clone());
+    let summary = publish(&first).unwrap();
+    assert!(summary.published);
+    assert_eq!(summary.added_paths.len(), summary.files);
+    assert_eq!(summary.layout, Some(crate::scan::Layout::InstallRoot));
+    assert_eq!(summary.pack_dir, fx.pack.join("mods/13thPandemic"));
+    assert_eq!(
+        *recorder.stages.lock().unwrap(),
+        [
+            stage::WRITING_MANIFEST,
+            stage::SWITCHING_CHANNEL,
+            stage::BOOKKEEPING
+        ]
+    );
+    let labels = recorder.labels.lock().unwrap().clone();
+    // The last sample of each phase is complete.
+    let last = |label: &str| *labels.iter().rev().find(|l| l.0 == label).unwrap();
+    let hashing = last("hashing");
+    assert_eq!((hashing.1, hashing.3), (hashing.2, hashing.4));
+    assert_eq!(hashing.1, summary.files as u64);
+    let compressing = last("compressing");
+    assert_eq!(compressing.1, summary.new_blobs as u64);
+    // Quiet runs still forward their notes to the observer.
+    assert!(recorder
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|n| n.starts_with("Pack folder: ") && n.contains("install-root layout")));
+
+    let base = fx.pack.join("mods/13thPandemic");
+    fs::write(base.join("mod.info"), b"changed\n").unwrap();
+    fs::remove_file(base.join("Zomboid/Mods/m3/f7.bin")).unwrap();
+    put(&fx.pack, "mods/13thPandemic/new.txt", b"new");
+    let mut dry = options(&fx, "r2");
+    dry.dry_run = true;
+    let summary = publish(&dry).unwrap();
+    assert_eq!(summary.added_paths, ["mods/13thPandemic/new.txt"]);
+    assert_eq!(summary.changed_paths, ["mods/13thPandemic/mod.info"]);
+    assert_eq!(
+        summary.removed_paths,
+        ["mods/13thPandemic/Zomboid/Mods/m3/f7.bin"]
+    );
+    assert_eq!((summary.added, summary.changed, summary.removed), (1, 1, 1));
+
+    recorder.labels.lock().unwrap().clear();
+    let verified = crate::verify::verify_observed(
+        &fx.site,
+        &pack_core::encode_public_key(&fx.verifying),
+        Some(handle),
+    )
+    .unwrap();
+    let labels = recorder.labels.lock().unwrap().clone();
+    let done = labels.last().unwrap();
+    assert_eq!(done.0, "verifying");
+    assert_eq!(
+        (done.1, done.3),
+        (verified.packs as u64, verified.pack_bytes)
+    );
+}
