@@ -419,19 +419,57 @@ mod tests {
     const OTHER_UPDATER_LINE: &str = "RWQBAgMEBQYHCAoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygp";
     const OTHER_PACK_KEY: &str = "O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik=";
 
+    // The staging values committed on the work branch (`feat/self-hosted-pack`); release
+    // branches replace them with production values in the committed files.
+    const STAGING_BASE_URL: &str = "http://127.0.0.1:8787";
+    const STAGING_DISTRIBUTION: &str = r#"{
+  "base_url": "http://127.0.0.1:8787",
+  "channel": "stable",
+  "pack_public_keys": ["EM7VDzLV3T3mso/dZ9DXsF3yFhjwcfyf5AqR4kqfDb0="]
+}"#;
+    const STAGING_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk4MkRGMTcyMjEyQTA0MkYKUldRdkJDb2hjdkV0bURvNTk0STNNMm8yLy94TkR3OE83RUUyWk96b25paWZrTVEvcnFnZkErRW8K";
+
     #[test]
     fn release_builds_refuse_the_committed_staging_keys() {
         use super::{STAGING_PACK_PUBLIC_KEYS, STAGING_UPDATER_KEY_LINES};
         let staging_line = STAGING_UPDATER_KEY_LINES[0];
         let staging_pack = STAGING_PACK_PUBLIC_KEYS[0];
-        // The committed files really carry the staging keys (so the denylist is not stale).
-        assert!(DISTRIBUTION.contains(staging_pack));
-        let conf: serde_json::Value = serde_json::from_str(TAURI_CONF).unwrap();
+        // The staging fixtures (the values committed on the work branch) carry exactly the
+        // denylisted keys, so the denylist is not stale. Asserted against the fixtures rather
+        // than the committed files, which hold production values on a release branch.
+        let staging_dist: serde_json::Value = serde_json::from_str(STAGING_DISTRIBUTION).unwrap();
         assert_eq!(
-            super::updater_key_line(conf["plugins"]["updater"]["pubkey"].as_str().unwrap())
-                .as_deref(),
+            staging_dist["pack_public_keys"],
+            serde_json::json!([staging_pack])
+        );
+        assert_eq!(
+            super::updater_key_line(STAGING_UPDATER_PUBKEY).as_deref(),
             Some(staging_line)
         );
+        let staging_conf = conf_with(|conf| {
+            conf["plugins"]["updater"]["endpoints"] =
+                serde_json::json!([expected_endpoint(STAGING_BASE_URL)]);
+            conf["plugins"]["updater"]["pubkey"] = STAGING_UPDATER_PUBKEY.into();
+        });
+        check(&staging_conf, STAGING_DISTRIBUTION, true).unwrap();
+        assert!(check(&staging_conf, STAGING_DISTRIBUTION, false).is_err());
+        // When the committed files hold the staging values (work branch), they are exactly
+        // the fixtures; on a release branch they must hold none of the staging keys.
+        let committed: serde_json::Value = serde_json::from_str(DISTRIBUTION).unwrap();
+        let committed_conf: serde_json::Value = serde_json::from_str(TAURI_CONF).unwrap();
+        let committed_pubkey = committed_conf["plugins"]["updater"]["pubkey"]
+            .as_str()
+            .unwrap();
+        if committed["base_url"] == STAGING_BASE_URL {
+            assert_eq!(committed, staging_dist);
+            assert_eq!(committed_pubkey, STAGING_UPDATER_PUBKEY);
+        } else {
+            assert!(!DISTRIBUTION.contains(staging_pack));
+            assert_ne!(
+                super::updater_key_line(committed_pubkey).as_deref(),
+                Some(staging_line)
+            );
+        }
 
         let (conf, dist) = production_pair(OTHER_UPDATER_LINE, serde_json::json!([OTHER_PACK_KEY]));
         check(&conf, &dist, false).unwrap();
