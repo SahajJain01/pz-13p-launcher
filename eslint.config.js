@@ -4,7 +4,7 @@ import tseslint from 'typescript-eslint';
 
 export default [
   {
-    ignores: ['dist', 'src-tauri/target', '.omo'],
+    ignores: ['dist', 'distributor/dist', 'src-tauri/target', '.omo'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,

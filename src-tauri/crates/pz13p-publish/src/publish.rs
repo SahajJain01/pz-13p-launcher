@@ -14,7 +14,8 @@ use pack_core::{
 use rayon::prelude::*;
 
 use crate::fsutil::{self, human_bytes, write_atomic, SiteLock};
-use crate::scan::{self, Progress, ScannedFile};
+use crate::observe::{stage, ObserverHandle, Reporter};
+use crate::scan::{self, Layout, Progress, ScannedFile};
 use crate::site::{self, HistoryEntry, HistoryLoss, Reconciled};
 
 /// Seed globs used when none are configured (spec "File modes").
@@ -56,6 +57,8 @@ pub struct PublishOptions {
     /// Files at least this large are encoded from the file in chunks ([`STREAM_ENCODE_BYTES`];
     /// tests lower it).
     pub stream_encode_bytes: u64,
+    /// Progress and notes for a GUI front end; `None` for the CLI.
+    pub observer: Option<ObserverHandle>,
     /// Test hook: fail after packs and manifest are written, before the channel swap.
     #[cfg(test)]
     pub fail_before_channel: bool,
@@ -78,6 +81,7 @@ impl PublishOptions {
             quiet: false,
             pack_target_bytes: PACK_TARGET_BYTES,
             stream_encode_bytes: STREAM_ENCODE_BYTES,
+            observer: None,
             #[cfg(test)]
             fail_before_channel: false,
             #[cfg(test)]
@@ -91,6 +95,13 @@ pub struct PublishSummary {
     pub release: String,
     /// False for dry runs and "nothing changed".
     pub published: bool,
+    /// Nothing changed since the live release (same paths, hashes and modes, no new blobs):
+    /// a real run publishes only with `force`.
+    pub unchanged: bool,
+    /// This run wrote a reconciled publish history (the live release was missing from it,
+    /// e.g. after a LIVE BUT INCOMPLETE publish, or the history was lost). Never set by a
+    /// dry run.
+    pub history_repaired: bool,
     pub previous_release: Option<String>,
     pub files: usize,
     pub seed_files: usize,
@@ -109,6 +120,15 @@ pub struct PublishSummary {
     /// While the history is incomplete: manifests on disk it does not list (the same list
     /// prune prints as "not in the history").
     pub unlisted_releases: Vec<String>,
+    /// The resolved `mods/13thPandemic` folder and how `--pack` was laid out.
+    pub pack_dir: PathBuf,
+    pub layout: Option<Layout>,
+    /// `mods/13thPandemic/Launcher` (launcher state) was present and skipped.
+    pub skipped_launcher_state: bool,
+    /// Manifest paths behind `added` / `changed` / `removed`, sorted.
+    pub added_paths: Vec<String>,
+    pub changed_paths: Vec<String>,
+    pub removed_paths: Vec<String>,
 }
 
 /// A failure after the channel swap: the new release is live for players, but the history
@@ -136,14 +156,6 @@ impl std::fmt::Display for LiveButIncomplete {
 
 impl std::error::Error for LiveButIncomplete {}
 
-macro_rules! say {
-    ($quiet:expr, $($arg:tt)*) => {
-        if !$quiet {
-            eprintln!($($arg)*);
-        }
-    };
-}
-
 fn seed_set(globs: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for glob in globs {
@@ -165,7 +177,7 @@ struct Hashed<'a> {
 }
 
 /// A public key given as base64 or as a path to a `.pub` file holding it.
-fn read_public_key(value: &str) -> Result<pack_core::VerifyingKey> {
+pub fn read_public_key(value: &str) -> Result<pack_core::VerifyingKey> {
     let text = match fs::read_to_string(value) {
         Ok(text) => text,
         Err(_) => value.to_owned(),
@@ -175,6 +187,10 @@ fn read_public_key(value: &str) -> Result<pack_core::VerifyingKey> {
 
 pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     let quiet = options.quiet;
+    let report = Reporter {
+        quiet,
+        observer: options.observer.clone(),
+    };
     let site_dir = &options.site;
     let key_text = fs::read_to_string(&options.signing_key)
         .with_context(|| format!("reading signing key {}", options.signing_key.display()))?;
@@ -212,11 +228,11 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
 
     let live = site::read_live(site_dir, &verifying, previous_key.as_ref())?;
     if let Some(live) = live.as_ref().filter(|live| live.signed_by_previous) {
-        eprintln!(
+        report.warn(format!(
             "note: the live channel (release {}) is signed by the previous pack key; this publish {} it with a channel signed by the new key (key rotation)",
             live.channel.release,
             if options.dry_run { "would replace" } else { "replaces" }
-        );
+        ));
     }
     let on_disk = site::manifests_on_disk(site_dir)?;
     let (mut history, loss) = site::load_history(site_dir)?;
@@ -232,17 +248,16 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     );
     match &reconciled {
         Reconciled::Unchanged => {}
-        Reconciled::LiveAdded => say!(
-            quiet,
+        Reconciled::LiveAdded => report.say(format!(
             "note: the live release was missing from the publish history (an earlier publish was interrupted); {}",
             if options.dry_run { "a real publish adds it back" } else { "added it back" }
-        ),
-        Reconciled::Lost(reason) => eprintln!(
+        )),
+        Reconciled::Lost(reason) => report.warn(format!(
             "warning: {reason}; {} only the live release{}",
             if options.dry_run { "a real publish records" } else { "recorded" },
             live.as_ref()
                 .map_or(String::new(), |l| format!(" ({})", l.channel.release))
-        ),
+        )),
     }
     let ranking = site::rank_releases(
         &on_disk,
@@ -251,22 +266,20 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     );
     let unlisted = if history.incomplete {
         // The same list prune prints, so the owner sees it before `--accept-history`.
-        eprintln!("{}", site::incomplete_warning(&history));
-        eprintln!(
-            "{}",
-            site::incomplete_listing(&ranking.ranked, &ranking.orphans)
-        );
+        report.warn(site::incomplete_warning(&history));
+        report.warn(site::incomplete_listing(&ranking.ranked, &ranking.orphans));
         ranking.orphans
     } else {
         Vec::new()
     };
-    if reconciled != Reconciled::Unchanged && !options.dry_run {
+    let history_repaired = reconciled != Reconciled::Unchanged && !options.dry_run;
+    if history_repaired {
         if let Some(HistoryLoss::Unreadable { bytes, .. }) = &loss {
             let kept = site::keep_unreadable_history(site_dir, bytes)?;
-            eprintln!(
+            report.warn(format!(
                 "warning: the unreadable history was kept as {}",
                 kept.display()
-            );
+            ));
         }
         site::write_history(site_dir, &history)?;
     }
@@ -308,31 +321,25 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         ),
     };
     let previous = live.as_ref().map(|live| &live.manifest);
-    say!(
-        quiet,
+    report.say(format!(
         "Previous release: {}",
         previous.map_or("none (first publish)", |m| m.release.as_str())
-    );
+    ));
 
     let source = scan::locate(&options.pack)?;
-    say!(
-        quiet,
+    report.say(format!(
         "Pack folder: {} ({})",
         source.pack_dir.display(),
         source.layout.describe()
-    );
+    ));
     let scanned = scan::scan(&source)?;
     if scanned.skipped_launcher_state {
-        say!(
-            quiet,
-            "warning: skipped mods/13thPandemic/Launcher (launcher state, never published)"
-        );
+        report.say("warning: skipped mods/13thPandemic/Launcher (launcher state, never published)");
     }
     for path in &scanned.skipped {
-        say!(
-            quiet,
+        report.say(format!(
             "warning: skipped {path} (link, junction or special file)"
-        );
+        ));
     }
     if !scanned.invalid.is_empty() {
         let list: Vec<String> = scanned
@@ -377,8 +384,8 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         );
     }
 
-    say!(quiet, "Hashing {} files...", scanned.files.len());
-    let hashes = scan::hash_files(&scanned.files, quiet)?;
+    report.say(format!("Hashing {} files...", scanned.files.len()));
+    let hashes = scan::hash_files_observed(&scanned.files, quiet, options.observer.clone())?;
     let hashed: Vec<Hashed> = scanned
         .files
         .iter()
@@ -406,11 +413,10 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
             if pack_has_size(&site::pack_path(site_dir, &pack.id), pack.size) {
                 pack_sizes.insert(pack.id.clone(), pack.size);
             } else {
-                say!(
-                    quiet,
+                report.say(format!(
                     "warning: pack {} is missing or damaged; its blobs will be re-stored",
                     pack.id
-                );
+                ));
             }
         }
         for file in &previous.files {
@@ -429,6 +435,10 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         empty_files: hashed.iter().filter(|h| h.size == 0).count(),
         total_bytes: hashed.iter().map(|h| h.size).sum(),
         unlisted_releases: unlisted,
+        pack_dir: source.pack_dir.clone(),
+        layout: Some(source.layout),
+        skipped_launcher_state: scanned.skipped_launcher_state,
+        history_repaired,
         ..PublishSummary::default()
     };
     count_blobs(&hashed, &known, &new_blobs, &mut summary);
@@ -440,18 +450,17 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
                 old.path == new.file.path && old.sha256 == new.sha256 && old.mode == new.mode
             })
     }) && new_blobs.is_empty();
+    summary.unchanged = unchanged;
     if unchanged && !options.force {
-        say!(
-            quiet,
+        report.say(format!(
             "No changes since release {}; nothing published (use --force to publish anyway).",
             summary.previous_release.as_deref().unwrap_or_default()
-        );
+        ));
         return Ok(summary);
     }
     if options.dry_run {
-        say!(
-            quiet,
-            "Dry run: nothing written (existing packs were checked by size only; a real publish also checks their SHA-256)."
+        report.say(
+            "Dry run: nothing written (existing packs were checked by size only; a real publish also checks their SHA-256).",
         );
         return Ok(summary);
     }
@@ -472,16 +481,15 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
         .collect();
     let damaged: Vec<String> = to_check
         .iter()
-        .zip(verify_packs(site_dir, &to_check, quiet))
+        .zip(verify_packs(site_dir, &to_check, &report))
         .filter(|(_, ok)| !ok)
         .map(|(pack, _)| pack.id.clone())
         .collect();
     if !damaged.is_empty() {
         for id in &damaged {
-            say!(
-                quiet,
+            report.say(format!(
                 "warning: pack {id} is damaged (content does not match its id); its blobs will be re-stored"
-            );
+            ));
             pack_sizes.remove(id);
         }
         known.retain(|_, blob| pack_sizes.contains_key(&blob.pack));
@@ -495,18 +503,18 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     }
 
     // Encode new blobs in parallel batches, append in a stable order, write sealed packs.
-    say!(
-        quiet,
+    report.say(format!(
         "Compressing {} new blob(s) ({})...",
         new_blobs.len(),
         human_bytes(summary.new_blob_bytes)
-    );
+    ));
     let progress = Progress::new(
         "compressing",
         new_blobs.len() as u64,
         summary.new_blob_bytes,
         quiet,
-    );
+    )
+    .observed(options.observer.clone());
     progress.run(|| -> Result<()> {
         let mut writer = PackWriter::with_target_size(options.pack_target_bytes);
         for batch in batches(&new_blobs) {
@@ -535,6 +543,7 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     })?;
 
     // Manifest.
+    report.stage(stage::WRITING_MANIFEST);
     let files: Vec<FileEntry> = hashed
         .iter()
         .map(|item| {
@@ -600,6 +609,7 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     }
 
     // Channel last: the atomic replace is the publish.
+    report.stage(stage::SWITCHING_CHANNEL);
     let published_at = fsutil::rfc3339(fsutil::now_secs());
     let mut channel = Channel {
         format: FORMAT,
@@ -618,6 +628,7 @@ pub fn publish(options: &PublishOptions) -> Result<PublishSummary> {
     // From here on the new release is live. Any failure is reported as such, never as a
     // plain failure ("nothing changed for players" would be false). The next publish or
     // prune adds a missing live release back to the history (`site::reconcile_history`).
+    report.stage(stage::BOOKKEEPING);
     let bookkeeping = || -> Result<()> {
         #[cfg(test)]
         if options.fail_after_channel {
@@ -745,17 +756,17 @@ fn pack_is_intact(path: &Path, id: &str, size: u64) -> bool {
 }
 
 /// Checks the given packs in parallel (size, then full SHA-256 against the id).
-fn verify_packs(site_dir: &Path, packs: &[PackRef], quiet: bool) -> Vec<bool> {
+fn verify_packs(site_dir: &Path, packs: &[PackRef], report: &Reporter) -> Vec<bool> {
     let total: u64 = packs.iter().map(|p| p.size).sum();
     if !packs.is_empty() {
-        say!(
-            quiet,
+        report.say(format!(
             "Checking {} reused pack(s) ({})...",
             packs.len(),
             human_bytes(total)
-        );
+        ));
     }
-    let progress = Progress::new("checking packs", packs.len() as u64, total, quiet);
+    let progress = Progress::new("checking packs", packs.len() as u64, total, report.quiet)
+        .observed(report.observer.clone());
     progress.run(|| {
         packs
             .par_iter()
@@ -794,6 +805,7 @@ fn store_pack(
 fn diff_counts(previous: Option<&Manifest>, hashed: &[Hashed], summary: &mut PublishSummary) {
     let Some(previous) = previous else {
         summary.added = hashed.len();
+        summary.added_paths = hashed.iter().map(|h| h.file.path.clone()).collect();
         return;
     };
     let old: BTreeMap<&str, &str> = previous
@@ -804,54 +816,71 @@ fn diff_counts(previous: Option<&Manifest>, hashed: &[Hashed], summary: &mut Pub
     let new: BTreeSet<&str> = hashed.iter().map(|h| h.file.path.as_str()).collect();
     for item in hashed {
         match old.get(item.file.path.as_str()) {
-            None => summary.added += 1,
-            Some(sha) if *sha != item.sha256 => summary.changed += 1,
+            None => summary.added_paths.push(item.file.path.clone()),
+            Some(sha) if *sha != item.sha256 => summary.changed_paths.push(item.file.path.clone()),
             Some(_) => {}
         }
     }
-    summary.removed = old.keys().filter(|path| !new.contains(*path)).count();
+    summary.removed_paths = old
+        .keys()
+        .filter(|path| !new.contains(*path))
+        .map(|path| (*path).to_owned())
+        .collect();
+    summary.added = summary.added_paths.len();
+    summary.changed = summary.changed_paths.len();
+    summary.removed = summary.removed_paths.len();
 }
 
 impl PublishSummary {
-    pub fn print(&self) {
-        println!(
-            "{} {}",
-            if self.published {
-                "Published release"
-            } else {
-                "Release (not published)"
-            },
-            self.release
-        );
-        println!(
-            "  previous release: {}",
-            self.previous_release.as_deref().unwrap_or("none")
-        );
-        println!(
-            "  files: {} ({} seed, {} empty), {}",
-            self.files,
-            self.seed_files,
-            self.empty_files,
-            human_bytes(self.total_bytes)
-        );
-        println!(
-            "  changes: {} added, {} changed, {} removed",
-            self.added, self.changed, self.removed
-        );
-        println!(
-            "  blobs: {} reused, {} new ({})",
-            self.reused_blobs,
-            self.new_blobs,
-            human_bytes(self.new_blob_bytes)
-        );
+    /// The summary lines the CLI prints to stdout.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!(
+                "{} {}",
+                if self.published {
+                    "Published release"
+                } else {
+                    "Release (not published)"
+                },
+                self.release
+            ),
+            format!(
+                "  previous release: {}",
+                self.previous_release.as_deref().unwrap_or("none")
+            ),
+            format!(
+                "  files: {} ({} seed, {} empty), {}",
+                self.files,
+                self.seed_files,
+                self.empty_files,
+                human_bytes(self.total_bytes)
+            ),
+            format!(
+                "  changes: {} added, {} changed, {} removed",
+                self.added, self.changed, self.removed
+            ),
+            format!(
+                "  blobs: {} reused, {} new ({})",
+                self.reused_blobs,
+                self.new_blobs,
+                human_bytes(self.new_blob_bytes)
+            ),
+        ];
         if self.published {
             let packed: u64 = self.new_packs.iter().map(|(_, size)| size).sum();
-            println!(
+            lines.push(format!(
                 "  new packs: {} ({}), manifest {}",
                 self.new_packs.len(),
                 human_bytes(packed),
                 human_bytes(self.manifest_bytes)
-            );
+            ));
+        }
+        lines
+    }
+
+    pub fn print(&self) {
+        for line in self.lines() {
+            println!("{line}");
         }
     }
 }

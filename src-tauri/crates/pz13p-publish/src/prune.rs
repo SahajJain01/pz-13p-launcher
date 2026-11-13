@@ -264,81 +264,131 @@ pub fn prune(
     Ok(summary)
 }
 
+/// Where the CLI prints a report line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
 impl PruneSummary {
-    pub fn print(&self, dry_run: bool) {
+    /// The report the CLI prints (stdout lines and stderr warnings), in order.
+    pub fn report(&self, dry_run: bool) -> Vec<(Stream, String)> {
+        use Stream::{Stderr, Stdout};
+        let mut out = Vec::new();
         let verb = if dry_run { "would delete" } else { "deleted" };
-        println!("Kept releases: {}", self.kept_releases.join(", "));
-        println!(
-            "{verb} {} release(s){}",
-            self.deleted_releases.len(),
-            if self.deleted_releases.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", self.deleted_releases.join(", "))
-            }
-        );
-        if !self.orphan_releases.is_empty() {
-            println!(
-                "  of which never published (left by a failed publish): {}",
-                self.orphan_releases.join(", ")
-            );
-        }
-        println!(
-            "{verb} {} pack(s) ({}), kept {}",
-            self.deleted_packs.len(),
-            crate::fsutil::human_bytes(self.freed_bytes),
-            self.kept_packs
-        );
-        if let Some(reason) = &self.history_incomplete {
-            eprintln!(
-                "warning: the publish history is incomplete ({reason}); no release or pack was {}.",
-                if dry_run {
-                    "considered for deletion"
+        out.push((
+            Stdout,
+            format!("Kept releases: {}", self.kept_releases.join(", ")),
+        ));
+        out.push((
+            Stdout,
+            format!(
+                "{verb} {} release(s){}",
+                self.deleted_releases.len(),
+                if self.deleted_releases.is_empty() {
+                    String::new()
                 } else {
-                    "deleted"
+                    format!(": {}", self.deleted_releases.join(", "))
                 }
-            );
-            eprintln!(
-                "{}",
-                site::incomplete_listing(&self.kept_releases, &self.unlisted_releases)
-            );
-            if self.accept_refused {
-                eprintln!(
-                    "  --accept-history was ignored: the history was found incomplete only in \
-                     this run, so nothing was deleted. {}Check the list above, then re-run: \
-                     prune --keep {} --accept-history",
+            ),
+        ));
+        if !self.orphan_releases.is_empty() {
+            out.push((
+                Stdout,
+                format!(
+                    "  of which never published (left by a failed publish): {}",
+                    self.orphan_releases.join(", ")
+                ),
+            ));
+        }
+        out.push((
+            Stdout,
+            format!(
+                "{verb} {} pack(s) ({}), kept {}",
+                self.deleted_packs.len(),
+                crate::fsutil::human_bytes(self.freed_bytes),
+                self.kept_packs
+            ),
+        ));
+        if let Some(reason) = &self.history_incomplete {
+            out.push((
+                Stderr,
+                format!(
+                    "warning: the publish history is incomplete ({reason}); no release or pack was {}.",
                     if dry_run {
-                        "Run prune once without --dry-run to record this, then check the list. "
+                        "considered for deletion"
                     } else {
-                        "The incomplete mark is now saved. "
-                    },
-                    self.keep
-                );
+                        "deleted"
+                    }
+                ),
+            ));
+            out.push((
+                Stderr,
+                site::incomplete_listing(&self.kept_releases, &self.unlisted_releases),
+            ));
+            if self.accept_refused {
+                out.push((
+                    Stderr,
+                    format!(
+                        "  --accept-history was ignored: the history was found incomplete only in \
+                         this run, so nothing was deleted. {}Check the list above, then re-run: \
+                         prune --keep {} --accept-history",
+                        if dry_run {
+                            "Run prune once without --dry-run to record this, then check the list. "
+                        } else {
+                            "The incomplete mark is now saved. "
+                        },
+                        self.keep
+                    ),
+                ));
             } else {
-                eprintln!(
-                    "  If none of them is a real release players may still need (or after \
-                     restoring history.json from a backup), run: prune --keep {} --accept-history",
-                    self.keep
-                );
+                out.push((
+                    Stderr,
+                    format!(
+                        "  If none of them is a real release players may still need (or after \
+                         restoring history.json from a backup), run: prune --keep {} --accept-history",
+                        self.keep
+                    ),
+                ));
             }
         }
         if self.accepted_history {
-            println!(
-                "{} the publish history as complete; releases not in it were treated as never published",
-                if dry_run { "would accept" } else { "accepted" }
-            );
+            out.push((
+                Stdout,
+                format!(
+                    "{} the publish history as complete; releases not in it were treated as never published",
+                    if dry_run { "would accept" } else { "accepted" }
+                ),
+            ));
         }
         if !self.deleted_temp_files.is_empty() {
-            println!(
-                "{verb} {} leftover temp file(s)",
-                self.deleted_temp_files.len()
-            );
+            out.push((
+                Stdout,
+                format!(
+                    "{verb} {} leftover temp file(s)",
+                    self.deleted_temp_files.len()
+                ),
+            ));
         }
         for (path, error) in &self.failed {
-            eprintln!(
-                "warning: could not delete {} ({error}); it is probably in use, the next prune removes it",
-                path.display()
-            );
+            out.push((
+                Stderr,
+                format!(
+                    "warning: could not delete {} ({error}); it is probably in use, the next prune removes it",
+                    path.display()
+                ),
+            ));
+        }
+        out
+    }
+
+    pub fn print(&self, dry_run: bool) {
+        for (stream, line) in self.report(dry_run) {
+            match stream {
+                Stream::Stdout => println!("{line}"),
+                Stream::Stderr => eprintln!("{line}"),
+            }
         }
     }
 }

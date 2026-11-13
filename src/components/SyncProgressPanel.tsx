@@ -16,7 +16,8 @@ const PHASE_LABELS: Record<SyncPhase, string> = {
   downloading: "Downloading",
   installing: "Installing files",
   done: "Finishing",
-  import: "Copying from the Steam Workshop copy",
+  // Emitted by the native import_workshop command, which the launcher UI no longer runs.
+  import: "Copying files",
 };
 
 export function formatBytes(bytes: number): string {

@@ -1118,12 +1118,9 @@ describe("App", () => {
     expect(logText()).not.toContain("Waiting for Project Zomboid to exit");
   });
 
-  // ---- Self-hosted pack (v0.5.0): install, import, update, progress, offline, verify ----
+  // ---- Self-hosted pack (v0.5.0): install, update, progress, offline, verify ----
 
   const NATIVE_CANCELLED = nativeError("E_CANCELLED", "Operation cancelled; no files were changed");
-  const OPTIMIZATION_APPLIED_TEXT = "The Steam Workshop copy still has optimizations applied to the game folder. Restore the original game files from the Workshop copy first, then import again.";
-  const OPTIMIZATION_APPLIED = nativeError("E_WORKSHOP_OPTIMIZED", OPTIMIZATION_APPLIED_TEXT);
-  const IMPORT_CANCELLED = nativeError("E_CANCELLED", "Import cancelled. Files copied so far stay in the install folder and are reused by the next import or install.");
   const openMock = open as unknown as Mock;
 
   function callsOf(command: string): unknown[][] {
@@ -1186,7 +1183,7 @@ describe("App", () => {
     await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
     expect(screen.getByRole("textbox", { name: "Install folder" })).toHaveValue(DEFAULT_ROOT);
     expect(screen.getByText("Download size: about 2.43 GB")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Import from Steam Workshop copy" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Import/i })).not.toBeInTheDocument();
     expect(callsOf("get_install_state")).toStrictEqual([["get_install_state"]]);
     expect(callsOf("check_pack_update")).toStrictEqual([["check_pack_update"]]);
     // No install root yet: no per-root preference or optimization reads.
@@ -1321,130 +1318,159 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "Play" })).not.toBeInTheDocument();
   });
 
-  it.each([
-    ["with the new skippedLinks field", { copiedFiles: 6, copiedBytes: 3_000_000, skippedLinks: 2 }, true],
-    ["without skippedLinks (Task 4 shape)", { copiedFiles: 6, copiedBytes: 3_000_000 }, false],
-    ["with skippedLinks: 0", { copiedFiles: 6, copiedBytes: 3_000_000, skippedLinks: 0 }, false],
-  ] as const)("first run with a Workshop copy imports then syncs %s", async (_label, imported, skippedLogged) => {
-    const importProgress = () => emitProgress({ phase: "import", doneBytes: 1_500_000, totalBytes: 3_000_000, doneFiles: 3, totalFiles: 6 });
+  // The launcher no longer imports the Steam Workshop copy (owner decision): every player installs.
+  const RESTORE_LEGACY = "Restore original game files on the old Workshop copy";
+
+  it("first run with an old Workshop copy: no Import control or Workshop wording; Install uses exact IPC", async () => {
+    mockPack({ state: { ...firstRunState, legacyWorkshopPath: LEGACY } });
+    render(<App />);
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
+    const main = within(screen.getByRole("region", { name: "PZ 13th Pandemic" }));
+    expect(main.getByText("Choose where to install the modpack, then click Install.")).toBeInTheDocument();
+    expect(main.getByRole("textbox", { name: "Install folder" })).toHaveValue(DEFAULT_ROOT);
+    expect(main.getByText("Download size: about 2.43 GB")).toBeInTheDocument();
+    // Exactly the first-run controls: Install, Change folder, Refresh (no Import, no restore).
+    expect(main.getAllByRole("button").map(button => button.textContent)).toStrictEqual(["Install", "Change folder", "Refresh"]);
+    expect(main.queryByRole("button", { name: /Import/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "PZ 13th Pandemic" }).textContent).not.toMatch(/Workshop|Import|unsubscrib/i);
+    expect(screen.queryByText(LEGACY)).not.toBeInTheDocument();
+    // The old copy is probed for its optimization status only.
+    expect(callsOf("get_optimization_status")).toStrictEqual([["get_optimization_status", { workshopPath: LEGACY }]]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+    expect(callsOf("choose_install_root")).toStrictEqual([["choose_install_root", { path: DEFAULT_ROOT }]]);
+    expect(callsOf("sync_pack")).toStrictEqual([["sync_pack"]]);
+    expect(callsOf("import_workshop")).toHaveLength(0);
+    for (const [command, payload] of invokeMock.mock.calls) {
+      if (command === "get_optimization_status") continue;
+      expect(payload).not.toStrictEqual(expect.objectContaining({ workshopPath: LEGACY }));
+    }
+    expect(screen.getByRole("region", { name: "PZ 13th Pandemic" }).textContent).not.toMatch(/Workshop|Import|unsubscrib/i);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // A clean old copy: Settings offers no restore either.
+    await openSettings();
+    expect(screen.queryByRole("button", { name: RESTORE_LEGACY })).not.toBeInTheDocument();
+    expect(screen.queryByText(LEGACY)).not.toBeInTheDocument();
+  });
+
+  it("first run with an optimized old Workshop copy: the restore is offered in Settings only, never in the first-run panel; the main panel shows only the notice", async () => {
+    let legacyApplied = true;
     mockPack({
       state: { ...firstRunState, legacyWorkshopPath: LEGACY },
       overrides: {
-        import_workshop: () => { importProgress(); return Promise.resolve(imported); },
+        get_optimization_status: payload => (payload as { workshopPath: string }).workshopPath === LEGACY
+          ? Promise.resolve({ ...optimizationStatus, state: legacyApplied ? "applied" : "not_applied", files: legacyApplied ? 7 : 0 })
+          : undefined,
+        restore_optimizations: () => { legacyApplied = false; return Promise.resolve({ restored: true, files: 7 }); },
       },
     });
     render(<App />);
-    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    expect(screen.getByText(/You can unsubscribe from the\s+Workshop item in Steam|Afterwards you can unsubscribe/)).toBeInTheDocument();
-    expect(screen.getByText(LEGACY)).toBeInTheDocument();
-    await waitFor(() => expectActionable(importButton));
-    fireEvent.click(importButton);
-    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
-    expect(callsOf("choose_install_root")).toStrictEqual([["choose_install_root", { path: DEFAULT_ROOT }]]);
-    expect(callsOf("import_workshop")).toStrictEqual([["import_workshop"]]);
-    expect(callsOf("sync_pack")).toStrictEqual([["sync_pack"]]);
-    const commands = invokeMock.mock.calls.map(([command]) => command as string);
-    expect(commands.indexOf("choose_install_root")).toBeLessThan(commands.indexOf("import_workshop"));
-    expect(commands.indexOf("import_workshop")).toBeLessThan(commands.indexOf("sync_pack"));
-    // The Workshop copy is never the target of a maintenance or preference command.
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
+    const main = within(screen.getByRole("region", { name: "PZ 13th Pandemic" }));
+    expect(main.queryByRole("button", { name: RESTORE_LEGACY })).not.toBeInTheDocument();
+    expect(main.queryByRole("button", { name: /Import/i })).not.toBeInTheDocument();
+    // The first-run panel itself has no Workshop wording; the only Workshop text in the main
+    // panel is the legacy notice (owner exception), a status rather than an alert.
+    expect(document.querySelector(".first-run")?.textContent).not.toMatch(/Workshop|Import/i);
+    expect(main.getByRole("status")).toHaveTextContent(LEGACY_NOTICE);
+    expect(main.getAllByRole("button").map(button => button.textContent)).toStrictEqual(["Open Settings", "Install", "Change folder", "Refresh"]);
+    expect(screen.queryByText(LEGACY)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Show Settings & Console"));
+    const settings = within(screen.getByRole("complementary"));
+    const restore = settings.getByRole("button", { name: RESTORE_LEGACY });
+    expect(settings.getByText(LEGACY)).toBeInTheDocument();
+    // Its Delete actions target only the install folder (M-8).
+    for (const button of settings.getAllByRole("button", { name: /Delete/ })) expect(button.textContent).not.toMatch(/Workshop/);
+    await waitFor(() => expectActionable(restore));
+    fireEvent.click(restore);
+    await waitFor(() => expect(screen.queryByRole("button", { name: RESTORE_LEGACY })).not.toBeInTheDocument());
+    expect(callsOf("restore_optimizations")).toStrictEqual([["restore_optimizations", { workshopPath: LEGACY }]]);
+    // Restore only: no import, no install, no other command on the old copy.
+    expect(callsOf("import_workshop")).toHaveLength(0);
+    expect(callsOf("choose_install_root")).toHaveLength(0);
+    expect(callsOf("sync_pack")).toHaveLength(0);
     for (const [command, payload] of invokeMock.mock.calls) {
       if (command === "restore_optimizations" || command === "get_optimization_status") continue;
       expect(payload).not.toStrictEqual(expect.objectContaining({ workshopPath: LEGACY }));
     }
-    fireEvent.click(screen.getByTitle("Show Settings & Console"));
-    expect(logText()).toContain("Imported 6 files (3.0 MB) from the Steam Workshop copy.");
-    // FR-12: the unsubscribe advice warns what unsubscribing deletes; shown on screen and logged.
-    const warning = "You can then unsubscribe from the Steam Workshop item, but unsubscribing deletes the Workshop copy, including its saves (they were copied into the install folder) and anything you play there after this import.";
-    if (skippedLogged) {
-      expect(logText()).toContain("Skipped 2 linked files or folders");
-      // The count comes before the unsubscribe advice, in the same line.
-      const advice = "The modpack now runs from the install folder. 2 linked files or folders in the Workshop copy were not copied: copy anything you still need from them first. " + warning;
-      expect(logText()).toContain(advice);
-      expect(within(screen.getByRole("region", { name: "PZ 13th Pandemic" })).getByText(advice)).toBeInTheDocument();
-    } else {
-      const advice = "The modpack now runs from the install folder. " + warning;
-      expect(logText()).toContain(advice);
-      expect(within(screen.getByRole("region", { name: "PZ 13th Pandemic" })).getByText(advice)).toBeInTheDocument();
-      expect(logText()).not.toContain("Skipped");
-      expect(logText()).not.toContain("were not copied");
+    expect(logText()).toContain("Restored the original game files from the old Steam Workshop copy (7 files).");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // The restore is done: the main-panel notice is gone.
+    expect(screen.queryByText(LEGACY_NOTICE)).not.toBeInTheDocument();
+  });
+
+  const LEGACY_NOTICE = "Your old Workshop copy still has optimizations applied to the game. Restore them in Settings > Optimization before unsubscribing from the Workshop item.";
+
+  it("legacy notice: shown for an applied or changed (pending) old copy, opens Settings with focus inside, gone after the restore", async () => {
+    for (const legacyState of ["applied", "source_changed", "destination_changed"] as const) {
+      let legacyApplied = true;
+      mockPack({
+        state: { ...installedState, legacyWorkshopPath: LEGACY },
+        update: upToDate,
+        overrides: {
+          get_optimization_status: payload => Promise.resolve((payload as { workshopPath: string }).workshopPath === LEGACY
+            ? { ...optimizationStatus, state: legacyApplied ? legacyState : "not_applied", files: legacyApplied ? 7 : 0 }
+            : { ...optimizationStatus, state: "not_applied", files: 0 }),
+          restore_optimizations: () => { legacyApplied = false; return Promise.resolve({ restored: true, files: 7 }); },
+        },
+      });
+      const { unmount } = render(<App />);
+      await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+      const main = within(screen.getByRole("region", { name: "PZ 13th Pandemic" }));
+      const notice = await main.findByRole("status");
+      expect(notice).toHaveTextContent(LEGACY_NOTICE);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      const open = within(notice).getByRole("button", { name: "Open Settings" });
+      open.focus();
+      fireEvent.click(open);
+      const settings = within(screen.getByRole("complementary"));
+      await waitFor(() => expect(document.activeElement).toBe(settings.getByRole("button", { name: /Close/ })));
+      const restore = settings.getByRole("button", { name: RESTORE_LEGACY });
+      await waitFor(() => expectActionable(restore));
+      fireEvent.click(restore);
+      await waitFor(() => expect(screen.queryByText(LEGACY_NOTICE)).not.toBeInTheDocument());
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      unmount();
+      invokeMock.mockReset();
     }
   });
 
-  it("shows import progress with the import phase", async () => {
-    const importing = deferred<unknown>();
-    mockPack({ state: { ...firstRunState, legacyWorkshopPath: LEGACY }, overrides: { import_workshop: () => importing.promise } });
-    render(<App />);
-    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expectActionable(importButton));
-    fireEvent.click(importButton);
-    const bar = await screen.findByRole("progressbar", { name: "Importing the modpack" });
-    emitProgress({ phase: "import", doneBytes: 750_000, totalBytes: 3_000_000, doneFiles: 1, totalFiles: 6 });
-    expect(bar).toHaveAttribute("aria-valuenow", "25");
-    expect(screen.getByText("Copying from the Steam Workshop copy · 750 KB of 3.0 MB · 1 of 6 files")).toBeInTheDocument();
-    await act(async () => importing.reject(IMPORT_CANCELLED));
-    await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  });
-
-  it("a refused import offers the restore on the old Workshop copy, then imports again", async () => {
-    let applied = true;
-    mockPack({
-      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
-      overrides: {
-        import_workshop: () => applied ? Promise.reject(OPTIMIZATION_APPLIED) : Promise.resolve({ copiedFiles: 6, copiedBytes: 3_000_000, skippedLinks: 0 }),
-        restore_optimizations: () => { applied = false; return Promise.resolve({ restored: true, files: 7 }); },
-      },
-    });
-    render(<App />);
-    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expectActionable(importButton));
-    expect(screen.queryByRole("button", { name: "Restore original game files on the old Workshop copy" })).not.toBeInTheDocument();
-    fireEvent.click(importButton);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Import failed: " + OPTIMIZATION_APPLIED_TEXT);
-    expect(screen.getByRole("alert").textContent).not.toContain("[E_");
-    expect(callsOf("sync_pack")).toHaveLength(0);
-    const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
-    await waitFor(() => expectActionable(restore));
-    // The root was stored by the first attempt. Settings offers the same restore-only action
-    // for the old copy; its Delete actions target only the install folder (M-8).
-    fireEvent.click(screen.getByTitle("Show Settings & Console"));
-    const settings = within(await screen.findByRole("complementary"));
-    expect(settings.getByRole("button", { name: "Restore original game files on the old Workshop copy" })).toBeInTheDocument();
-    expect(settings.getByText(LEGACY)).toBeInTheDocument();
-    for (const button of settings.getAllByRole("button", { name: /Delete/ })) expect(button.textContent).not.toMatch(/Workshop/);
-    fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
-    await waitFor(() => expect(screen.queryByRole("complementary")).not.toBeInTheDocument());
-    fireEvent.click(restore);
+  it("legacy notice: absent for a clean old copy and with no old copy", async () => {
+    mockPack({ state: { ...installedState, legacyWorkshopPath: LEGACY }, update: upToDate });
+    const { unmount } = render(<App />);
     await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
-    expect(callsOf("restore_optimizations")).toStrictEqual([["restore_optimizations", { workshopPath: LEGACY }]]);
-    expect(callsOf("import_workshop")).toHaveLength(2);
-    expect(callsOf("choose_install_root")).toHaveLength(1);
-    expect(callsOf("sync_pack")).toStrictEqual([["sync_pack"]]);
-    expect(callsOf("delete_data")).toHaveLength(0);
-    expect(callsOf("delete_everything")).toHaveLength(0);
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(callsOf("get_optimization_status")).toContainEqual(["get_optimization_status", { workshopPath: LEGACY }]);
+    expect(screen.queryByText(LEGACY_NOTICE)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Settings" })).not.toBeInTheDocument();
+    unmount();
+    mockPack({ state: installedState, update: upToDate });
+    render(<App />);
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
+    expect(screen.queryByText(LEGACY_NOTICE)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Settings" })).not.toBeInTheDocument();
   });
 
-  it("a cancelled restore on the old Workshop copy is logged and does not import again", async () => {
+  it("a cancelled restore on the old Workshop copy is logged and keeps the restore offered", async () => {
     mockPack({
-      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
+      state: { ...installedState, legacyWorkshopPath: LEGACY },
+      update: upToDate,
       overrides: {
-        import_workshop: () => Promise.reject(OPTIMIZATION_APPLIED),
+        get_optimization_status: payload => (payload as { workshopPath: string }).workshopPath === LEGACY
+          ? Promise.resolve({ ...optimizationStatus, state: "applied", files: 7 })
+          : undefined,
         restore_optimizations: () => Promise.reject(NATIVE_CANCELLED),
       },
     });
     render(<App />);
-    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expectActionable(importButton));
-    fireEvent.click(importButton);
-    const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
+    await openSettings();
+    const restore = screen.getByRole("button", { name: RESTORE_LEGACY });
     await waitFor(() => expectActionable(restore));
     fireEvent.click(restore);
-    await waitFor(() => expect(callsOf("restore_optimizations")).toHaveLength(1));
-    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" })));
-    expect(callsOf("import_workshop")).toHaveLength(1);
+    await waitFor(() => expect(callsOf("restore_optimizations")).toStrictEqual([["restore_optimizations", { workshopPath: LEGACY }]]));
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: RESTORE_LEGACY })));
+    expect(callsOf("import_workshop")).toHaveLength(0);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTitle("Show Settings & Console"));
     expect(logText()).toContain("Restore original game files cancelled; no files were changed.");
   });
 
@@ -1459,7 +1485,7 @@ describe("App", () => {
     const main = screen.getByRole("button", { name: "Checking..." });
     expect(main).toHaveAttribute("aria-busy", "true");
     expect(screen.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Import from Steam Workshop copy" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Import/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: "Install folder" })).not.toBeInTheDocument();
     expect(screen.queryByText(/not installed/i)).not.toBeInTheDocument();
     await act(async () => check.resolve(upToDate));
@@ -1551,19 +1577,17 @@ describe("App", () => {
     await waitFor(() => expectActionable(screen.getByRole("button", { name: "Play" })));
   });
 
-  it("I-2: focus moves to the main button when Import unmounts and when Cancel unmounts", async () => {
+  it("I-2: focus moves to the main button when the first-run panel unmounts and when Cancel unmounts", async () => {
     const sync = deferred<unknown>();
-    mockPack({
-      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
-      overrides: { import_workshop: () => Promise.resolve({ copiedFiles: 1, copiedBytes: 10, skippedLinks: 0 }), sync_pack: () => sync.promise },
-    });
+    mockPack({ overrides: { sync_pack: () => sync.promise } });
     render(<App />);
-    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expectActionable(importButton));
-    importButton.focus();
-    fireEvent.click(importButton);
+    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
+    const change = screen.getByRole("button", { name: "Change folder" });
+    expectActionable(change);
+    change.focus();
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
     const cancel = await screen.findByRole("button", { name: "Cancel" });
-    expect(importButton).not.toBeInTheDocument();
+    expect(change).not.toBeInTheDocument();
     const main = screen.getByRole("button", { name: "Updating..." });
     await waitFor(() => expect(main).toHaveFocus());
     cancel.focus();
@@ -1572,84 +1596,6 @@ describe("App", () => {
     await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
     expect(cancel).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toHaveFocus());
-  });
-
-  it("I-2: focus moves to the main button when the restore button unmounts as the import starts", async () => {
-    let applied = true;
-    const importing = deferred<unknown>();
-    mockPack({
-      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
-      overrides: {
-        import_workshop: () => applied ? Promise.reject(OPTIMIZATION_APPLIED) : importing.promise,
-        restore_optimizations: () => { applied = false; return Promise.resolve({ restored: true, files: 7 }); },
-      },
-    });
-    render(<App />);
-    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expectActionable(importButton));
-    fireEvent.click(importButton);
-    const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
-    await waitFor(() => expectActionable(restore));
-    restore.focus();
-    fireEvent.click(restore);
-    await screen.findByRole("progressbar", { name: "Importing the modpack" });
-    expect(restore).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Updating..." })).toHaveFocus());
-    await act(async () => importing.reject(IMPORT_CANCELLED));
-  });
-
-  it("N-5: focus reaches the main button after restore then import when the restored copy reports clean", async () => {
-    let applied = true;
-    const importing = deferred<unknown>();
-    mockPack({
-      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
-      overrides: {
-        import_workshop: () => applied ? Promise.reject(OPTIMIZATION_APPLIED) : importing.promise,
-        restore_optimizations: () => { applied = false; return Promise.resolve({ restored: true, files: 7 }); },
-        // Production behaviour: after the restore the old copy reports not_applied, so the
-        // restore button unmounts before the import starts.
-        get_optimization_status: payload => (payload as { workshopPath: string }).workshopPath === LEGACY
-          ? Promise.resolve({ ...optimizationStatus, state: applied ? "applied" : "not_applied", files: applied ? 7 : 0 })
-          : undefined,
-      },
-    });
-    render(<App />);
-    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expectActionable(importButton));
-    fireEvent.click(importButton);
-    const restore = await screen.findByRole("button", { name: "Restore original game files on the old Workshop copy" });
-    await waitFor(() => expectActionable(restore));
-    restore.focus();
-    fireEvent.click(restore);
-    await screen.findByRole("progressbar", { name: "Importing the modpack" });
-    expect(restore).not.toBeInTheDocument();
-    expect(callsOf("get_optimization_status")).toContainEqual(["get_optimization_status", { workshopPath: LEGACY }]);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Updating..." })).toHaveFocus());
-    await act(async () => importing.reject(IMPORT_CANCELLED));
-  });
-
-  it("I-3: a Cancel that lands while the import finishes never starts sync_pack and always resets Cancelling", async () => {
-    const importing = deferred<unknown>();
-    mockPack({
-      state: { ...firstRunState, legacyWorkshopPath: LEGACY },
-      overrides: { import_workshop: () => importing.promise, cancel_sync: () => Promise.resolve(undefined) },
-    });
-    render(<App />);
-    const importButton = await screen.findByRole("button", { name: "Import from Steam Workshop copy" });
-    await waitFor(() => expectActionable(importButton));
-    fireEvent.click(importButton);
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
-    expect(callsOf("cancel_sync")).toStrictEqual([["cancel_sync"]]);
-    // Native finished the copy before it reached a cancel check.
-    await act(async () => importing.resolve({ copiedFiles: 6, copiedBytes: 3_000_000, skippedLinks: 0 }));
-    await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
-    await waitFor(() => expectActionable(screen.getByRole("button", { name: "Install" })));
-    expect(callsOf("sync_pack")).toHaveLength(0);
-    expect(screen.queryByRole("button", { name: "Cancelling…" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTitle("Show Settings & Console"));
-    expect(logText()).toContain("Import cancelled. Files copied so far stay in the install folder");
-    expect(logText()).not.toContain("Import failed");
   });
 
   it("I-4: Settings offers the restore on the old Workshop copy whenever its status is applied", async () => {
@@ -1668,7 +1614,7 @@ describe("App", () => {
     await openSettings();
     expect(callsOf("get_optimization_status")).toContainEqual(["get_optimization_status", { workshopPath: LEGACY }]);
     const restore = screen.getByRole("button", { name: "Restore original game files on the old Workshop copy" });
-    expect(screen.getByText(/still has optimizations applied/)).toBeInTheDocument();
+    expect(within(screen.getByRole("complementary")).getByText(/still has optimizations applied/)).toBeInTheDocument();
     fireEvent.click(restore);
     await waitFor(() => expect(screen.queryByRole("button", { name: "Restore original game files on the old Workshop copy" })).not.toBeInTheDocument());
     expect(callsOf("restore_optimizations")).toStrictEqual([["restore_optimizations", { workshopPath: LEGACY }]]);

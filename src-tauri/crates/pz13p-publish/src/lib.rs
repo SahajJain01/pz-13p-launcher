@@ -8,6 +8,7 @@ pub mod config;
 pub mod fsutil;
 pub mod keygen;
 pub mod launcher;
+pub mod observe;
 pub mod prune;
 pub mod publish;
 pub mod scan;

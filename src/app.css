@@ -195,6 +195,18 @@ summary:focus-visible {
   color: var(--color-text-muted);
 }
 
+.legacy-notice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+  margin: var(--space-0) var(--space-0) var(--space-6);
+}
+
+.legacy-notice .main-warning {
+  margin-bottom: var(--space-3);
+}
+
 .sync-progress {
   display: grid;
   width: 100%;
@@ -266,26 +278,6 @@ summary:focus-visible {
   width: 100%;
   gap: var(--space-7);
   margin-bottom: var(--space-6);
-}
-
-.first-run__import {
-  padding: var(--space-6);
-  border: var(--border-thin) solid var(--color-surface-raised);
-  border-radius: var(--radius-section);
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
-  line-height: var(--line-height-body);
-}
-
-.first-run__import h2 {
-  margin: var(--space-0) var(--space-0) var(--space-4);
-  color: var(--color-text);
-  font-size: var(--text-md);
-}
-
-.first-run__import p {
-  margin: var(--space-0) var(--space-0) var(--space-4);
-  overflow-wrap: anywhere;
 }
 
 .release-list {

@@ -1,0 +1,180 @@
+/* Distributor layout on top of the launcher's shared tokens and controls (../../src/app.css). */
+
+#root {
+  height: 100%;
+}
+
+.distributor {
+  height: 100%;
+  overflow: auto;
+  padding: var(--space-10) var(--space-12) var(--space-14);
+  background: radial-gradient(ellipse at 60% 0%, var(--color-surface) 60%, var(--color-canvas) 100%);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+.distributor > * {
+  max-width: 920px;
+  margin-inline: auto;
+}
+
+.distributor::-webkit-scrollbar {
+  width: var(--scrollbar-width);
+  background: var(--scrollbar-track);
+}
+
+.distributor::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-utility);
+  background: var(--scrollbar-thumb);
+}
+
+.distributor__header {
+  margin-bottom: var(--space-7);
+  text-align: center;
+}
+
+.distributor__header .setting-hint {
+  margin: var(--space-0);
+}
+
+.distributor h2 {
+  margin: var(--space-0);
+  color: var(--color-accent);
+  font-size: var(--text-lg);
+}
+
+.distributor h3 {
+  margin: var(--space-0) var(--space-0) var(--space-4);
+  font-size: var(--text-md);
+}
+
+.distributor h3:focus-visible {
+  outline: var(--border-panel) solid var(--color-focus);
+  outline-offset: var(--space-1);
+}
+
+.distributor__alert,
+.distributor__left {
+  text-align: start;
+  white-space: pre-wrap;
+}
+
+.distributor .settings-section {
+  margin-bottom: var(--space-7);
+}
+
+.distributor .settings-actions {
+  margin-top: var(--space-4);
+}
+
+.distributor .release-list dd {
+  overflow-wrap: anywhere;
+  text-align: end;
+}
+
+.distributor .path-row input {
+  font-size: var(--text-sm);
+}
+
+.setting-state {
+  margin: var(--space-2) var(--space-0) var(--space-0);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.setting-state--problem {
+  color: var(--color-warning);
+}
+
+.distributor__result {
+  margin-top: var(--space-7);
+  padding: var(--space-6);
+  border: var(--border-thin) solid var(--color-border);
+  border-radius: var(--radius-section);
+  background: var(--color-surface-raised);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-body);
+}
+
+.distributor__result p {
+  margin: var(--space-0) var(--space-0) var(--space-4);
+  overflow-wrap: anywhere;
+}
+
+.distributor__result--ok {
+  border-color: var(--color-accent);
+}
+
+.distributor__result--warning {
+  border-color: var(--color-warning);
+}
+
+.distributor__result--warning h3 {
+  color: var(--color-warning);
+}
+
+.distributor__result--failed {
+  border-color: var(--color-danger);
+}
+
+.distributor__result--failed h3 {
+  color: var(--color-danger);
+}
+
+.distributor__report {
+  height: auto;
+  max-height: 240px;
+}
+
+.distributor .sync-progress {
+  margin-top: var(--space-7);
+}
+
+.path-details {
+  margin-top: var(--space-4);
+}
+
+.path-details summary {
+  cursor: pointer;
+  font-weight: var(--weight-label);
+}
+
+.path-details__list {
+  max-height: 260px;
+  margin: var(--space-4) var(--space-0) var(--space-0);
+  padding: var(--space-4) var(--space-4) var(--space-4) var(--space-10);
+  overflow: auto;
+  border-radius: var(--radius-compact);
+  background: var(--color-canvas);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.distributor__keep {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.distributor__keep input {
+  width: 72px;
+  min-height: var(--control-compact-height);
+  padding: var(--space-2) var(--space-4);
+  border: var(--border-thin) solid var(--color-border);
+  border-radius: var(--radius-field);
+  background: var(--color-canvas);
+  color: var(--color-text-strong);
+}
+
+.distributor details.console > summary {
+  cursor: pointer;
+  font-weight: var(--weight-label);
+}
+
+.distributor details.console .console__log {
+  margin-top: var(--space-4);
+}

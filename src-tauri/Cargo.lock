@@ -3039,6 +3039,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pz13p-distributor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "pack-core",
+ "pz13p-publish",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tempfile",
+ "toml_edit 0.20.2",
+]
+
+[[package]]
 name = "pz13p-publish"
 version = "0.1.0"
 dependencies = [
