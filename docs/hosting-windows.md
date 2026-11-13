@@ -242,6 +242,9 @@ To move servers, copy `C:\pz13p` to the new machine (copy `keys\` with a normal 
 the DNS record at the new address, and run `pz13p-publish.exe verify` once the copy is done.
 Keep `keys\` outside `site\` on the new machine too.
 
+The actual setup of the current server and a step-by-step move procedure with copy-paste
+PowerShell commands are in [server-runbook.md](server-runbook.md).
+
 ## Building the publisher (developer)
 
 From the repository on Linux (needs `cargo-xwin` and llvm-21, as for the launcher's Windows

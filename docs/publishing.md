@@ -7,7 +7,9 @@ safe, how to change the pack key, and what to do when something is lost.
 
 The one-time server setup (folders, DNS, firewall, Caddy, running Caddy as a Windows service)
 and the list of error messages with their fixes are in [hosting-windows.md](hosting-windows.md).
-Do the setup first. This guide assumes the same folder layout:
+Do the setup first. How the current server is actually set up, what to back up and how to move
+it to another PC: [server-runbook.md](server-runbook.md). This guide assumes the same folder
+layout:
 
 ```text
 C:\pz13p\caddy\       caddy.exe, the Caddyfile and data\ (Caddy's certificates)
