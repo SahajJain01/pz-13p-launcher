@@ -165,6 +165,56 @@ pub(crate) fn build_launch_args_with_agent(
     arguments
 }
 
+pub(crate) fn launch_command(steam_root: &str, args: &[String]) -> Result<Command, String> {
+    let mut steam = Command::new(Path::new(steam_root).join("steam.exe"));
+    steam.args(args);
+    // Let Steam resolve missing or ambiguous installs rather than executing a stale script.
+    let mut installs = discovery::parse_libraryfolders(steam_root)
+        .into_iter()
+        .map(|apps| apps.components().collect::<std::path::PathBuf>())
+        .filter(|apps| apps.is_absolute() && apps.join("appmanifest_108600.acf").is_file());
+    let Some(apps) = installs.next() else {
+        return Ok(steam);
+    };
+    if installs.any(|other| !identities_match(&apps.to_string_lossy(), &other.to_string_lossy())) {
+        return Ok(steam);
+    }
+    #[cfg(windows)]
+    if !matches!(apps.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return Ok(steam);
+    }
+    let game = apps.join("common").join("ProjectZomboid");
+    let exe = game.join("ProjectZomboid64.exe");
+    let wrapper = game.join("pzopt-launch.cmd");
+    if !exe.is_file() || !wrapper.is_file() {
+        return Ok(steam);
+    }
+    canonical_directory(&game).map_err(|error| error.to_string())?;
+    for file in [&exe, &wrapper] {
+        ensure_existing_components_safe(&game, file).map_err(|error| error.to_string())?;
+    }
+    // The batch wrapper forwards %*. Reject shell syntax even for paths without spaces.
+    let game_args = &args[2..]; // Replace Steam's -applaunch <id> with the expanded %command%.
+    if game.to_string_lossy().contains([',', ';', '='])
+        || std::iter::once(game.to_string_lossy().as_ref())
+            .chain(game_args.iter().map(String::as_str))
+            .any(|arg| arg.contains(['&', '|', '<', '>', '^', '%', '!', '"', '\r', '\n']))
+    {
+        return Err("Unsupported command characters in PZ Optimization paths".to_owned());
+    }
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut command = Command::new(Path::new(&windows).join("System32").join("conhost.exe"));
+    command
+        .current_dir(&game)
+        .env("SteamAppId", discovery::APPID)
+        .arg("--headless")
+        .arg(wrapper)
+        .arg(exe)
+        .args(game_args);
+    Ok(command)
+}
+
 pub(crate) fn play(
     app_handle: tauri::AppHandle,
     appid: &str,
@@ -192,8 +242,13 @@ pub(crate) fn play(
     let config = crate::settings::config_root(&app_handle).map_err(|error| error.to_string())?;
     let preferences =
         crate::settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
+    let args = build_launch_args_with_agent(appid, &workshop, preferences.use_agent);
+    let mut command = launch_command(&steam_root, &args)?;
     if optimization::has_pending_state_locked(&maintenance).map_err(|error| error.to_string())? {
-        let destination = discovery::pz_install_dir(&steam_root)
+        let destination = command
+            .get_current_dir()
+            .map(Path::to_owned)
+            .or_else(|| discovery::pz_install_dir(&steam_root))
             .ok_or_else(|| "Could not locate ProjectZomboid install directory".to_owned())?;
         optimization::recover_pending_at_root_locked(&maintenance, &destination)
             .map_err(|error| error.to_string())?;
@@ -211,17 +266,14 @@ pub(crate) fn play(
         .any(|process| process.name().eq_ignore_ascii_case("steam.exe"));
     let baseline = pz_process_identities(&system);
     if !steam_running {
-        let _ = Command::new(&steam_exe).spawn();
+        Command::new(&steam_exe)
+            .spawn()
+            .map_err(|error| format!("Failed to start Steam: {error}"))?;
         thread::sleep(Duration::from_secs(3));
     }
 
     let cachedir_windows = cachedir.to_string_lossy().replace('/', "\\");
-    Command::new(&steam_exe)
-        .args(build_launch_args_with_agent(
-            appid,
-            &workshop,
-            preferences.use_agent,
-        ))
+    command
         .spawn()
         .map_err(|error| format!("Failed to launch Steam/PZ: {error}"))?;
 
