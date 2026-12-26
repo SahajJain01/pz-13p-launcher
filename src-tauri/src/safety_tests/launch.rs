@@ -31,6 +31,68 @@ fn launch_arguments_preserve_required_order_without_agent() {
 }
 
 #[test]
+fn pzopt_play_wraps_only_the_game_and_keeps_one_cachedir() {
+    let temp = TempDir::new().unwrap();
+    let steam = temp.path().join("Steam");
+    let library = temp.path().join("Other Games");
+    let apps = library.join("steamapps");
+    let game = apps.join("common").join("ProjectZomboid");
+    fs::create_dir_all(&game).unwrap();
+    fs::create_dir_all(steam.join("steamapps/common/ProjectZomboid")).unwrap();
+    fs::write(
+        steam.join("steamapps/libraryfolders.vdf"),
+        format!(r#""path" "{}""#, library.display()),
+    )
+    .unwrap();
+    fs::write(apps.join("appmanifest_108600.acf"), "fixture").unwrap();
+    let exe = game.join("ProjectZomboid64.exe");
+    let wrapper = game.join("pzopt-launch.cmd");
+    fs::write(&exe, "").unwrap();
+    let root = steam.to_str().unwrap();
+    let workshop = Path::new(r"D:\Steam Library\workshop\3487726294");
+    let args = build_launch_args("108600", workshop);
+    let plain = crate::launch::launch_command(root, &args).unwrap();
+    assert_eq!(plain.get_program(), steam.join("steam.exe"));
+    assert!(plain.get_args().eq(args.iter().map(std::ffi::OsStr::new)));
+
+    fs::write(&wrapper, "").unwrap();
+    for agent in [false, true] {
+        let args = crate::launch::build_launch_args_with_agent("108600", workshop, agent);
+        let cmd = crate::launch::launch_command(root, &args).unwrap();
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        assert_eq!(
+            cmd.get_program(),
+            Path::new(&windows).join("System32").join("conhost.exe")
+        );
+        assert_eq!(cmd.get_current_dir(), Some(game.as_path()));
+        let mut actual = cmd.get_args();
+        assert_eq!(actual.next().unwrap(), "--headless");
+        assert_eq!(actual.next().unwrap(), wrapper);
+        assert_eq!(actual.next().unwrap(), exe);
+        assert!(actual.eq(args[2..].iter().map(std::ffi::OsStr::new)));
+    }
+    let unsafe_args = build_launch_args("108600", Path::new(r"D:\Mods&Games"));
+    assert!(crate::launch::launch_command(root, &unsafe_args).is_err());
+    let duplicate = steam.join("steamapps/appmanifest_108600.acf");
+    fs::write(&duplicate, "fixture").unwrap();
+    assert_eq!(
+        crate::launch::launch_command(root, &args)
+            .unwrap()
+            .get_program(),
+        steam.join("steam.exe")
+    );
+    fs::remove_file(duplicate).unwrap();
+    let odd_library = temp.path().join("Games,Old");
+    fs::rename(&library, &odd_library).unwrap();
+    fs::write(
+        steam.join("steamapps/libraryfolders.vdf"),
+        format!(r#""path" "{}""#, odd_library.display()),
+    )
+    .unwrap();
+    assert!(crate::launch::launch_command(root, &args).is_err());
+}
+
+#[test]
 fn workshop_id_validator_rejects_path_components() {
     // Given / When
     let valid = validate_workshop_id("3487726294");
