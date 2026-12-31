@@ -51,6 +51,7 @@ pub(crate) enum SessionObservation {
 pub(crate) enum SessionLeaseUpdate {
     Waiting,
     EmitNotFoundFallback,
+    Started,
     Active,
     Ended,
 }
@@ -83,10 +84,6 @@ impl SessionLease {
         startup_timed_out: bool,
     ) -> SessionLeaseUpdate {
         self.tracker.update(current, startup_timed_out)
-    }
-
-    fn fallback_emitted(&self) -> bool {
-        self.tracker.fallback_emitted()
     }
 }
 
@@ -124,7 +121,9 @@ impl SessionTracker {
         current: &[ProcessIdentity],
         startup_timed_out: bool,
     ) -> SessionLeaseUpdate {
+        let starting = self.active.is_none();
         match self.observe(current) {
+            SessionObservation::Active if starting => SessionLeaseUpdate::Started,
             SessionObservation::Active => SessionLeaseUpdate::Active,
             SessionObservation::Ended => SessionLeaseUpdate::Ended,
             SessionObservation::Waiting if startup_timed_out && !self.fallback_emitted => {
@@ -134,29 +133,13 @@ impl SessionTracker {
             SessionObservation::Waiting => SessionLeaseUpdate::Waiting,
         }
     }
-
-    fn fallback_emitted(&self) -> bool {
-        self.fallback_emitted
-    }
 }
 
-#[cfg(test)]
 pub(crate) fn build_launch_args(appid: &str, workshop: &Path) -> Vec<String> {
-    build_launch_args_with_agent(appid, workshop, false)
-}
-
-pub(crate) fn build_launch_args_with_agent(
-    appid: &str,
-    workshop: &Path,
-    use_agent: bool,
-) -> Vec<String> {
     let cachedir = workshop_zomboid_root(workshop)
         .to_string_lossy()
         .replace('/', "\\");
     let mut arguments = vec!["-applaunch".to_owned(), appid.to_owned()];
-    if use_agent {
-        arguments.extend(["-agentlib:zbNative".to_owned(), "--".to_owned()]);
-    }
     arguments.extend([
         format!("-cachedir={cachedir}"),
         format!("-connect={SERVER_IP}"),
@@ -239,10 +222,7 @@ pub(crate) fn play(
     let maintenance =
         optimization::acquire_maintenance_lock(&workshop).map_err(|error| error.to_string())?;
     ensure_session_start_is_safe(&maintenance).map_err(|error| error.to_string())?;
-    let config = crate::settings::config_root(&app_handle).map_err(|error| error.to_string())?;
-    let preferences =
-        crate::settings::read_at(&config, &workshop).map_err(|error| error.to_string())?;
-    let args = build_launch_args_with_agent(appid, &workshop, preferences.use_agent);
+    let args = build_launch_args(appid, &workshop);
     let mut command = launch_command(&steam_root, &args)?;
     if optimization::has_pending_state_locked(&maintenance).map_err(|error| error.to_string())? {
         let destination = command
@@ -277,10 +257,6 @@ pub(crate) fn play(
         .spawn()
         .map_err(|error| format!("Failed to launch Steam/PZ: {error}"))?;
 
-    let _ = app_handle.emit(
-        "pz-session-launched",
-        serde_json::json!({ "cachedir": cachedir_windows.clone() }),
-    );
     watch_session_end(app_handle, cachedir_windows, baseline, maintenance);
     Ok(())
 }
@@ -367,44 +343,37 @@ fn watch_session_end(
         let mut watcher = System::new_all();
         let mut session = SessionLease::new(maintenance, baseline);
         let startup_deadline = Instant::now() + SESSION_STARTUP_TIMEOUT;
-        let mut found = false;
         loop {
             watcher.refresh_processes();
-            match session.update(
+            let delay = match session.update(
                 &pz_process_identities(&watcher),
                 Instant::now() >= startup_deadline,
             ) {
-                SessionLeaseUpdate::Active => {
-                    found = true;
-                    break;
+                SessionLeaseUpdate::Started => {
+                    let _ = app_handle.emit(
+                        "pz-session-launched",
+                        serde_json::json!({ "cachedir": cachedir }),
+                    );
+                    ACTIVE_POLL_INTERVAL
                 }
+                SessionLeaseUpdate::Active => ACTIVE_POLL_INTERVAL,
                 SessionLeaseUpdate::EmitNotFoundFallback => {
+                    // Keep the maintenance lock for a delayed Steam launch, as in 0.4.2.
                     let _ = app_handle.emit(
                         "pz-session-ended",
-                        serde_json::json!({ "found": false, "cachedir": cachedir.clone() }),
+                        serde_json::json!({ "found": false, "cachedir": cachedir }),
                     );
-                    thread::sleep(STARTUP_POLL_INTERVAL);
+                    STARTUP_POLL_INTERVAL
                 }
-                SessionLeaseUpdate::Waiting => thread::sleep(STARTUP_POLL_INTERVAL),
+                SessionLeaseUpdate::Waiting => STARTUP_POLL_INTERVAL,
                 SessionLeaseUpdate::Ended => break,
-            }
+            };
+            thread::sleep(delay);
         }
-        if found {
-            loop {
-                thread::sleep(ACTIVE_POLL_INTERVAL);
-                watcher.refresh_processes();
-                if session.update(&pz_process_identities(&watcher), true)
-                    == SessionLeaseUpdate::Ended
-                {
-                    break;
-                }
-            }
-        }
-        if found && !session.fallback_emitted() {
-            let _ = app_handle.emit(
-                "pz-session-ended",
-                serde_json::json!({ "found": true, "cachedir": cachedir }),
-            );
-        }
+        drop(session);
+        let _ = app_handle.emit(
+            "pz-session-ended",
+            serde_json::json!({ "found": true, "cachedir": cachedir }),
+        );
     });
 }

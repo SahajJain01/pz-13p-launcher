@@ -2,6 +2,7 @@ use std::{fs, path::PathBuf};
 
 use regex::Regex;
 use serde::Serialize;
+#[cfg(windows)]
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
 use crate::error::{BackendError, BackendResult};
@@ -34,6 +35,12 @@ pub(crate) struct DetectResp {
     pub(crate) workshop_path: String,
 }
 
+#[cfg(not(windows))]
+pub(crate) fn steam_root_from_registry() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
 pub(crate) fn steam_root_from_registry() -> Option<String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let steam = hkcu.open_subkey("Software\\Valve\\Steam").ok()?;

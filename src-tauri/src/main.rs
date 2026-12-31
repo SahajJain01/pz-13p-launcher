@@ -93,11 +93,17 @@ async fn native_task<T: Send + 'static>(
         .map_err(|error| error.to_string())?
 }
 
+// Keep existing IPC signatures, but fail closed before any legacy file access.
+fn require_legacy_features() -> Result<(), String> {
+    Err("Legacy launcher settings and RAM optimization are disabled in 0.4.3".into())
+}
+
 #[tauri::command]
 async fn apply_optimizations(
     app_handle: tauri::AppHandle,
     workshop_path: String,
 ) -> Result<ApplyResult, String> {
+    require_legacy_features()?;
     native_task(move || {
         let workshop = trusted_workshop(&workshop_path)?;
         let maintenance =
@@ -120,6 +126,7 @@ async fn get_launcher_settings(
     app_handle: tauri::AppHandle,
     workshop_path: String,
 ) -> Result<settings::LauncherSettings, String> {
+    require_legacy_features()?;
     native_task(move || {
         let workshop = trusted_workshop(&workshop_path)?;
         let _maintenance =
@@ -137,6 +144,7 @@ async fn set_launcher_settings(
     use_agent: bool,
     allocation_gb: Option<u32>,
 ) -> Result<settings::LauncherSettings, String> {
+    require_legacy_features()?;
     native_task(move || {
         let workshop = trusted_workshop(&workshop_path)?;
         let maintenance =
@@ -162,6 +170,7 @@ async fn get_optimization_status(
     app_handle: tauri::AppHandle,
     workshop_path: String,
 ) -> Result<OptimizationStatus, String> {
+    require_legacy_features()?;
     native_task(move || {
         let workshop = trusted_workshop(&workshop_path)?;
         let maintenance =

@@ -162,6 +162,12 @@ summary:focus-visible {
   text-align: center;
 }
 
+.message[role="alert"] {
+  color: var(--color-danger);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
 .action-button {
   border: var(--border-thin) solid var(--color-surface-raised);
   border-radius: var(--radius-utility);
@@ -280,32 +286,11 @@ summary:focus-visible {
 
 .settings-panel__header,
 .settings-section__header,
-.path-row__control,
-.setting-checkbox {
+.path-row__control {
   display: flex;
   align-items: center;
   gap: var(--space-4);
   min-height: var(--control-touch-height);
-}
-
-.setting-checkbox input { accent-color: var(--color-accent); }
-.setting-field { display: block; margin-bottom: var(--space-3); }
-.setting-select {
-  width: 100%;
-  min-height: var(--control-touch-height);
-  padding: var(--space-4);
-  margin-bottom: var(--space-5);
-  color: var(--color-text);
-  background: var(--color-surface-raised);
-  border: var(--border-thin) solid var(--color-border);
-  border-radius: var(--radius-field);
-  font: inherit;
-}
-.setting-select:disabled, .setting-checkbox input:disabled { opacity: var(--opacity-disabled); }
-.setting-hint { color: var(--color-text-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
-.setting-select:focus-visible, .setting-checkbox input:focus-visible {
-  outline: var(--border-panel) solid var(--color-focus);
-  outline-offset: var(--space-1);
 }
 
 .settings-actions {
@@ -368,8 +353,7 @@ summary:focus-visible {
   margin-bottom: var(--space-5);
 }
 
-.settings-section__header p,
-.settings-section__status {
+.settings-section__header p {
   color: var(--color-text-muted);
   font-size: var(--text-xs);
 }
@@ -377,11 +361,6 @@ summary:focus-visible {
 .settings-section__header p {
   margin-top: var(--space-2);
   line-height: var(--line-height-section);
-}
-
-.settings-section__status {
-  flex: none;
-  text-align: right;
 }
 
 .path-list {
@@ -478,10 +457,6 @@ summary:focus-visible {
   .path-row__control {
     align-items: stretch;
     flex-direction: column;
-  }
-
-  .settings-section__status {
-    text-align: left;
   }
 }
 

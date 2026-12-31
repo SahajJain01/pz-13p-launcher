@@ -297,24 +297,16 @@ fn zip_fixture(workshop: &Path, extra: &[(&str, &[u8])]) {
 }
 
 #[test]
-fn both_launch_modes_have_exact_order_and_windows_cachedir() {
+fn disabled_agent_launch_has_exact_order_and_windows_cachedir() {
     let path = Path::new("D:/Steam/workshop/3487726294");
     let suffix = [
         r"-cachedir=D:\Steam\workshop\3487726294\mods\13thPandemic\Zomboid",
         "-connect=pz.13thpandemic.net",
         "-port=16261",
     ];
-    for agent in [false, true] {
-        let mut expected = vec!["-applaunch", "108600"];
-        if agent {
-            expected.extend(["-agentlib:zbNative", "--"]);
-        }
-        expected.extend(suffix);
-        assert_eq!(
-            launch::build_launch_args_with_agent("108600", path, agent),
-            expected
-        );
-    }
+    let mut expected = vec!["-applaunch", "108600"];
+    expected.extend(suffix);
+    assert_eq!(launch::build_launch_args("108600", path), expected);
 }
 
 #[test]
@@ -446,4 +438,29 @@ fn archive_apply_and_delete_everything_preserve_top_level_archive_for_reapply() 
     );
     assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
     assert!(apply(12).unwrap().applied);
+}
+
+#[test]
+fn legacy_commands_reject_before_workshop_or_archive_access() {
+    assert!(crate::require_legacy_features().is_err());
+    let source = include_str!("main.rs");
+    for name in [
+        "get_launcher_settings",
+        "set_launcher_settings",
+        "get_optimization_status",
+        "apply_optimizations",
+    ] {
+        let body = source
+            .split_once(&format!("async fn {name}("))
+            .unwrap()
+            .1
+            .split_once('{')
+            .unwrap()
+            .1;
+        assert!(
+            body.trim_start().starts_with("require_legacy_features()?;"),
+            "{name}"
+        );
+    }
+    assert!(!include_str!("launch.rs").contains("settings::"));
 }

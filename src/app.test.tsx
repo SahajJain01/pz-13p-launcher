@@ -22,7 +22,6 @@ const detectedPaths = {
   steam_root: "C:\\Steam",
   workshop_path: "C:\\Steam\\workshop\\3487726294",
 } as const;
-const optimizationStatus = { state: "applied", files: 7, destination_root: "C:\\ProjectZomboid", available_allocations: [8, 12] } as const;
 
 describe("App", () => {
   let invokeMock: Mock;
@@ -43,8 +42,6 @@ describe("App", () => {
       switch (command) {
         case "auto_detect": return Promise.resolve(detectedPaths);
         case "resolve_game_root": return Promise.resolve("C:\\ProjectZomboid");
-        case "get_optimization_status": return Promise.resolve(optimizationStatus);
-        case "get_launcher_settings": return Promise.resolve({ useAgent: false, allocationGb: 8 });
         default: return Promise.resolve(undefined);
       }
     });
@@ -52,91 +49,38 @@ describe("App", () => {
 
   async function openSettings(): Promise<void> {
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
-    fireEvent.click(await screen.findByTitle("Show Settings & Console"));
-    await screen.findByRole("heading", { name: "Settings & Console" });
+    fireEvent.click(await screen.findByTitle("Show Maintenance & Console"));
+    await screen.findByRole("heading", { name: "Maintenance & Console" });
   }
 
-  it("shows the top-level archive path when presets are missing and preserves ordinary Play", async () => {
+  it("only invokes detection and Play commands across refresh and launch", async () => {
+    mockReadyDetection();
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual([
+      "auto_detect", "resolve_game_root", "auto_detect", "resolve_game_root", "play",
+    ]);
+  });
+
+  it("starts while Play IPC is pending and shows starting until launch detection", async () => {
+    let finishPlay!: () => void;
     mockReadyDetection();
     const ready = invokeMock.getMockImplementation()!;
-    invokeMock.mockImplementation((command: string, payload: unknown) => command === "get_optimization_status"
-      ? Promise.resolve({ ...optimizationStatus, state: "not_applied", files: 0, available_allocations: [] })
+    invokeMock.mockImplementation((command: string, payload: unknown) => command === "play"
+      ? new Promise<void>(resolve => { finishPlay = resolve; })
       : ready(command, payload));
     render(<App />);
-    await openSettings();
-    expect(screen.getByText(detectedPaths.workshop_path + "\\mods\\13thPandemic\\Launcher.xml")).toBeInTheDocument();
-    expect(screen.getByText(/No RAM presets found at the expected archive path/)).toBeInTheDocument();
-    expect(screen.getByText(/The top-level Launcher.xml is preserved/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
-  });
-
-  it("shows native status errors inline and clears them after a successful Refresh", async () => {
-    mockReadyDetection();
-    const ready = invokeMock.getMockImplementation()!;
-    let broken = true;
-    invokeMock.mockImplementation((command: string, payload: unknown) => command === "get_optimization_status" && broken
-      ? Promise.reject("Launcher.xml: duplicate path") : ready(command, payload));
-    render(<App />);
-    await openSettings();
-    expect(screen.getByRole("alert")).toHaveTextContent("Launcher.xml: duplicate path");
-    expect(screen.queryByText(/No RAM presets found/)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
-    broken = false;
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
-  });
-
-  it("loads saved settings and requires manual RAM selection with exact settings IPC", async () => {
-    let preferences = { useAgent: false, allocationGb: null as number | null };
-    invokeMock.mockImplementation((command: string, payload: typeof preferences) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve(preferences);
-      if (command === "set_launcher_settings") { preferences = { useAgent: payload.useAgent, allocationGb: payload.allocationGb }; return Promise.resolve(preferences); }
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    expect(invokeMock).toHaveBeenCalledWith("get_launcher_settings", { workshopPath: detectedPaths.workshop_path });
-    expect(screen.getByLabelText("Enable zbNative agent")).not.toBeChecked();
-    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
-    expect(screen.queryByRole("option", { name: "Automatic" })).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("RAM allocation"), { target: { value: "12" } });
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: detectedPaths.workshop_path, useAgent: false, allocationGb: 12 }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
-    fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", { workshopPath: detectedPaths.workshop_path, useAgent: true, allocationGb: 12 }));
-    await waitFor(() => expect(screen.getByLabelText("Enable zbNative agent")).toBeChecked());
+    await screen.findByRole("button", { name: "Play" });
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("play", { appid: "108600", workshopId: "3487726294", workshopPath: detectedPaths.workshop_path }));
-  });
-
-  it("keeps saved settings on save failure and locks every action while saving", async () => {
-    let failSave: ((error: Error) => void) | undefined;
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
-      if (command === "set_launcher_settings") return new Promise((_resolve, reject) => { failSave = reject; });
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
-    expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
-    expect(screen.getByLabelText("RAM allocation")).toBeDisabled();
-    expect(screen.getByLabelText("Enable zbNative agent")).not.toBeChecked();
-    await act(async () => failSave?.(new Error("disk full")));
-    expect(screen.getByRole("log")).toHaveTextContent("disk full");
-    expect(screen.getByRole("status")).toHaveTextContent("Save failed. Previous settings kept.");
-    expect(screen.queryByText("Settings saved")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Enable zbNative agent")).not.toBeChecked();
-    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
+    expect(screen.getByText("Starting Project Zomboid…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeDisabled();
+    await act(async () => finishPlay());
+    expect(screen.getByText("Starting Project Zomboid…")).toBeInTheDocument();
+    act(() => listeners["pz-session-launched"]?.({ payload: {} }));
+    expect(screen.getByText(/Game is running/)).toBeInTheDocument();
   });
 
   it("preserves download/open Workshop and refresh behavior", async () => {
@@ -155,76 +99,6 @@ describe("App", () => {
     invokeMock.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("auto_detect", { workshopId: "3487726294" }));
-  });
-
-  it("clears a removed preset on Refresh but retains available presets after full cleanup", async () => {
-    let removed = false;
-    let applied = true;
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: true, allocationGb: removed ? null : 8 });
-      if (command === "get_optimization_status") return Promise.resolve({ ...optimizationStatus, state: applied ? "applied" : "not_applied", files: applied ? 7 : 0, available_allocations: removed ? [] : [8, 12] });
-      if (command === "delete_everything") { applied = false; return Promise.resolve({ removed: 4 }); }
-      if (command === "apply_optimizations") { applied = true; return Promise.resolve({ copied: 7, replaced: 0 }); }
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    expect(screen.getByLabelText("RAM allocation")).toHaveValue("8");
-    removed = true;
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(screen.getByLabelText("RAM allocation")).toHaveValue(""));
-    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
-    expect(screen.getByLabelText("Enable zbNative agent")).toBeChecked();
-    removed = false;
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Delete Everything" }));
-    await waitFor(() => expect(screen.getByText("Not applied · 0 files")).toBeInTheDocument());
-    expect(screen.getByLabelText("RAM allocation")).toHaveValue("8");
-    expect(screen.getByRole("option", { name: "12 GB" })).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
-    await waitFor(() => expect(screen.getByText("Applied · 7 files")).toBeInTheDocument());
-    expect(invokeMock).not.toHaveBeenCalledWith("restore_optimizations", expect.anything());
-  });
-
-  it("keeps ordinary Play and agent settings available when the optimization archive is invalid", async () => {
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: true, allocationGb: null });
-      if (command === "get_optimization_status") return Promise.reject(new Error("Launcher.xml is malformed"));
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
-    expect(screen.getByLabelText("Enable zbNative agent")).toBeEnabled();
-    expect(screen.getByLabelText("Enable zbNative agent")).toBeChecked();
-    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
-    expect(screen.getByRole("log")).toHaveTextContent("Launcher.xml is malformed");
-  });
-
-  it("does not let a late session event unlock pending settings IPC", async () => {
-    let finishSave: ((value: { useAgent: boolean; allocationGb: number }) => void) | undefined;
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "set_launcher_settings") return new Promise(resolve => { finishSave = resolve; });
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    fireEvent.click(screen.getByLabelText("Enable zbNative agent"));
-    act(() => listeners["pz-session-ended"]?.({ payload: { found: true } }));
-    expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
-    await act(async () => finishSave?.({ useAgent: true, allocationGb: 8 }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
   });
 
   it("marks Refresh busy while detection IPC is pending", async () => {
@@ -251,24 +125,76 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
   });
 
+  it("does not release a timed-out session on a late IPC rejection", async () => {
+    mockReadyDetection();
+    render(<App />);
+    await openSettings();
+    let rejectPlay!: (error: Error) => void;
+    invokeMock.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectPlay = reject; }));
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    act(() => listeners["pz-session-ended"]({ payload: { found: false } }));
+    await act(async () => rejectPlay(new Error("late rejection")));
+    expect(screen.getByRole("alert")).toHaveTextContent(/120 seconds/);
+    expect(screen.getByRole("button", { name: "Launch timed out" })).toBeDisabled();
+  });
+
+  it("keeps cleanup locked after timeout until a delayed game launches and exits", async () => {
+    mockReadyDetection();
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    await act(async () => listeners["pz-session-ended"]({ payload: { found: false } }));
+    const alert = screen.getByRole("alert");
+    expect(alert).toBeVisible();
+    expect(alert).toHaveTextContent(/No new ProjectZomboid64\.exe.*120 seconds.*fully exit Steam.*no game.*launch.*pending.*closing the launcher.*retry/i);
+    expect(screen.getByTitle("Show Maintenance & Console")).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Show Maintenance & Console"));
+    invokeMock.mockClear();
+    for (const name of ["Delete Data", "Delete Everything", "Refresh", "Launch timed out"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    expect(invokeMock).not.toHaveBeenCalled();
+    act(() => listeners["pz-session-launched"]({ payload: {} }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Playing..." })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Delete Data" })).toBeDisabled();
+    act(() => listeners["pz-session-ended"]({ payload: { found: true } }));
+    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Delete Everything" })).toBeEnabled();
+  });
+
   it("marks Play busy while launch IPC is pending", async () => {
     let rejectPlay: ((reason?: unknown) => void) | undefined;
     invokeMock.mockImplementation((command: string) => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "play") return new Promise<void>((_resolve, reject) => { rejectPlay = reject; });
       return Promise.resolve(undefined);
     });
     render(<App />);
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
-    const playing = await screen.findByRole("button", { name: "Playing..." });
+    const playing = await screen.findByRole("button", { name: "Starting…" });
     expect(playing).toHaveAttribute("aria-busy", "true");
     expect(playing).toBeDisabled();
-    rejectPlay?.(new Error("launch failed"));
+    await act(async () => rejectPlay?.(new Error("launch failed")));
+    expect(screen.getByRole("alert")).toHaveTextContent(/launch failed.*Steam.*pzopt-launch\.cmd.*try again/i);
+    invokeMock.mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeDisabled();
+    await act(async () => listeners["pz-session-ended"]({ payload: { found: true } }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+  });
+
+  it("blocks Play if session monitoring cannot start", async () => {
+    mockReadyDetection();
+    listenMock.mockRejectedValueOnce(new Error("unavailable"));
+    render(<App />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/restart the launcher/i);
+    expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
   });
 
   it("starts both session listeners before either registration resolves and cleans up both", async () => {
@@ -291,16 +217,19 @@ describe("App", () => {
     await waitFor(() => expect(listenMock).toHaveBeenCalledTimes(2));
     expect(listenMock).toHaveBeenNthCalledWith(1, "pz-session-launched", expect.any(Function));
     expect(listenMock).toHaveBeenNthCalledWith(2, "pz-session-ended", expect.any(Function));
+    expect(await screen.findByRole("button", { name: "Play" })).toBeDisabled();
     releaseLaunch?.();
-    await waitFor(() => expect(listeners["pz-session-launched"]).toBeDefined());
-    fireEvent.click(screen.getByTitle("Show Settings & Console"));
-    await screen.findByRole("heading", { name: "Settings & Console" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
+    expect(listeners["pz-session-launched"]).toBeDefined();
+    fireEvent.click(screen.getByTitle("Show Maintenance & Console"));
+    await screen.findByRole("heading", { name: "Maintenance & Console" });
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
     act(() => {
       listeners["pz-session-launched"]?.({ payload: { cachedir: "launch-cache" } });
-      listeners["pz-session-ended"]?.({ payload: { cachedir: "end-cache", found: false } });
+      listeners["pz-session-ended"]?.({ payload: { cachedir: "end-cache", found: true } });
     });
-    expect(screen.getByRole("log")).toHaveTextContent("Game launch initiated (cachedir: launch-cache)");
-    expect(screen.getByRole("log")).toHaveTextContent("Game session ended (process not detected). Cachedir: end-cache");
+    expect(screen.getByRole("log")).toHaveTextContent("Game detected (cachedir: launch-cache)");
+    expect(screen.getByRole("log")).toHaveTextContent("Game session ended. Cachedir: end-cache");
 
     unmount();
     await waitFor(() => expect(unlistenCalls).toEqual(expect.arrayContaining([
@@ -309,24 +238,36 @@ describe("App", () => {
     ])));
   });
 
+  it("keeps session status visible in Maintenance through delayed launch and exit", async () => {
+    mockReadyDetection();
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect(screen.getByRole("complementary")).toContainElement(screen.getByRole("status"));
+    expect(screen.getByRole("status")).toHaveTextContent("Starting Project Zomboid");
+    act(() => listeners["pz-session-ended"]({ payload: { found: false } }));
+    fireEvent.click(screen.getByTitle("Show Maintenance & Console"));
+    expect(screen.getByRole("complementary")).toContainElement(screen.getByRole("alert"));
+    expect(screen.getByRole("alert")).toBeVisible();
+    act(() => listeners["pz-session-launched"]({ payload: {} }));
+    expect(screen.getByRole("complementary")).toContainElement(screen.getByRole("status"));
+    expect(screen.getByRole("status")).toHaveTextContent("Game is running");
+    act(() => listeners["pz-session-ended"]({ payload: { found: true } }));
+    expect(screen.getByRole("complementary")).toContainElement(screen.getByRole("status"));
+    expect(screen.getByRole("status")).toHaveTextContent("Ready to play");
+  });
+
   it("disables maintenance and path controls while the session is playing", async () => {
     mockReadyDetection();
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
-      if (command === "play") return Promise.resolve(undefined);
-      return Promise.resolve(undefined);
-    });
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Play" }));
+    act(() => listeners["pz-session-launched"]?.({ payload: {} }));
     expect(await screen.findByRole("button", { name: "Playing..." })).toBeDisabled();
-    fireEvent.click(screen.getByTitle("Show Settings & Console"));
-    await screen.findByRole("heading", { name: "Settings & Console" });
+    fireEvent.click(screen.getByTitle("Show Maintenance & Console"));
+    await screen.findByRole("heading", { name: "Maintenance & Console" });
 
     for (const name of [
-      "Apply Optimization",
+      "Refresh",
       "Delete Data",
       "Delete Everything",
       "Open Data Folder",
@@ -341,7 +282,7 @@ describe("App", () => {
     act(() => {
       listeners["pz-session-ended"]?.({ payload: { cachedir: "data", found: true } });
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
   });
 
   it("keeps maintenance and path controls disabled when playing is the only lock", () => {
@@ -349,29 +290,22 @@ describe("App", () => {
     try {
       render(
         <SettingsPanel
-          archivePath="C:\\Workshop\\mods\\13thPandemic\\Launcher.xml"
-          optimizationError={null}
           dataPath="C:\\Data"
           gamePath="C:\\ProjectZomboid"
           isPlaying
           log=""
-          onApply={() => {}}
           onClose={() => {}}
           onDeleteData={() => {}}
           onDeleteEverything={() => {}}
           onOpenPath={() => {}}
           operation={null}
-          optimizationStatus={optimizationStatus}
-          launcherSettings={{ useAgent: false, allocationGb: 8 }}
-          saveOutcome="idle"
-          onSettingsChange={() => {}}
           onRefresh={() => {}}
           workshopDetected
         />,
       );
 
       for (const name of [
-        "Apply Optimization",
+        "Refresh",
         "Delete Data",
         "Delete Everything",
         "Open Data Folder",
@@ -388,8 +322,6 @@ describe("App", () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.reject(new Error("game root unavailable"));
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       return Promise.resolve(undefined);
     });
     render(<App />);
@@ -422,7 +354,7 @@ describe("App", () => {
   it("exposes Settings as a controlled disclosure region", async () => {
     mockReadyDetection();
     render(<App />);
-    const toggle = await screen.findByTitle("Show Settings & Console");
+    const toggle = await screen.findByTitle("Show Maintenance & Console");
     expect(toggle).toHaveAttribute("aria-pressed", "false");
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(toggle).toHaveAttribute("aria-controls", "settings-panel");
@@ -436,33 +368,70 @@ describe("App", () => {
     expect(screen.getByRole("main")).toHaveClass("app-container--settings-open");
   });
 
+  it("restores focus after automatic maintenance closure on timeout", async () => {
+    mockReadyDetection();
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    screen.getByRole("button", { name: "Close Maintenance" }).focus();
+    act(() => listeners["pz-session-ended"]({ payload: { found: false } }));
+    expect(screen.getByTitle("Show Maintenance & Console")).toHaveFocus();
+  });
+
+  it("restores focus on a play failure only when focus was inside Maintenance", async () => {
+    mockReadyDetection();
+    let rejectPlay!: (error: Error) => void;
+    const ready = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, payload: unknown) => command === "play"
+      ? new Promise<void>((_, reject) => { rejectPlay = reject; }) : ready(command, payload));
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    screen.getByRole("button", { name: "Close Maintenance" }).focus();
+    await act(async () => rejectPlay(new Error("launch failed")));
+    expect(screen.getByTitle("Show Maintenance & Console")).toHaveFocus();
+  });
+
+  it("does not steal focus outside Maintenance when timeout closes it", async () => {
+    mockReadyDetection();
+    render(<App />);
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    const toggle = screen.getByTitle("Hide Maintenance & Console");
+    toggle.focus();
+    toggle.blur();
+    expect(document.body).toHaveFocus();
+    act(() => listeners["pz-session-ended"]({ payload: { found: false } }));
+    expect(toggle).not.toHaveFocus();
+  });
+
   it("moves focus into Settings on open and restores it to the toggle on close", async () => {
     mockReadyDetection();
     render(<App />);
     await openSettings();
     expect(screen.getByRole("main")).toHaveClass("app-container--settings-open");
-    const close = screen.getByRole("button", { name: "Close Settings" });
+    const close = screen.getByRole("button", { name: "Close Maintenance" });
     expect(close).toHaveFocus();
     fireEvent.click(close);
     await waitFor(() => {
-      expect(screen.getByTitle("Show Settings & Console")).toHaveFocus();
+      expect(screen.getByTitle("Show Maintenance & Console")).toHaveFocus();
       expect(screen.getByRole("main")).not.toHaveClass("app-container--settings-open");
     });
   });
 
-  it("shows optimization and cleaning sections with status counts", async () => {
+  it("shows cleaning without legacy controls", async () => {
     mockReadyDetection();
     render(<App />);
     await openSettings();
-    expect(screen.getByRole("heading", { name: "Optimization" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled();
+    expect(screen.getByRole("main")).not.toHaveTextContent(/zbNative|RAM allocation|archive|Launcher\.xml|Optimization|Launch options|Settings/i);
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Restore Original Files" })).not.toBeInTheDocument();
-    expect(screen.getByText("Applied · 7 files")).toBeInTheDocument();
+    expect(screen.getByText(/Delete Everything clears the entire Data Folder.*restores tracked Game originals.*removes.*added/i)).toBeVisible();
     expect(screen.getByRole("heading", { name: "Cleaning" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeEnabled();
     expect(screen.getByText("Primitive showcase")).toBeInTheDocument();
-    console.info("MANUAL_QA visible=[Data Folder,Game Folder,Optimization,Apply Optimization,Cleaning,Delete Data,Delete Everything] absent=[Restore Original Files,Steam Root,Workshop Parent]");
   });
 
   it("showcases primary main and accessible busy action states in development", async () => {
@@ -508,49 +477,6 @@ describe("App", () => {
     }
   });
 
-  it("shows destination drift with a file count while keeping Apply Optimization available", async () => {
-    const destinationChangedStatus = {
-      state: "destination_changed",
-      files: 3,
-      destination_root: "C:\\ProjectZomboid",
-      available_allocations: [8, 12],
-    } as const;
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(destinationChangedStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    expect(screen.getByText("Destination changed · 3 files")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Restore Original Files" })).not.toBeInTheDocument();
-    console.info("MANUAL_QA destination_changed=Destination changed · 3 files apply=enabled restore=automatic-with-delete-everything");
-  });
-
-  it("applies optimization with exact IPC and refreshes status after success", async () => {
-    mockReadyDetection();
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
-      if (command === "apply_optimizations") return Promise.resolve({ copied: 3, replaced: 2, source: "source", dest: "dest" });
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    invokeMock.mockClear();
-    fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
-    expect(screen.getByRole("button", { name: "Applying…" })).toHaveAttribute("aria-busy", "true");
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("apply_optimizations", { workshopPath: detectedPaths.workshop_path }));
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_optimization_status", { workshopPath: detectedPaths.workshop_path }));
-    expect(await screen.findByText(/Copied 3, replaced 2/i)).toBeInTheDocument();
-    console.info("MANUAL_QA ipc=apply_optimizations payload={workshopPath:C:\\Steam\\workshop\\3487726294} refresh=get_optimization_status");
-  });
-
   it.each([
     ["Delete Data", "delete_data", { removed: 5 }],
     ["Delete Everything", "delete_everything", { removed: 9 }],
@@ -558,8 +484,6 @@ describe("App", () => {
     invokeMock.mockImplementation((calledCommand: string) => {
       if (calledCommand === "auto_detect") return Promise.resolve(detectedPaths);
       if (calledCommand === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (calledCommand === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (calledCommand === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (calledCommand === command) return Promise.resolve(result);
       return Promise.resolve(undefined);
     });
@@ -569,10 +493,10 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: label }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith(command, { workshopPath: detectedPaths.workshop_path }));
     await waitFor(() => expect(screen.getByRole("log")).toHaveTextContent(
-      command === "delete_everything"
-        ? `${label} completed. Removed ${result.removed} items. Optimization-owned Game files were restored automatically.`
-        : `${label} completed. Removed ${result.removed} items.`,
+      `${label} completed. Removed ${result.removed} items.`,
     ));
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("log")).not.toHaveTextContent(/restored|optimization/i);
     console.info(`MANUAL_QA native_confirm=confirm ipc=${command} payload={workshopPath:C:\\Steam\\workshop\\3487726294}`);
   });
 
@@ -580,8 +504,6 @@ describe("App", () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "delete_data") return Promise.reject(new Error("Operation cancelled; no files were changed"));
       return Promise.resolve(undefined);
     });
@@ -601,8 +523,6 @@ describe("App", () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "delete_data") return new Promise<{ readonly removed: number }>(resolve => {
         resolveDelete = resolve;
       });
@@ -624,7 +544,10 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Deleting Data…" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Deleting Data…" })).toHaveAttribute("aria-busy", "true");
-    expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
+    act(() => listeners["pz-session-ended"]?.({ payload: { found: true } }));
+    for (const name of ["Delete Everything", "Open Data Folder", "Open Game Folder", "Refresh", "Play"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
     console.info("MANUAL_QA native_confirmation_pending disabled=[Play,Deleting Data…,Delete Everything] mutation_count=1");
     resolveDelete?.({ removed: 1 });
     await waitFor(() => expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled());
@@ -632,35 +555,10 @@ describe("App", () => {
     console.info("MANUAL_QA native_confirmation_guard=one_mutation delete_data payload={workshopPath:C:\\Steam\\workshop\\3487726294}");
   });
 
-  it("locks all native actions while an operation is active", async () => {
-    type ApplyResult = { readonly copied: number; readonly replaced: number; readonly source: string; readonly dest: string };
-    let finishApply: ((value: ApplyResult) => void) | undefined;
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "auto_detect") return Promise.resolve(detectedPaths);
-      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
-      if (command === "apply_optimizations") return new Promise<ApplyResult>(resolve => { finishApply = resolve; });
-      return Promise.resolve(undefined);
-    });
-    render(<App />);
-    await openSettings();
-    fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
-    expect(await screen.findByRole("button", { name: "Applying…" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Delete Data" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Delete Everything" })).toBeDisabled();
-    console.info("MANUAL_QA disabled=[Play,Applying…,Delete Data,Delete Everything]");
-    finishApply?.({ copied: 1, replaced: 0, source: "source", dest: "dest" });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
-  });
-
   it("logs failures without optimistic success and preserves session lifecycle", async () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "auto_detect") return Promise.resolve(detectedPaths);
       if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
-      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
-      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: 8 });
       if (command === "delete_data") return Promise.reject(new Error("locked file"));
       if (command === "play") return Promise.resolve(undefined);
       return Promise.resolve(undefined);

@@ -3,11 +3,10 @@ import type { ReactNode } from "react";
 type SettingsSectionProps = {
   readonly children: ReactNode;
   readonly description?: string;
-  readonly status?: string;
   readonly title: string;
 };
 
-export function SettingsSection({ children, description, status, title }: SettingsSectionProps) {
+export function SettingsSection({ children, description, title }: SettingsSectionProps) {
   const headingId = "settings-" + title.toLowerCase().replace(/ /g, "-");
 
   return (
@@ -17,7 +16,6 @@ export function SettingsSection({ children, description, status, title }: Settin
           <h3 id={headingId}>{title}</h3>
           {description ? <p>{description}</p> : null}
         </div>
-        {status ? <span className="settings-section__status" aria-live="polite">{status}</span> : null}
       </div>
       {children}
     </section>

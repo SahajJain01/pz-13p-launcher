@@ -56,8 +56,7 @@ fn pzopt_play_wraps_only_the_game_and_keeps_one_cachedir() {
     assert!(plain.get_args().eq(args.iter().map(std::ffi::OsStr::new)));
 
     fs::write(&wrapper, "").unwrap();
-    for agent in [false, true] {
-        let args = crate::launch::build_launch_args_with_agent("108600", workshop, agent);
+    {
         let cmd = crate::launch::launch_command(root, &args).unwrap();
         let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         assert_eq!(
@@ -184,7 +183,7 @@ fn process_starting_after_timeout_remains_tracked_until_exit() {
     );
     assert_eq!(
         tracker.update(&[launched], true),
-        SessionLeaseUpdate::Active
+        SessionLeaseUpdate::Started
     );
     assert_eq!(tracker.update(&[], true), SessionLeaseUpdate::Ended);
 }
@@ -206,7 +205,7 @@ fn timeout_and_late_process_keep_maintenance_locked_until_observed_exit() {
     assert!(crate::optimization::acquire_maintenance_lock(&workshop).is_err());
     assert_eq!(
         session.update(&[late_process], true),
-        SessionLeaseUpdate::Active
+        SessionLeaseUpdate::Started
     );
     assert!(crate::optimization::acquire_maintenance_lock(&workshop).is_err());
     assert_eq!(session.update(&[], true), SessionLeaseUpdate::Ended);
@@ -232,4 +231,15 @@ fn open_path_accepts_only_detected_game_workshop_and_data_roots() {
     assert!(
         trusted_open_path_from_roots(Path::new("https://example.com"), &game, &workshop).is_err()
     );
+}
+
+#[test]
+fn startup_notifies_once_only_after_a_new_game_appears() {
+    let old = ProcessIdentity::new(1, 1);
+    let game = ProcessIdentity::new(2, 2);
+    let mut tracker = SessionTracker::new([old]);
+    assert_eq!(tracker.update(&[old], false), SessionLeaseUpdate::Waiting);
+    assert_eq!(tracker.update(&[game], false), SessionLeaseUpdate::Started);
+    assert_eq!(tracker.update(&[game], false), SessionLeaseUpdate::Active);
+    assert_eq!(tracker.update(&[], false), SessionLeaseUpdate::Ended);
 }
