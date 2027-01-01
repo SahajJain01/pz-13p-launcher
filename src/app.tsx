@@ -5,12 +5,21 @@ import { ActionButton } from "./components/ActionButton";
 import { SettingsIcon } from "./components/SettingsIcon";
 import {
   SettingsPanel,
+  type LauncherSettings,
   type NativeOperation,
+  type OptimizationStatus,
 } from "./components/SettingsPanel";
 import "./app.css";
 
 type Status = "not_found" | "ready" | "starting" | "timeout" | "playing";
 type DetectionResult = { readonly steam_root: string; readonly workshop_path: string };
+type ApplyResult = {
+  readonly already?: boolean;
+  readonly copied?: number;
+  readonly replaced?: number;
+  readonly source: string;
+  readonly dest: string;
+};
 type DeleteResult = { readonly removed: number };
 
 const USER_MESSAGES: Record<Status, string> = {
@@ -45,6 +54,10 @@ function App() {
   const [log, setLog] = useState("");
   const [status, setStatus] = useState<Status>("not_found");
   const [operation, setOperation] = useState<NativeOperation>(null);
+  const [optimizationStatus, setOptimizationStatus] = useState<OptimizationStatus | null>(null);
+  const [optimizationError, setOptimizationError] = useState<string | null>(null);
+  const [launcherSettings, setLauncherSettings] = useState<LauncherSettings | null>(null);
+  const [saveOutcome, setSaveOutcome] = useState<"idle" | "saved" | "failed">("idle");
   // A session event supersedes any outstanding response from the play command.
   const pendingPlay = useRef<symbol | null>(null);
   const operationInFlight = useRef<NativeOperation>(null);
@@ -67,9 +80,28 @@ function App() {
     setLog(previous => previous + "[" + new Date().toLocaleTimeString() + "] " + entry + "\n");
   }, []);
 
+  const refreshOptimizationStatus = useCallback(async (path: string) => {
+    try {
+      setLauncherSettings(await invoke<LauncherSettings>("get_launcher_settings", { workshopPath: path }));
+    } catch (error) {
+      setLauncherSettings(null);
+      addLog("Launcher settings failed: " + errorMessage(error));
+    }
+    try {
+      const result = await invoke<OptimizationStatus>("get_optimization_status", { workshopPath: path });
+      setOptimizationStatus(result);
+      setOptimizationError(null);
+    } catch (error) {
+      setOptimizationStatus(null);
+      setOptimizationError(errorMessage(error));
+      addLog("Optimization status failed: " + errorMessage(error));
+    }
+  }, [addLog]);
+
   const runAutoDetect = useCallback(async () => {
     if (!beginOperation("refresh")) return;
     setPlayError("");
+    setSaveOutcome("idle");
     try {
       const result = await invoke<DetectionResult>("auto_detect", { workshopId: WORKSHOP_ID });
       const nextDataPath = result.workshop_path
@@ -87,12 +119,18 @@ function App() {
         setGamePath("");
         addLog("Game root resolution failed: " + errorMessage(error));
       }
+      if (result.workshop_path) await refreshOptimizationStatus(result.workshop_path);
+      else {
+        setOptimizationStatus(null);
+        setOptimizationError(null);
+        setLauncherSettings(null);
+      }
     } catch (error) {
       addLog("Auto-detect error: " + errorMessage(error));
     } finally {
       endOperation();
     }
-  }, [addLog, beginOperation, endOperation]);
+  }, [addLog, refreshOptimizationStatus, beginOperation, endOperation]);
 
   useEffect(() => { void runAutoDetect(); }, [runAutoDetect]);
 
@@ -182,6 +220,41 @@ function App() {
     }
   };
 
+  const handleApply = async () => {
+    if (status !== "ready" || !launcherSettings?.allocationGb || !beginOperation("apply")) return;
+    try {
+      const result = await invoke<ApplyResult>("apply_optimizations", { workshopPath });
+      if (result?.already) addLog("Optimization already applied; no files changed.");
+      else addLog("Optimization applied. Copied " + (result?.copied ?? 0) + ", replaced " + (result?.replaced ?? 0) + ".");
+      await refreshOptimizationStatus(workshopPath);
+    } catch (error) {
+      addLog("Apply Optimization failed: " + errorMessage(error));
+      await refreshOptimizationStatus(workshopPath);
+    } finally {
+      endOperation();
+    }
+  };
+
+  const handleSettingsChange = async (next: LauncherSettings) => {
+    if (status !== "ready" || !beginOperation("saveSettings")) return;
+    try {
+      const saved = await invoke<LauncherSettings>("set_launcher_settings", {
+        workshopPath,
+        useAgent: false,
+        allocationGb: next.allocationGb,
+      });
+      setLauncherSettings(saved);
+      setSaveOutcome("saved");
+      addLog("Launcher settings saved.");
+      await refreshOptimizationStatus(workshopPath);
+    } catch (error) {
+      addLog("Save settings failed: " + errorMessage(error));
+      setSaveOutcome("failed");
+    } finally {
+      endOperation();
+    }
+  };
+
   const handleDelete = async (kind: "data" | "everything") => {
     const label = kind === "data" ? "Delete Data" : "Delete Everything";
     if (status !== "ready" || !beginOperation(kind === "data" ? "deleteData" : "deleteEverything")) return;
@@ -189,6 +262,7 @@ function App() {
       const command = kind === "data" ? "delete_data" : "delete_everything";
       const result = await invoke<DeleteResult>(command, { workshopPath });
       addLog(label + " completed. Removed " + result.removed + " items.");
+      await refreshOptimizationStatus(workshopPath);
     } catch (error) {
       addLog(label + " failed: " + errorMessage(error));
     } finally {
@@ -218,16 +292,23 @@ function App() {
       {showSettings ? (
         <div ref={settingsPanelRef} id={SETTINGS_PANEL_ID} className="settings-panel-region">
           <SettingsPanel
+            archivePath={workshopPath ? workshopPath + "\\mods\\13thPandemic\\Launcher.xml" : ""}
+            optimizationError={optimizationError}
             dataPath={dataPath}
             gamePath={gamePath}
             log={log}
             sessionMessage={alert || USER_MESSAGES[status]}
             sessionAlert={Boolean(alert)}
+            onApply={() => { void handleApply(); }}
             onClose={() => { setShowSettings(false); settingsToggleRef.current?.focus(); }}
             onDeleteData={() => { void handleDelete("data"); }}
             onDeleteEverything={() => { void handleDelete("everything"); }}
             onOpenPath={path => { if (path) void invoke("open_path", { path }).catch(error => addLog("Open folder failed: " + errorMessage(error))); }}
             operation={operation}
+            optimizationStatus={optimizationStatus}
+            launcherSettings={launcherSettings}
+            saveOutcome={saveOutcome}
+            onSettingsChange={next => { void handleSettingsChange(next); }}
             onRefresh={() => { void runAutoDetect(); }}
             isPlaying={status === "playing"}
             workshopDetected={workshopPath.length > 0}

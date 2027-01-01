@@ -27,6 +27,7 @@
 - One-click Download opens the Workshop mod page in Steam
 - One-click Play launches PZ with the correct `-cachedir`
 - Uses an existing PZ Optimization `pzopt-launch.cmd` wrapper when safely detected
+- Optional optimizations copy performance files from `Launcher.xml` into the PZ install folder
 - Built-in logging and a minimal settings panel
 
 > Windows only. Tested with Steam installs and Workshop ID 3487726294.
@@ -35,14 +36,16 @@
 
 1) Subscribe to the 13th Pandemic Workshop mod (or click "Download" in the app).
 2) Click "Refresh" once Steam finishes downloading the mod.
-3) Click "Play". The launcher supplies `-cachedir` and server arguments via an existing PZ Optimization wrapper when available, or launches through Steam otherwise.
+3) Optional: open Maintenance, select a RAM allocation, then click "Apply Optimization". There is no automatic allocation.
+4) Click "Play". The launcher supplies `-cachedir` and server arguments via an existing PZ Optimization wrapper when available, or launches through Steam otherwise.
 
 ## How It Works
 
 - Detects Steam via registry, finds your Workshop libraries, and locates the mod folder.
 - Launches with `-cachedir` pointing to the mod's Zomboid folder. A uniquely detected Game install with both `pzopt-launch.cmd` and `ProjectZomboid64.exe` uses the existing wrapper; otherwise Steam handles the launch.
+- Optional: Apply Optimization syncs files from the top-level `Launcher.xml` into the Game Folder when the archive is available.
 
-In 0.4.3 the launcher does not add the zbNative agent or `--`. Steam launch arguments are:
+In 0.4.4 the launcher does not add the zbNative agent or `--`. Steam launch arguments are:
 
 ```text
 -applaunch
@@ -54,15 +57,29 @@ In 0.4.3 the launcher does not add the zbNative agent or `--`. Steam launch argu
 
 The wrapper receives the game executable and the arguments after `-applaunch 108600`. The launcher does not install or modify the wrapper.
 
-## Disabled legacy features
+## Optional optimization archive
 
-Version 0.4.3 disables the legacy `Launcher.xml` archive installation, RAM allocation and zbNative agent settings. No archive is required for Play; legacy settings and optimization IPC calls fail closed. Existing saved settings are not used for Play. Delete Everything can still restore tracked files from a prior optimization installation. An independently installed PZ Optimization wrapper remains supported as described above.
+Optimization requires the optional ZIP payload named `Launcher.xml` at this location (there is no fallback to the old direct source folder):
+
+```text
+<workshopPath>\mods\13thPandemic\Launcher.xml
+```
+
+| Archive contents | Game Folder destination |
+| --- | --- |
+| `Launcher/ProjectZomboid/**` | Remove both wrapper folders |
+| Selected `Launcher/Allocation/<N>GB/ProjectZomboid64.json` | `ProjectZomboid64.json` at Game root |
+| Other regular non-preset files under `Launcher/` | Preserve paths relative to `Launcher/` |
+
+All regular non-preset contents are copied recursively. Unselected presets are not installed. RAM choices are sorted positive integer `<N>GB` folders containing exactly `ProjectZomboid64.json`; there is no Automatic choice. Apply requires a selected available preset. Refresh clears a missing preset and disables Apply until another is selected. Preferences are not chosen based on installed system RAM.
+
+The zbNative agent setting remains disabled in 0.4.4. Play never adds `-agentlib:zbNative`, and existing saved agent preferences are ignored. Missing or invalid `Launcher.xml` blocks only Apply Optimization; it does not block Play.
 
 ## Safety and Maintenance
 
-Earlier optimization installs were manifest-backed and reversible. Before an existing game file was
-overwritten, the original was copied to the backup root. New optimization files were
-recorded as created and did not need a backup.
+Optimization is manifest-backed and reversible. Before an existing game file is
+overwritten, the original is copied to the backup root. New optimization files are
+recorded as created and do not need a backup.
 
 The launcher stores safety data outside the Data Folder:
 
@@ -80,8 +97,8 @@ extra, unsafe, or mismatched. This detects corruption or independent edits; it i
 not cryptographic protection against a privileged attacker who can rewrite all
 ownership files.
 
-Earlier Apply operations published a verified pending manifest/owner pair before copying Game files
-and committed it only after every copy verified. Interrupted temporary, pending,
+Apply publishes a verified pending manifest/owner pair before copying Game files
+and commits it only after every copy verifies. Interrupted temporary, pending,
 commit, and cleanup boundaries are recovered on the next maintenance operation:
 verified state is rolled back with backups retained until success, while a boundary
 that cannot yet have copied Game files is cleaned up safely.
@@ -135,6 +152,8 @@ reparse/invariant change and never weakens validation to accommodate that residu
 The user-facing maintenance commands are:
 
 ```text
+get_optimization_status({ workshopPath })
+apply_optimizations({ workshopPath })
 delete_data({ workshopPath })
 delete_everything({ workshopPath })
 ```
@@ -229,7 +248,8 @@ Commit both `bun.lock` and `src-tauri/Cargo.lock`. Before publishing, run the co
 
 ## Troubleshooting
 
-- The legacy RAM presets, archive installation and agent controls are disabled in 0.4.3. Play does not require `Launcher.xml`.
+- No RAM presets: check the exact archive path shown in Maintenance, update the Workshop item in Steam, then Refresh. The old loose ProjectZomboid folder and nested archive path are not Apply fallbacks. Play remains available without `Launcher.xml`.
+- zbNative remains disabled in 0.4.4.
 - If launch fails, check Steam and any existing `pzopt-launch.cmd` installation. For a launch timeout, follow the Steam-first shutdown procedure above.
 
 - "Mod not found" ? Click "Download" to open Steam; subscribe and wait for the download, then press "Refresh".

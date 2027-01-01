@@ -293,6 +293,25 @@ summary:focus-visible {
   min-height: var(--control-touch-height);
 }
 
+.setting-field { display: block; margin-bottom: var(--space-3); }
+.setting-select {
+  width: 100%;
+  min-height: var(--control-touch-height);
+  padding: var(--space-4);
+  margin-bottom: var(--space-5);
+  color: var(--color-text);
+  background: var(--color-surface-raised);
+  border: var(--border-thin) solid var(--color-border);
+  border-radius: var(--radius-field);
+  font: inherit;
+}
+.setting-select:disabled { opacity: var(--opacity-disabled); }
+.setting-hint { color: var(--color-text-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.setting-select:focus-visible {
+  outline: var(--border-panel) solid var(--color-focus);
+  outline-offset: var(--space-1);
+}
+
 .settings-actions {
   display: flex;
   align-items: center;
@@ -353,7 +372,8 @@ summary:focus-visible {
   margin-bottom: var(--space-5);
 }
 
-.settings-section__header p {
+.settings-section__header p,
+.settings-section__status {
   color: var(--color-text-muted);
   font-size: var(--text-xs);
 }
@@ -361,6 +381,11 @@ summary:focus-visible {
 .settings-section__header p {
   margin-top: var(--space-2);
   line-height: var(--line-height-section);
+}
+
+.settings-section__status {
+  flex: none;
+  text-align: right;
 }
 
 .path-list {
@@ -457,6 +482,10 @@ summary:focus-visible {
   .path-row__control {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .settings-section__status {
+    text-align: left;
   }
 }
 

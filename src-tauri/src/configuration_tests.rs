@@ -441,26 +441,16 @@ fn archive_apply_and_delete_everything_preserve_top_level_archive_for_reapply() 
 }
 
 #[test]
-fn legacy_commands_reject_before_workshop_or_archive_access() {
-    assert!(crate::require_legacy_features().is_err());
+fn optimization_controls_are_available_again_without_reintroducing_agent_launch() {
     let source = include_str!("main.rs");
+    assert!(!source.contains("require_legacy_features"));
     for name in [
         "get_launcher_settings",
         "set_launcher_settings",
         "get_optimization_status",
         "apply_optimizations",
     ] {
-        let body = source
-            .split_once(&format!("async fn {name}("))
-            .unwrap()
-            .1
-            .split_once('{')
-            .unwrap()
-            .1;
-        assert!(
-            body.trim_start().starts_with("require_legacy_features()?;"),
-            "{name}"
-        );
+        assert!(source.contains(&format!("async fn {name}(")), "{name}");
     }
     assert!(!include_str!("launch.rs").contains("settings::"));
 }

@@ -22,6 +22,7 @@ const detectedPaths = {
   steam_root: "C:\\Steam",
   workshop_path: "C:\\Steam\\workshop\\3487726294",
 } as const;
+const optimizationStatus = { state: "applied", files: 7, destination_root: "C:\\ProjectZomboid", available_allocations: [8, 12] } as const;
 
 describe("App", () => {
   let invokeMock: Mock;
@@ -42,6 +43,8 @@ describe("App", () => {
       switch (command) {
         case "auto_detect": return Promise.resolve(detectedPaths);
         case "resolve_game_root": return Promise.resolve("C:\\ProjectZomboid");
+        case "get_optimization_status": return Promise.resolve(optimizationStatus);
+        case "get_launcher_settings": return Promise.resolve({ useAgent: false, allocationGb: 8 });
         default: return Promise.resolve(undefined);
       }
     });
@@ -53,7 +56,7 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "Maintenance & Console" });
   }
 
-  it("only invokes detection and Play commands across refresh and launch", async () => {
+  it("only invokes detection, optimization status, and Play commands across refresh and launch", async () => {
     mockReadyDetection();
     render(<App />);
     await openSettings();
@@ -61,7 +64,9 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Play" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     expect(invokeMock.mock.calls.map(([command]) => command)).toEqual([
-      "auto_detect", "resolve_game_root", "auto_detect", "resolve_game_root", "play",
+      "auto_detect", "resolve_game_root", "get_launcher_settings", "get_optimization_status",
+      "auto_detect", "resolve_game_root", "get_launcher_settings", "get_optimization_status",
+      "play",
     ]);
   });
 
@@ -267,6 +272,7 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "Maintenance & Console" });
 
     for (const name of [
+      "Apply Optimization",
       "Refresh",
       "Delete Data",
       "Delete Everything",
@@ -275,6 +281,7 @@ describe("App", () => {
     ]) {
       expect(screen.getByRole("button", { name })).toBeDisabled();
     }
+    expect(screen.getByLabelText("RAM allocation")).toBeDisabled();
     invokeMock.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Open Data Folder" }));
     expect(invokeMock).not.toHaveBeenCalledWith("open_path", expect.anything());
@@ -290,21 +297,29 @@ describe("App", () => {
     try {
       render(
         <SettingsPanel
+          archivePath="C:\\Workshop\\mods\\13thPandemic\\Launcher.xml"
+          optimizationError={null}
           dataPath="C:\\Data"
           gamePath="C:\\ProjectZomboid"
           isPlaying
           log=""
+          onApply={() => {}}
           onClose={() => {}}
           onDeleteData={() => {}}
           onDeleteEverything={() => {}}
           onOpenPath={() => {}}
           operation={null}
+          optimizationStatus={optimizationStatus}
+          launcherSettings={{ useAgent: false, allocationGb: 8 }}
+          saveOutcome="idle"
+          onSettingsChange={() => {}}
           onRefresh={() => {}}
           workshopDetected
         />,
       );
 
       for (const name of [
+        "Apply Optimization",
         "Refresh",
         "Delete Data",
         "Delete Everything",
@@ -419,19 +434,84 @@ describe("App", () => {
     });
   });
 
-  it("shows cleaning without legacy controls", async () => {
+  it("shows optimization and cleaning controls without zbNative or restore", async () => {
     mockReadyDetection();
     render(<App />);
     await openSettings();
-    expect(screen.getByRole("main")).not.toHaveTextContent(/zbNative|RAM allocation|archive|Launcher\.xml|Optimization|Launch options|Settings/i);
-    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
-    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(screen.getByRole("main")).not.toHaveTextContent(/zbNative|Launch options/i);
+    expect(screen.queryByLabelText("Enable zbNative agent")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Restore Original Files" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Optimization" })).toBeInTheDocument();
+    expect(screen.getByLabelText("RAM allocation")).toHaveValue("8");
+    expect(screen.getByRole("option", { name: "12 GB" })).toBeInTheDocument();
+    expect(screen.getByText("Applied · 7 files")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled();
     expect(screen.getByText(/Delete Everything clears the entire Data Folder.*restores tracked Game originals.*removes.*added/i)).toBeVisible();
     expect(screen.getByRole("heading", { name: "Cleaning" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Delete Data" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Delete Everything" })).toBeEnabled();
     expect(screen.getByText("Primitive showcase")).toBeInTheDocument();
+  });
+
+  it("shows the top-level archive path when presets are missing and preserves ordinary Play", async () => {
+    mockReadyDetection();
+    const ready = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, payload: unknown) => {
+      if (command === "get_optimization_status") return Promise.resolve({ ...optimizationStatus, state: "not_applied", files: 0, available_allocations: [] });
+      if (command === "get_launcher_settings") return Promise.resolve({ useAgent: false, allocationGb: null });
+      return ready(command, payload);
+    });
+    render(<App />);
+    await openSettings();
+    expect(screen.getByText(detectedPaths.workshop_path + "\\mods\\13thPandemic\\Launcher.xml")).toBeInTheDocument();
+    expect(screen.getByText(/No RAM presets found at the expected archive path/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
+  });
+
+  it("saves a selected RAM allocation and applies optimization", async () => {
+    let preferences = { useAgent: false, allocationGb: null as number | null };
+    invokeMock.mockImplementation((command: string, payload: { useAgent: boolean; allocationGb: number | null }) => {
+      if (command === "auto_detect") return Promise.resolve(detectedPaths);
+      if (command === "resolve_game_root") return Promise.resolve("C:\\ProjectZomboid");
+      if (command === "get_optimization_status") return Promise.resolve(optimizationStatus);
+      if (command === "get_launcher_settings") return Promise.resolve(preferences);
+      if (command === "set_launcher_settings") {
+        preferences = { useAgent: payload.useAgent, allocationGb: payload.allocationGb };
+        return Promise.resolve(preferences);
+      }
+      if (command === "apply_optimizations") return Promise.resolve({ copied: 2, replaced: 1 });
+      return Promise.resolve(undefined);
+    });
+    render(<App />);
+    await openSettings();
+    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("RAM allocation"), { target: { value: "12" } });
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_launcher_settings", {
+      workshopPath: detectedPaths.workshop_path, useAgent: false, allocationGb: 12,
+    }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Apply Optimization" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("apply_optimizations", { workshopPath: detectedPaths.workshop_path }));
+    await waitFor(() => expect(screen.getByRole("log")).toHaveTextContent("Optimization applied. Copied 2, replaced 1."));
+  });
+
+  it("shows native optimization status errors inline and clears them after Refresh", async () => {
+    mockReadyDetection();
+    const ready = invokeMock.getMockImplementation()!;
+    let broken = true;
+    invokeMock.mockImplementation((command: string, payload: unknown) =>
+      command === "get_optimization_status" && broken
+        ? Promise.reject("Launcher.xml: duplicate path")
+        : ready(command, payload));
+    render(<App />);
+    await openSettings();
+    expect(screen.getByRole("alert")).toHaveTextContent("Launcher.xml: duplicate path");
+    expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeDisabled();
+    broken = false;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Optimization" })).toBeEnabled());
   });
 
   it("showcases primary main and accessible busy action states in development", async () => {
@@ -495,7 +575,7 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByRole("log")).toHaveTextContent(
       `${label} completed. Removed ${result.removed} items.`,
     ));
-    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock.mock.calls.filter(([called]) => called === command)).toHaveLength(1);
     expect(screen.getByRole("log")).not.toHaveTextContent(/restored|optimization/i);
     console.info(`MANUAL_QA native_confirm=confirm ipc=${command} payload={workshopPath:C:\\Steam\\workshop\\3487726294}`);
   });
